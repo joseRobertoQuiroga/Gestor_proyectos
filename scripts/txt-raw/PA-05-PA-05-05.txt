@@ -1,0 +1,854 @@
+﻿DOMINIO 5: ARQUITECTURA DE RED, COMUNICACIONES Y SERVICIOS DISTRIBUIDOS
+Subdominio 5.5: Seguridad en APIs (REST/GraphQL), API Gateways, Microservicios y Service Meshes (Puntos 881 a 900)
+Contexto y Detalle Técnico General del Subdominio Este subdominio se enfoca en asegurar los puntos de entrada, pasarelas de enlace (gateways) y la comunicación este-oeste dentro de topologías de microservicios. A diferencia de las aplicaciones monolíticas tradicionales, las arquitecturas distribuidas dependen de la confianza a nivel de red y de la delegación de la autorización. Las fallas en la validación de esquemas en APIs GraphQL (como ataques de profundidad o batching), la confianza ciega en identidades de servicios internos sin cifrado TLS mutuo (mTLS), el bypass de firmas JWT por desalineación de algoritmos, y la falta de autorización contextual fina (BOLA/BFLA) representan vectores de ataque severos. Mitigar estos riesgos requiere configuraciones declarativas robustas, validación estricta de esquemas y políticas Zero-Trust en la malla de servicios (Service Mesh).
+PA-05-05-881: Abuso de Procesamiento por Lotes en GraphQL (Query Batching Attack)
+Severidad: Alta
+Mapeo CWE: CWE-770 (Allocation of Resources Without Limits or Throttling)
+Métricas Operacionales: Restringir o deshabilitar el procesamiento por lotes (batching) de consultas GraphQL en entornos de producción para evitar la evasión de controles de tasa límite (rate limiting) y ataques de denegación de servicio (DoS).
+Código Vulnerable (JavaScript/Node.js - Apollo Server)
+JavaScript
+// MAL: El servidor de Apollo permite la ejecución de consultas agrupadas por defecto.
+// Un atacante puede enviar cientos de consultas en un solo payload HTTP POST, evadiendo
+// los sistemas de rate limiting basados en peticiones HTTP.
+const { ApolloServer } = require('apollo-server');
+const typeDefs = require('./schema');
+const resolvers = require('./resolvers');
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  // El procesamiento por lotes está habilitado de manera implícita
+});
+server.listen().then(({ url }) => {
+  console.log(`Server ready at ${url}`);
+});
+Código Optimizado (JavaScript/Node.js - Apollo Server)
+JavaScript
+// BIEN: Deshabilitar explícitamente el soporte para consultas agrupadas (batching)
+// o configurar límites estrictos para prevenir el abuso de recursos.
+const { ApolloServer } = require('@apollo/server');
+const { startStandaloneServer } = require('@apollo/server/standalone');
+const typeDefs = require('./schema');
+const resolvers = require('./resolvers');
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  // Deshabilitar la ejecución de consultas por lotes de forma explícita
+  allowBatchedHttpRequests: false, 
+});
+async function start() {
+  const { url } = await startStandaloneServer(server, { listen: { port: 4000 } });
+  console.log(`Secure Apollo Server ready at ${url}`);
+}
+start();
+PA-05-05-882: Divulgación de Información mediante Introspección GraphQL en Producción
+Severidad: Media
+Mapeo CWE: CWE-200 (Exposure of Sensitive Information to an Unauthorized Actor)
+Métricas Operacionales: Deshabilitar la función de introspección del esquema y las consolas de pruebas (Playground/Sandbox) en entornos de producción para evitar el mapeo exhaustivo de la API por parte de atacantes.
+Código Vulnerable (Python - Graphene / Flask)
+Python
+# MAL: Permitir que cualquier usuario acceda a la introspección del esquema GraphQL,
+# lo que expone tipos de datos, consultas, mutaciones y descripciones internas del backend.
+from flask import Flask
+from flask_graphql import GraphQLView
+from schema import schema
+app = Flask(__name__)
+app.add_url_rule(
+    '/graphql',
+    view_func=GraphQLView.as_view(
+        'graphql',
+        schema=schema,
+        graphiql=True # Habilita la interfaz de pruebas e introspección sin restricciones
+    )
+)
+Código Optimizado (Python - Graphene / Flask)
+Python
+# BIEN: Deshabilitar la interfaz de pruebas (GraphiQL) en entornos productivos y
+# aplicar un middleware para bloquear de manera estricta consultas del tipo __schema o __type.
+import os
+from flask import Flask, jsonify, request
+from flask_graphql import GraphQLView
+from schema import schema
+app = Flask(__name__)
+# Comprobar si el entorno actual es de producción
+IS_PRODUCTION = os.getenv("FLASK_ENV") == "production"
+def block_introspection_middleware(next_fn, root, info, **args):
+    # Interceptar consultas de introspección del esquema en producción
+    if IS_PRODUCTION and info.field_name in ['__schema', '__type']:
+        raise Exception("Access Denied: Schema introspection is disabled in production.")
+    return next_fn(root, info, **args)
+app.add_url_rule(
+    '/graphql',
+    view_func=GraphQLView.as_view(
+        'graphql',
+        schema=schema,
+        graphiql=not IS_PRODUCTION, # Deshabilitar GraphiQL en producción
+        middleware=[block_introspection_middleware] if IS_PRODUCTION else []
+    )
+)
+PA-05-05-883: Vulnerabilidad SSRF en Plugins de Ruteo Dinámico en API Gateways (Kong)
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Impedir la resolución y reenvío de peticiones hacia redes internas privadas mediante la validación y restricción de URLs de destino en complementos (plugins) personalizados de proxy.
+Código Vulnerable (Lua - Kong Custom Plugin)
+Lua
+-- MAL: El plugin de Kong toma una URL proporcionada por el usuario en una cabecera HTTP
+-- y la utiliza directamente para realizar una petición HTTP interna desde el gateway.
+local http = require "resty.http"
+local _M = {}
+function _M.execute(conf)
+    local target_url = kong.request.get_header("X-Forward-Target") -- Entrada no confiable
+    if target_url then
+        local httpc = http.new()
+        -- Vulnerabilidad de SSRF: permite realizar peticiones a localhost o subredes privadas
+        local res, err = httpc:request_uri(target_url, {
+            method = "GET",
+        })
+    end
+end
+return _M
+Código Optimizado (Lua - Kong Custom Plugin)
+Lua
+-- BIEN: Validar la URL mediante expresiones regulares estrictas y comprobar que el dominio
+-- resuelto pertenezca exclusivamente a una lista blanca (allowlist) de endpoints autorizados.
+local http = require "resty.http"
+local url_parser = require "socket.url"
+local _M = {}
+local ALLOWED_DOMAINS = {
+    ["api.partner.com"] = true,
+    ["services.external-vendor.com"] = true
+}
+function _M.execute(conf)
+    local target_url = kong.request.get_header("X-Forward-Target")
+    if not target_url then return end
+    local parsed = url_parser.parse(target_url)
+    if not parsed or not parsed.host then
+        return kong.response.exit(400, { error = "Malformed target URL" })
+    end
+    -- Validar contra la lista blanca de dominios permitidos
+    if not ALLOWED_DOMAINS[parsed.host] then
+        return kong.response.exit(403, { error = "Access Denied: Target host not authorized" })
+    end
+    -- Forzar esquema HTTPS para asegurar el transporte
+    if parsed.scheme ~= "https" then
+        return kong.response.exit(400, { error = "Insecure protocol: HTTPS is required" })
+    end
+    local httpc = http.new()
+    local res, err = httpc:request_uri(target_url, {
+        method = "GET",
+        ssl_verify = true, -- Forzar la validación de certificados SSL/TLS
+        timeout = 3000     -- Limitar el tiempo de espera a un máximo de 3 segundos
+    })
+end
+return _M
+PA-05-05-884: Denegación de Servicio por Profundidad de Consulta Excesiva en GraphQL (Query Depth Exhaustion)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Limitar la profundidad máxima de las consultas GraphQL (máximo recomendado: 5 a 7 niveles) para evitar el agotamiento de memoria y CPU del backend por recursión.
+Código Vulnerable (TypeScript - NestJS GraphQL)
+TypeScript
+// MAL: Configuración de GraphQL en NestJS sin restricción de profundidad de consulta.
+// Un atacante puede enviar una consulta infinitamente anidada (ej. autor -> libros -> autor -> libros)
+// que colapse el recolector de basura de Node.js.
+import { Module } from '@nestjs/common';
+import { GraphQLModule } from '@nestjs/graphql';
+import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
+@Module({
+  imports: [
+    GraphQLModule.forRoot<ApolloDriverConfig>({
+      driver: ApolloDriver,
+      autoSchemaFile: true,
+      // No se definen validadores de estructura ni de complejidad
+    }),
+  ],
+})
+export class AppModule {}
+Código Optimizado (TypeScript - NestJS GraphQL)
+TypeScript
+// BIEN: Implementar la regla de validación de profundidad máxima (graphql-depth-limit)
+// para abortar de forma inmediata el análisis sintáctico de consultas que superen el umbral seguro.
+import { Module } from '@nestjs/common';
+import { GraphQLModule } from '@nestjs/graphql';
+import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
+import depthLimit from 'graphql-depth-limit';
+@Module({
+  imports: [
+    GraphQLModule.forRoot<ApolloDriverConfig>({
+      driver: ApolloDriver,
+      autoSchemaFile: true,
+      // Limitar de manera estricta la profundidad de las consultas a un máximo de 5 niveles
+      validationRules: [depthLimit(5)],
+    }),
+  ],
+})
+export class AppModule {}
+PA-05-05-885: Omisión de Políticas mTLS en Service Mesh (Istio PeerAuthentication Permisivo)
+Severidad: Alta
+Mapeo CWE: CWE-284 (Improper Access Control)
+Métricas Operacionales: Forzar el cifrado de transporte mutuo (mTLS) estricto en la comunicación de servicios internos de la malla para bloquear tráfico no autenticado en la red este-oeste.
+Código Vulnerable (Kubernetes / Istio YAML)
+YAML
+# MAL: Configurar la autenticación de la malla de servicios en modo PERMISSIVE.
+# Esto permite que los pods acepten tráfico cifrado (mTLS) y de texto plano (HTTP sin cifrar),
+# posibilitando ataques de interceptación o spoofing dentro de la red del clúster.
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: production
+spec:
+  mtls:
+    mode: PERMISSIVE
+Código Optimizado (Kubernetes / Istio YAML)
+YAML
+# BIEN: Establecer el modo de autenticación en STRICT.
+# Todos los pods de la malla deben usar obligatoriamente túneles mTLS con certificados válidos
+# emitidos por la CA de Istio (Citadel), bloqueando de raíz cualquier conexión de texto plano.
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: production
+spec:
+  mtls:
+    mode: STRICT
+PA-05-05-886: Fuga de Tokens en Cabeceras de Referencia de API Gateway (Referer Header Leakage)
+Severidad: Media
+Mapeo CWE: CWE-201 (Insertion of Sensitive Information Into Sent Data)
+Métricas Operacionales: Limpiar o suprimir de manera proactiva los parámetros de consulta (query parameters) de naturaleza sensible de las cabeceras Referer en el API Gateway antes de delegar las peticiones a microservicios externos de terceros.
+Código Vulnerable (Go - API Gateway Middleware)
+Go
+// MAL: El proxy del API Gateway reenvía todas las cabeceras recibidas del cliente
+// directamente a integraciones externas, filtrando la URL original que contiene tokens de sesión de un solo uso.
+package main
+import (
+"net/http"
+"net/http/httputil"
+"net/url"
+)
+func getInsecureProxy(target string) http.HandlerFunc {
+url, _ := url.Parse(target)
+proxy := httputil.NewSingleHostReverseProxy(url)
+return func(w http.ResponseWriter, r *http.Request) {
+// No se procesa ni limpia la cabecera Referer
+proxy.ServeHTTP(w, r)
+}
+}
+Código Optimizado (Go - API Gateway Middleware)
+Go
+// BIEN: Interceptores a nivel de Gateway que eliminan datos sensibles de la cabecera Referer
+// y configuran de forma robusta la política de referenciado HTTP (Referrer-Policy).
+package main
+import (
+"net/http"
+"net/http/httputil"
+"net/url"
+"strings"
+)
+func getSecureProxy(target string) http.HandlerFunc {
+urlTarget, _ := url.Parse(target)
+proxy := httputil.NewSingleHostReverseProxy(urlTarget)
+return func(w http.ResponseWriter, r *http.Request) {
+// 1. Sanitizar la cabecera Referer si contiene parámetros con tokens o claves
+referer := r.Header.Get("Referer")
+if referer != "" {
+if strings.Contains(referer, "?") {
+parts := strings.Split(referer, "?")
+r.Header.Set("Referer", parts[0]) // Dejar únicamente la ruta base segura
+}
+}
+// 2. Establecer directiva Referrer-Policy para limitar qué se envía en navegadores
+w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+proxy.ServeHTTP(w, r)
+}
+}
+PA-05-05-887: Contaminación de Parámetros HTTP (HTTP Parameter Pollution - HPP)
+Severidad: Alta
+Mapeo CWE: CWE-235 (Improper Handling of Extra Parameters)
+Métricas Operacionales: Evitar errores de lógica de negocio o de inyección de parámetros garantizando la validación de tipos únicos sobre parámetros de consulta repetidos en llamadas HTTP de la API.
+Código Vulnerable (JavaScript/Node.js - Express)
+JavaScript
+// MAL: Leer directamente parámetros de consulta de Express sin comprobar su tipo.
+// Si un atacante envía ?userId=123&userId=456, Express interpreta req.query.userId como un Array (['123', '456']),
+// rompiendo las validaciones lógicas del backend o desencadenando excepciones de base de datos.
+const express = require('express');
+const app = express();
+app.get('/api/v1/user/details', (req, res) => {
+  const userId = req.query.userId;
+  // Vulnerable: si userId es un array, la consulta SQL o NoSQL puede retornar resultados inesperados
+  getUserFromDb(userId, (err, user) => {
+    res.json(user);
+  });
+});
+Código Optimizado (JavaScript/Node.js - Express)
+JavaScript
+// BIEN: Forzar un tipado estricto para las variables de consulta de entrada o utilizar middleware
+// especializado (como "hpp") para descartar o unificar los valores duplicados en la consulta.
+const express = require('express');
+const hpp = require('hpp');
+const app = express();
+// Proteger contra contaminación de parámetros HTTP de forma global
+app.use(hpp());
+app.get('/api/v1/user/details', (req, res) => {
+  const userId = req.query.userId;
+  // Validación defensiva adicional de tipado
+  if (typeof userId !== 'string') {
+    return res.status(400).json({ error: "Invalid parameter type: 'userId' must be a single string" });
+  }
+  getUserFromDb(userId, (err, user) => {
+    res.json(user);
+  });
+});
+PA-05-05-888: Control de Acceso Roto a Nivel de Objeto de API (BOLA / IDOR)
+Severidad: Crítica
+Mapeo CWE: CWE-639 (Authorization Bypass Through User-Controlled Key)
+Métricas Operacionales: Validar de forma explícita la pertenencia o los derechos de acceso del usuario autenticado sobre el recurso solicitado utilizando consultas parametrizadas contextuales.
+Código Vulnerable (C# - ASP.NET Core)
+C#
+// MAL: El controlador obtiene la factura directamente de la base de datos basándose
+// únicamente en el ID proporcionado en la ruta de la solicitud, sin verificar la relación con el cliente.
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+[ApiController]
+[Route("api/v1/invoices")]
+public class InvoicesController : ControllerBase {
+    private readonly AppDbContext _context;
+    public InvoicesController(AppDbContext context) { _context = context; }
+    [HttpGet("{invoiceId}")]
+    public async Task<IActionResult> GetInvoice(int invoiceId) {
+        // Vulnerabilidad BOLA: Cualquier usuario autenticado puede adivinar o iterar IDs de facturas ajenas
+        var invoice = await _context.Invoices.FindAsync(invoiceId);
+        if (invoice == null) return NotFound();
+        return Ok(invoice);
+    }
+}
+Código Optimizado (C# - ASP.NET Core)
+C#
+// BIEN: Filtrar la consulta utilizando el identificador del usuario autenticado
+// (extraído de los claims del token de seguridad) además de la llave primaria del recurso.
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using System.Security.Claims;
+[ApiController]
+[Route("api/v1/invoices")]
+public class InvoicesControllerSecure : ControllerBase {
+    private readonly AppDbContext _context;
+    public InvoicesControllerSecure(AppDbContext context) { _context = context; }
+    [HttpGet("{invoiceId}")]
+    public async Task<IActionResult> GetInvoice(int invoiceId) {
+        // Recuperar el ID del usuario directamente desde el token JWT validado
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        if (string.IsNullOrEmpty(userIdClaim)) return Unauthorized();
+        // Garantizar que la factura pertenece única y exclusivamente al usuario autenticado
+        var invoice = await _context.Invoices
+            .FirstOrDefaultAsync(i => i.Id == invoiceId && i.OwnerUserId == userIdClaim);
+        if (invoice == null) {
+            // Evitar enumeración retornando un error genérico (NotFound) en lugar de Forbidden
+            return NotFound(); 
+        }
+        return Ok(invoice);
+    }
+}
+PA-05-05-889: Control de Acceso Roto a Nivel de Función de API (BFLA)
+Severidad: Crítica
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Validar de manera centralizada los alcances (scopes) o roles específicos del usuario autenticado en todas las funciones y endpoints administrativos del backend.
+Código Vulnerable (Python - FastAPI)
+Python
+# MAL: El decorador de seguridad solo verifica que la petición contenga un token de sesión
+# válido (autenticación), pero carece de controles para comprobar el rol del usuario (autorización).
+from fastapi import FastAPI, Depends, HTTPException
+from security import get_current_user
+app = FastAPI()
+@app.delete("/api/v1/users/{user_id}")
+def delete_user(user_id: str, current_user: dict = Depends(get_current_user)):
+    # Vulnerabilidad BFLA: Un usuario estándar puede llamar a este endpoint administrativo
+    # con su token de autenticación válido y eliminar cuentas de otros usuarios.
+    db_delete_user(user_id)
+    return {"status": "User deleted successfully"}
+Código Optimizado (Python - FastAPI)
+Python
+# BIEN: Implementar dependencias de validación de roles en FastAPI (o RBAC) que validen
+# explícitamente que los reclamos del JWT o registros contengan los permisos requeridos.
+from fastapi import FastAPI, Depends, HTTPException, status
+from security import get_current_user
+app = FastAPI()
+def require_admin_role(current_user: dict = Depends(get_current_user)):
+    # Validar el campo de rol o alcance (scope) del token de identidad
+    if current_user.get("role") != "administrator":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: Administrative privileges are required to perform this action"
+        )
+    return current_user
+@app.delete("/api/v1/users/{user_id}", dependencies=[Depends(require_admin_role)])
+def delete_user_secure(user_id: str):
+    db_delete_user(user_id)
+    return {"status": "User deleted successfully"}
+PA-05-05-890: Denegación de Servicio por Falta de Tasa Límite (Rate Limiting) en API Gateway
+Severidad: Alta
+Mapeo CWE: CWE-770 (Allocation of Resources Without Limits or Throttling)
+Métricas Operacionales: Habilitar de manera global y granular políticas de rate limiting por dirección IP o por cliente autenticado (identificado por token) para mitigar intentos de DoS o fuerza bruta.
+Código Vulnerable (Nginx Configuration)
+Nginx
+# MAL: Definir un bloque de servidor que redirija peticiones al microservicio de destino
+# sin configurar límites de conexiones entrantes concurrentes ni umbrales de rate limit.
+server {
+    listen 80;
+    server_name api.mycorp.com;
+    location /api/v1/auth/login {
+        proxy_pass http://auth_backend;
+        # Un atacante puede lanzar miles de peticiones de login simultáneas sin impedimento
+    }
+}
+Código Optimizado (Nginx Configuration)
+Nginx
+# BIEN: Definir zonas de almacenamiento en memoria compartida para rastrear peticiones (limit_req_zone)
+# y aplicar límites estrictos con soporte para ráfagas (burst) en rutas críticas.
+# Definir zona de rate limit para autenticación: 5 peticiones por minuto por IP
+limit_req_zone $binary_remote_addr zone=auth_limit_zone:10m rate=5r/m;
+server {
+    listen 443 ssl;
+    server_name api.mycorp.com;
+    # Configuración de cifrado SSL/TLS robusta omitida por simplicidad
+    location /api/v1/auth/login {
+        proxy_pass http://auth_backend;
+        # Aplicar el rate limit definido para esta ruta crítica
+        limit_req zone=auth_limit_zone burst=3 nodelay;
+        limit_req_status 429; # Retornar HTTP 429 Too Many Requests
+    }
+}
+PA-05-05-891: Exposición de Endpoints de Actuadores (Actuator) sin Autenticación en Spring Boot
+Severidad: Crítica
+Mapeo CWE: CWE-306 (Missing Authentication for Critical Function)
+Métricas Operacionales: Prohibir la exposición pública de endpoints de diagnóstico y monitoreo (/actuator), asegurando que estén totalmente restringidos mediante Spring Security.
+Código Vulnerable (Java / Spring Boot configuration)
+Properties
+# MAL: Configuración en application.properties que expone indiscriminadamente
+# todos los endpoints de monitoreo en la web y sin ningún control de acceso.
+management.endpoints.web.exposure.include=*
+management.endpoint.shutdown.enabled=true
+# Vulnerabilidad: Permite el apagado remoto de la aplicación y la exfiltración de credenciales en /env
+Código Optimizado (Java / Spring Boot configuration)
+Properties
+# BIEN: Exponer únicamente los endpoints no sensibles de salud (health) e información (info) básica.
+# Para el resto de endpoints de monitoreo, forzar que escuchen por un puerto interno diferente o requerir autenticación.
+management.endpoints.web.exposure.include=health,info
+management.endpoint.health.show-details=when_authorized
+management.endpoints.web.base-path=/actuator
+# Asignar un puerto de administración aislado para diagnóstico interno (no expuesto a Internet)
+management.server.port=8081
+Java
+// Implementación complementaria en la clase de configuración de Spring Security:
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.web.SecurityFilterChain;
+@Configuration
+public class SecurityConfiguration {
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        http.authorizeHttpRequests(auth -> auth
+            // Solo personal con rol SYSTEM_MONITOR puede acceder a los detalles del actuador
+            .requestMatchers("/actuator/**").hasRole("SYSTEM_MONITOR")
+            .anyRequest().authenticated()
+        ).httpBasic(); // O autenticación por Token
+        return http.build();
+    }
+}
+PA-05-05-892: Evasión de Firma JWT por Soporte del Algoritmo "none" (None Algorithm Attack)
+Severidad: Crítica
+Mapeo CWE: CWE-347 (Improper Verification of Cryptographic Signature)
+Métricas Operacionales: Forzar la validación explícita del algoritmo de firma en la verificación de tokens JSON Web Tokens (JWT), rechazando de manera terminante el uso del algoritmo none.
+Código Vulnerable (Python)
+Python
+# MAL: Decodificar y validar un JWT tomando el algoritmo definido en la cabecera del token de forma dinámica,
+# lo que permite a un atacante cambiar el header a {"alg": "none"} para suplantar identidades sin firma válida.
+import jwt
+def verify_session_token(token):
+    # La librería en versiones vulnerables o por mala configuración acepta algoritmos dinámicamente
+    decoded = jwt.decode(token, options={"verify_signature": False}) # Evasión directa de firma
+    return decoded
+Código Optimizado (Python)
+Python
+# BIEN: Forzar de forma obligatoria el uso de algoritmos criptográficos robustos de clave simétrica o asimétrica
+# (ej. RS256, HS256) y deshabilitar explícitamente el soporte del algoritmo 'none'.
+import jwt
+PUBLIC_KEY_PEM = """-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv...
+-----END PUBLIC KEY-----"""
+def verify_session_token_secure(token):
+    try:
+        # Exigir de manera estricta únicamente el algoritmo criptográfico esperado
+        decoded = jwt.decode(
+            token, 
+            PUBLIC_KEY_PEM, 
+            algorithms=["RS256"], 
+            options={
+                "require": ["exp", "iss", "aud"], # Validaciones de seguridad de expiración, emisor y audiencia
+                "verify_signature": True
+            }
+        )
+        return decoded
+    except jwt.PyJWTError as e:
+        # Registrar y rechazar el acceso ante cualquier anomalía de firma o expiración
+        return None
+PA-05-05-893: Evasión de Controles de Seguridad mediante HTTP Request Smuggling
+Severidad: Crítica
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Requests)
+Métricas Operacionales: Garantizar la consistencia en el procesamiento de cabeceras de transferencia de datos en los servidores proxy intermedios y balanceadores desactivando conexiones persistentes reutilizables malformadas.
+Código Vulnerable (Nginx Proxy Configuration)
+Nginx
+# MAL: Nginx está configurado con directivas de lectura permisivas para las peticiones HTTP.
+# Si el proxy reenvía cabeceras duplicadas (ej. Content-Length y Transfer-Encoding juntas)
+# hacia un servidor de aplicaciones vulnerable que procesa la solicitud de forma distinta, se produce Smuggling.
+http {
+    # Permitir cabeceras con guiones bajos o sintaxis no canónica de manera indiscriminada
+    underscores_in_headers on;
+    # No valida rigurosamente la consistencia de tamaño de cuerpo y transferencia
+}
+Código Optimizado (Nginx Proxy Configuration)
+Nginx
+# BIEN: Deshabilitar cabeceras no válidas, exigir cumplimiento de HTTP/1.1 y HTTP/2,
+# e ignorar cabeceras con formato dudoso para evitar la desalineación entre el Proxy y el Backend.
+http {
+    underscores_in_headers off;
+    ignore_invalid_headers on;
+    # Asegurar que Nginx verifique la validez de los tamaños de transferencia de peticiones
+    client_max_body_size 10M;
+    # Asegurar el uso de protocolos modernos y deshabilitar conexiones persistentes si hay desajustes graves
+    keepalive_timeout 65;
+    server {
+        listen 443 ssl;
+        # Forzar que el servidor de aplicaciones de destino reciba conexiones con cumplimiento RFC estricto
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+    }
+}
+PA-05-05-894: CORS Permisivo en API Gateways (Exposición por Uso de Comodines)
+Severidad: Alta
+Mapeo CWE: CWE-942 (Permissive Decisions on Referencing to Sensitive Resource)
+Métricas Operacionales: Bloquear el acceso a datos sensibles desde entornos ajenos a la organización mediante políticas de intercambio de recursos de origen cruzado (CORS) restrictivas y sin el uso del comodín global *.
+Código Vulnerable (Terraform - AWS API Gateway CORS configuration)
+Terraform
+# MAL: Definir una política CORS en el API Gateway que permita el acceso desde cualquier
+# origen externo y habilite la transmisión de cookies o tokens de autenticación (credentials).
+resource "aws_api_gateway_method_response" "response_200" {
+  rest_api_id = aws_api_gateway_rest_api.my_api.id
+  resource_id = aws_api_gateway_resource.my_resource.id
+  http_method = aws_api_gateway_method.my_method.http_method
+  status_code = "200"
+  response_parameters = {
+    "method.response.header.Access-Control-Allow-Origin"  = "'*'" # Vulnerable: Comodín total
+    "method.response.header.Access-Control-Allow-Headers" = "'Content-Type,X-Amz-Date,Authorization,X-Api-Key'"
+    "method.response.header.Access-Control-Allow-Credentials" = "'true'" # Combinación altamente insegura
+  }
+}
+Código Optimizado (Terraform - AWS API Gateway CORS configuration)
+Terraform
+# BIEN: Definir explícitamente el dominio autorizado de producción de la organización en la respuesta CORS
+# y desactivar el intercambio de credenciales si no es estrictamente necesario.
+resource "aws_api_gateway_method_response" "secure_response_200" {
+  rest_api_id = aws_api_gateway_rest_api.my_api.id
+  resource_id = aws_api_gateway_resource.my_resource.id
+  http_method = aws_api_gateway_method.my_method.http_method
+  status_code = "200"
+  response_parameters = {
+    # Solo permitir el origen corporativo confiable de manera explícita
+    "method.response.header.Access-Control-Allow-Origin"  = "'https://app.mycorp.com'" 
+    "method.response.header.Access-Control-Allow-Headers" = "'Content-Type,Authorization,X-Api-Key'"
+    "method.response.header.Access-Control-Allow-Methods" = "'GET,POST,OPTIONS'"
+    "method.response.header.Access-Control-Allow-Credentials" = "'true'" 
+  }
+}
+PA-05-05-895: Inyección SQL a través de Argumentos en APIs GraphQL
+Severidad: Crítica
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Utilizar siempre mapeos de consultas ORM seguras o sentencias parametrizadas (Prepared Statements) en los controladores (resolvers) de GraphQL para evitar la inyección de sentencias SQL maliciosas.
+Código Vulnerable (Java / Spring GraphQL Controller)
+Java
+// MAL: Concatenar argumentos del resolvedor de GraphQL directamente en un string de consulta SQL.
+// Un atacante que envíe el parámetro de consulta 'authorName' alterado podrá extraer información de la BD.
+import org.springframework.graphql.data.method.annotation.Argument;
+import org.springframework.graphql.data.method.annotation.QueryMapping;
+import org.springframework.stereotype.Controller;
+import java.sql.*;
+@Controller
+public class AuthorController {
+    @QueryMapping
+    public List<Author> findAuthorsByName(@Argument String authorName) throws SQLException {
+        Connection conn = DriverManager.getConnection("jdbc:postgresql://db.local/prod", "user", "pass");
+        Statement stmt = conn.createStatement();
+        // Vulnerabilidad de Inyección SQL clásica en un resolvedor de API moderna
+        String query = "SELECT * FROM authors WHERE name = '" + authorName + "'";
+        ResultSet rs = stmt.executeQuery(query);
+        return mapResults(rs);
+    }
+}
+Código Optimizado (Java / Spring GraphQL Controller)
+Java
+// BIEN: Utilizar consultas preparadas (Prepared Statements) con asignación posicional de parámetros
+// para garantizar que la entrada del usuario se trate exclusivamente como un valor literal.
+import org.springframework.graphql.data.method.annotation.Argument;
+import org.springframework.graphql.data.method.annotation.QueryMapping;
+import org.springframework.stereotype.Controller;
+import java.sql.*;
+@Controller
+public class AuthorControllerSecure {
+    @QueryMapping
+    public List<Author> findAuthorsByNameSecure(@Argument String authorName) throws SQLException {
+        Connection conn = DriverManager.getConnection("jdbc:postgresql://db.local/prod", "user", "pass");
+        // Uso de parámetros parametrizados (?) seguros
+        String query = "SELECT * FROM authors WHERE name = ?";
+        PreparedStatement pstmt = conn.prepareStatement(query);
+        pstmt.setString(1, authorName); // Vinculación segura de datos
+        ResultSet rs = pstmt.executeQuery();
+        return mapResults(rs);
+    }
+}
+PA-05-05-896: Validación Deficiente de Esquemas de Entrada en REST APIs (Rust)
+Severidad: Alta
+Mapeo CWE: CWE-20 (Improper Input Validation)
+Métricas Operacionales: Garantizar la validación automática y estricta de los campos de entrada de JSON utilizando macros y estructuras fuertemente tipadas antes de procesar cualquier llamada de API.
+Código Vulnerable (Rust - Actix-web)
+Rust
+// MAL: El controlador de Actix-web recibe un payload JSON arbitrario y lo deserializa sin
+// aplicar reglas de negocio o de rango a las propiedades de la estructura.
+use actix_web::{post, web, HttpResponse, Responder};
+use serde::Deserialize;
+#[derive(Deserialize)]
+struct TransactionRequest {
+    amount: f64, // Puede recibir valores negativos o cero de forma fraudulenta
+    target_account: String, // Sin validación de formato (e.g., longitud o patrón de caracteres)
+}
+#[post("/transfer")]
+async fn transfer(payload: web::Json<TransactionRequest>) -> impl Responder {
+    // Procesa directamente el payload sin validaciones previas de integridad de rango
+    execute_transfer(payload.amount, &payload.target_account);
+    HttpResponse::Ok().json("Transaction triggered")
+}
+Código Optimizado (Rust - Actix-web)
+Rust
+// BIEN: Integrar la biblioteca validator de Rust para comprobar y asegurar restricciones
+// lógicas y de tipo de manera imperativa sobre la estructura de datos deserializada.
+use actix_web::{post, web, HttpResponse, Responder};
+use serde::Deserialize;
+use validator::Validate;
+#[derive(Deserialize, Validate)]
+struct TransactionRequestSecure {
+    #[validate(range(min = 0.01, max = 1000000.00))]
+    amount: f64, // Forzar valores positivos estrictos dentro de rangos operativos
+    #[validate(regex(path = "*::IBAN_REGEX", code = "iban", message = "Invalid IBAN structure"))]
+    target_account: String,
+}
+// Supongamos que IBAN_REGEX está definido en una constante estática de forma global
+lazy_static::lazy_static! {
+    static ref IBAN_REGEX: regex::Regex = regex::Regex::new(r"^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$").unwrap();
+}
+#[post("/transfer")]
+async fn transfer_secure(payload: web::Json<TransactionRequestSecure>) -> impl Responder {
+    // Validar de forma exhaustiva las restricciones del esquema definidas mediante decoradores
+    if let Err(errors) = payload.validate() {
+        return HttpResponse::BadRequest().json(errors);
+    }
+    execute_transfer(payload.amount, &payload.target_account);
+    HttpResponse::Ok().json("Transaction triggered securely")
+}
+PA-05-05-897: Exposición Insegura de Identificadores de Sesión o Tokens en la URI de Servicios REST
+Severidad: Alta
+Mapeo CWE: CWE-598 (Use of GET Request Method with Sensitive Query Strings)
+Métricas Operacionales: Impedir la transmisión de secretos o tokens de sesión por parámetros de consulta en el método GET, reemplazando la ruta por el envío exclusivo de cabeceras seguras (por ejemplo, Authorization).
+Código Vulnerable (Ruby on Rails - API controller)
+Ruby
+# MAL: El controlador espera recibir el token de sesión (Bearer token) o token de acceso
+# directamente como parte de un parámetro de consulta GET, exponiéndolo a su almacenamiento en logs.
+class Api::V1::ReportsController < ApplicationController
+  def index
+    # Vulnerabilidad: El token se registrará en el historial del navegador, proxies intermedios y logs del servidor web
+    access_token = params[:api_token] 
+    if valid_token?(access_token)
+      render json: generate_report
+    else
+      render json: { error: "Unauthorized" }, status: :unauthorized
+    end
+  end
+end
+Código Optimizado (Ruby on Rails - API controller)
+Ruby
+# BIEN: Leer los tokens únicamente de la cabecera HTTP estándar Authorization (tipo Bearer)
+# y rechazar peticiones que envíen secretos sensibles dentro de la URL.
+class Api::V1::ReportsControllerSecure < ApplicationController
+  def index
+    # Forzar la lectura exclusiva desde la cabecera HTTP de autorización de forma segura
+    auth_header = request.headers['Authorization']
+    if auth_header.present? && auth_header.start_with?('Bearer ')
+      access_token = auth_header.split(' ').last
+    else
+      return render json: { error: "Authentication credentials omitted" }, status: :unauthorized
+    end
+    if valid_token?(access_token)
+      render json: generate_report
+    else
+      render json: { error: "Access Denied: Invalid cryptographic token" }, status: :unauthorized
+    end
+  end
+end
+PA-05-05-898: Comunicación en Texto Plano de Microservicios Internos (Ausencia de Aislamiento de Red)
+Severidad: Alta
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: Garantizar la segmentación de red a nivel de Kubernetes impidiendo que servicios no autorizados se conecten entre sí e implementando cifrado de transporte mTLS de forma transparente.
+Código Vulnerable (Kubernetes NetworkPolicy YAML)
+YAML
+# MAL: Ausencia de una NetworkPolicy explícita en el espacio de nombres (namespace).
+# Cualquier contenedor comprometido en cualquier namespace puede escanear la red y
+# enviar peticiones de texto plano a las bases de datos o servicios backend.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: billing-system
+# Sin políticas asociadas de control de tráfico este-oeste
+Código Optimizado (Kubernetes NetworkPolicy YAML)
+YAML
+# BIEN: Implementar un modelo de seguridad por defecto de Denegación Absoluta (Default-Deny),
+# habilitando de forma explícita las rutas de comunicación y puertos estrictamente necesarios.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all-by-default
+  namespace: billing-system
+spec:
+  podSelector: {} # Aplica a todos los pods de este namespace
+  policyTypes:
+  - Ingress
+  - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-gateway-only
+  namespace: billing-system
+spec:
+  podSelector:
+    matchLabels:
+      app: billing-service
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: gateway-system
+      podSelector:
+        matchLabels:
+          app: api-gateway
+    ports:
+    - protocol: TCP
+      port: 8443 # Únicamente permite conexiones SSL/TLS controladas
+PA-05-05-899: Exposición de APIs REST a Ataques de Replay por Falta de Nonce o Verificación Temporal
+Severidad: Alta
+Mapeo CWE: CWE-294 (Authentication Bypass by Capture-replay)
+Métricas Operacionales: Validar marcas de tiempo (timestamps) en firmas de API con un umbral de tolerancia máximo de 5 minutos y verificar tokens de un solo uso (nonces) para rechazar peticiones históricas clonadas.
+Código Vulnerable (Go)
+Go
+// MAL: El backend valida una firma HMAC sobre el payload pero omite verificar la frescura de la petición.
+// Un atacante puede interceptar la petición web legítima y retransmitirla de forma indefinida
+// para duplicar operaciones (ej. compras, retiros).
+package main
+import (
+"crypto/hmac"
+"crypto/sha256"
+"encoding/hex"
+"net/http"
+)
+func validateVulnerableSignature(payload []byte, receivedSig string, secret []byte) bool {
+h := hmac.New(sha256.New, secret)
+h.Write(payload)
+expectedSig := hex.EncodeToString(h.Sum(nil))
+return expectedSig == receivedSig // Falta validación de timestamp o nonce
+}
+Código Optimizado (Go)
+Go
+// BIEN: Exigir una cabecera con marca de tiempo (X-Signature-Timestamp) firmada junto al cuerpo de la petición.
+// Rechazar peticiones con una desviación temporal mayor a la permitida (ej. 5 minutos) para anular ataques de replay.
+package main
+import (
+"crypto/hmac"
+"crypto/sha256"
+"encoding/hex"
+"math"
+"strconv"
+"time"
+)
+func validateSecureSignature(payload []byte, receivedSig string, timestampStr string, secret []byte) bool {
+// 1. Convertir y validar la marca de tiempo recibida
+receivedTimeInt, err := strconv.ParseInt(timestampStr, 10, 64)
+if err != nil {
+return false
+}
+// 2. Comprobar la frescura de la petición (tolerancia máxima de 300 segundos / 5 minutos)
+currentTime := time.Now().Unix()
+if math.Abs(float64(currentTime-receivedTimeInt)) > 300 {
+return false // Petición demasiado antigua o desincronizada (Replay cancelado)
+}
+// 3. Re-calcular la firma incorporando la marca de tiempo para evitar su manipulación
+h := hmac.New(sha256.New, secret)
+h.Write([]byte(timestampStr)) // Concatenar metadatos en la firma
+h.Write(payload)
+expectedSig := hex.EncodeToString(h.Sum(nil))
+// 4. Comparar usando tiempo constante para evitar ataques de canal lateral de temporización
+return hmac.Equal([]byte(expectedSig), []byte(receivedSig))
+}
+PA-05-05-900: Omisión de Validación del Reclamante (Audience 'aud' y Scope) en Tokens OAuth2
+Severidad: Alta
+Mapeo CWE: CWE-287 (Improper Authentication)
+Métricas Operacionales: Garantizar que los API Gateways o microservicios que actúan como proveedores de recursos verifiquen de forma exhaustiva los campos aud (Audiencia) e iss (Emisor), junto a los scopes adecuados del token JWT antes de otorgar acceso.
+Código Vulnerable (TypeScript/Node.js)
+TypeScript
+// MAL: El middleware se limita a confirmar que la firma del token es matemáticamente válida,
+// pero no verifica si el token fue emitido específicamente para este microservicio o para un tercero.
+import { Request, Response, NextFunction } from 'express';
+import jwt from 'jsonwebtoken';
+export function checkJwtAuthentication(req: Request, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) return res.status(401).send("Missing authentication token");
+  const token = authHeader.split(' ')[1];
+  try {
+    const payload = jwt.verify(token, 'GATEWAY_PUBLIC_SECRET_KEY');
+    // Vulnerabilidad: Se admite el token sin importar si fue creado para otro servicio diferente (cross-app bypass)
+    req.user = payload;
+    next();
+  } catch (err) {
+    return res.status(403).send("Invalid token configuration");
+  }
+}
+Código Optimizado (TypeScript/Node.js)
+TypeScript
+// BIEN: Configurar la lógica de verificación de tokens para exigir el cumplimiento estricto
+// del emisor válido, de la audiencia de destino correspondiente, y del scope necesario para consumir la ruta.
+import { Request, Response, NextFunction } from 'express';
+import jwt from 'jsonwebtoken';
+interface DecodedToken {
+  sub: string;
+  aud: string;
+  iss: string;
+  scope: string;
+}
+export function checkJwtAuthenticationSecure(req: Request, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: "Access Denied: Missing Bearer Token" });
+  }
+  const token = authHeader.split(' ')[1];
+  try {
+    const payload = jwt.verify(token, 'GATEWAY_PUBLIC_SECRET_KEY', {
+      audience: 'https://billing.mycorp.com/api', // Validar la audiencia del microservicio específico
+      issuer: 'https://identity.mycorp.com',      // Validar el emisor de confianza
+    }) as DecodedToken;
+    // Comprobar la presencia de los alcances operativos requeridos en el flujo de microservicios
+    const allowedScopes = payload.scope ? payload.scope.split(' ') : [];
+    if (!allowedScopes.includes('billing:write')) {
+       return res.status(403).json({ error: "Access Denied: Insufficient scopes for this action" });
+    }
+    req.user = payload;
+    next();
+  } catch (err) {
+    return res.status(403).json({ error: "Security Alert: Signature, issuer or audience claim mismatch" });
+  }
+}

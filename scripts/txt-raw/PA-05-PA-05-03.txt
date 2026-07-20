@@ -1,0 +1,803 @@
+﻿DOMINIO 5: ARQUITECTURA DE RED, COMUNICACIONES Y SERVICIOS DISTRIBUIDOS
+Subdominio 5.3: Seguridad en APIs (REST, GraphQL, gRPC), Deserialización Insegura de Objetos y Gateways de Comunicación (Puntos 841 a 860)
+Contexto y Detalle Técnico General del Subdominio Este subdominio aborda las vulnerabilidades lógicas y estructurales en el diseño, exposición y consumo de APIs y servicios de intercambio de datos distribuidos. Se enfoca en la auditoría de fallos de deserialización de datos estructurados, fugas de esquemas de datos interactivos (como GraphQL) sin restricciones, y la debilidad en los mecanismos de intercambio basados en formatos JSON, XML o serializadores binarios. El aseguramiento en estos puntos requiere la imposición de límites de complejidad de consulta, validación estricta de esquemas de entrada (JSON/gRPC schemas), desactivación de introspección libre en producción, y el bloqueo absoluto de deserializadores mágicos o dinámicos que permitan la instanciación arbitraria de clases o la ejecución remota de comandos (RCE).
+PA-05-03-841: Exposición de Esquema GraphQL Completo (Introspección Habilitada en Producción)
+Severidad: Alta
+Mapeo CWE: CWE-200 (Exposure of Sensitive Information to an Unauthorized Actor)
+Métricas Operacionales: Reducir la superficie de reconocimiento desactivando la introspección en producción para evitar el mapeo automático de todo el modelo de datos de la empresa.
+Código Vulnerable (TypeScript/Apollo Server)
+TypeScript
+// MAL: Apollo Server con introspección y sandbox habilitados por defecto en producción.
+// Esto permite a cualquier atacante descargar el esquema de base de datos relacional completo.
+import { ApolloServer } from '@apollo/server';
+import { startStandaloneServer } from '@apollo/server/standalone';
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  // Al no definirse explícitamente, puede quedar expuesto según las variables de entorno
+});
+Código Optimizado (TypeScript/Apollo Server)
+TypeScript
+// BIEN: Deshabilitar explícitamente la introspección y las herramientas de desarrollo 
+// en entornos productivos mediante variables de control inmutables.
+import { ApolloServer } from '@apollo/server';
+import { ApolloServerPluginLandingPageDisabled } from '@apollo/server/plugin/disabled';
+const isProduction = process.env.NODE_ENV === 'production';
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  introspection: !isProduction, // Deshabilitar introspección de manera tajante en producción
+  plugins: isProduction 
+    ? [ApolloServerPluginLandingPageDisabled()] // Desactivar la interfaz gráfica de consultas
+    : [],
+});
+PA-05-03-842: DoS por Consultas GraphQL Profundas o Recursivas (Query Depth)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Mitigar el agotamiento de CPU/RAM de los servidores GraphQL limitando la profundidad de las consultas dynamic-nested a un máximo de 5 niveles.
+Código Vulnerable (TypeScript/Express GraphQL)
+TypeScript
+// MAL: El servidor procesa consultas GraphQL recursivas sin validar su profundidad.
+// Un payload recursivo (ej: user { friends { friends { friends ... } } }) tira el servicio.
+import express from 'express';
+import { createHandler } from 'graphql-http/lib/use/express';
+import { schema } from './schema';
+const app = express();
+app.all('/graphql', createHandler({ schema }));
+Código Optimizado (TypeScript/Express GraphQL)
+TypeScript
+// BIEN: Implementar validación de complejidad de consulta y profundidad máxima (Query Depth)
+// utilizando analizadores AST antes de ejecutar la petición en el motor GraphQL.
+import express from 'express';
+import { createHandler } from 'graphql-http/lib/use/express';
+import { schema } from './schema';
+import depthLimit from 'graphql-depth-limit';
+import { parse, validate } from 'graphql';
+const app = express();
+app.use('/graphql', express.json(), (req, res, next) => {
+    const { query } = req.body;
+    if (!query) return next();
+    try {
+        const ast = parse(query);
+        // Validar que la consulta no exceda una profundidad lógica de 4 niveles
+        const errors = validate(schema, ast, [depthLimit(4)]);
+        if (errors.length > 0) {
+            return res.status(400).json({ errors: [{ message: "Query depth limit exceeded" }] });
+        }
+    } catch (err) {
+        return res.status(400).json({ errors: [{ message: "Invalid GraphQL syntax" }] });
+    }
+    next();
+});
+app.all('/graphql', createHandler({ schema }));
+PA-05-03-843: Inyección de Consultas por Lote (Batching Attack) en GraphQL
+Severidad: Alta
+Mapeo CWE: CWE-307 (Improper Restriction of Excessive Authentication Attempts)
+Métricas Operacionales: Limitar el número de operaciones por lote permitidas en una sola petición HTTP (máximo 5 operaciones) para evitar ataques de fuerza bruta en un único request bypassando rate-limiters.
+Código Vulnerable (TypeScript/Apollo Server)
+TypeScript
+// MAL: Habilitar batching sin controles estrictos de volumen de ejecución interna.
+// Permite miles de intentos de login en una sola petición HTTP simulando operaciones masivas.
+import { ApolloServer } from '@apollo/server';
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  allowBatchedHttpRequests: true, // Vulnerable a bypass de Rate-Limiting por lote
+});
+Código Optimizado (TypeScript/Apollo Server)
+TypeScript
+// BIEN: Deshabilitar el batching o restringir severamente la cantidad de peticiones concurrentes
+// mediante analizadores middleware personalizados que controlen el array de solicitudes.
+import express from 'express';
+import { ApolloServer } from '@apollo/server';
+import { expressMiddleware } from '@apollo/server/express4';
+const app = express();
+const server = new ApolloServer({ typeDefs, resolvers });
+app.use('/graphql', express.json(), (req, res, next) => {
+    // Si se recibe un lote de peticiones (formato array)
+    if (Array.isArray(req.body)) {
+        const MAX_BATCH_SIZE = 3;
+        if (req.body.length > MAX_BATCH_SIZE) {
+            return res.status(400).json({ 
+                error: `Security exception: Batch size exceeds limit of ${MAX_BATCH_SIZE}` 
+            });
+        }
+    }
+    next();
+});
+PA-05-03-844: Deserialización de Objetos Insegura en Java RMI / JMX
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Bloquear la instanciación de clases dinámicas prohibiendo la carga de firmas de clases de frameworks externos utilizando filtros de deserialización nativos (JEP 290).
+Código Vulnerable (Java)
+Java
+// MAL: Deserializar objetos directamente desde una conexión de red socket.
+// Permite a un atacante enviar gadgets (como Apache Commons Collections) y ejecutar código (RCE).
+import java.io.*;
+import java.net.*;
+public class InsecureServer {
+    public void listen(int port) throws Exception {
+        ServerSocket server = new ServerSocket(port);
+        while(true) {
+            Socket s = server.accept();
+            ObjectInputStream ois = new ObjectInputStream(s.getInputStream());
+            Object obj = ois.readObject(); // Deserialización ciega sin filtros
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Implementar un filtro de deserialización estricto (ObjectInputFilter)
+// que defina explícitamente qué clases y paquetes están permitidos en el flujo.
+import java.io.*;
+import java.net.*;
+public class SecureServer {
+    public void listenSecure(int port) throws Exception {
+        ServerSocket server = new ServerSocket(port);
+        while(true) {
+            Socket s = server.accept();
+            ObjectInputStream ois = new ObjectInputStream(s.getInputStream());
+            // Aplicar filtro estricto JEP 290: Solo permitir clases DTO propias y rechazar el resto
+            ObjectInputFilter filter = ObjectInputFilter.Config.createFilter(
+                "com.myfirm.dto.*;java.base/*;!*" // !* deniega todo lo que no coincida explícitamente
+            );
+            ois.setObjectInputFilter(filter);
+            Object obj = ois.readObject(); 
+        }
+    }
+}
+PA-05-03-845: Deserialización Insegura en Python usando la librería pickle
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Erradicar el uso de la librería pickle para el procesamiento de datos provistos por clientes o sistemas no firmados criptográficamente.
+Código Vulnerable (Python)
+Python
+# MAL: Cargar flujos serializados pickle procedentes del cliente. Un payload con
+# el método mágico __reduce__ puede invocar llamadas directas al sistema operativo (RCE).
+from flask import Flask, request
+import pickle
+import base64
+app = Flask(__name__)
+@app.route('/session')
+def load_session():
+    cookie_data = request.cookies.get('session_data')
+    # Deserialización directa sin validar firma o integridad
+    data = pickle.loads(base64.b64decode(cookie_data))
+    return f"Welcome back, {data['user']}"
+Código Optimizado (Python)
+Python
+# BIEN: Reemplazar el formato pickle por estructuras de datos planas seguras como JSON,
+# firmando criptográficamente el payload mediante HMAC para evitar manipulaciones.
+from flask import Flask, request, abort
+import itsdangerous
+import json
+app = Flask(__name__)
+# Clave secreta fuerte guardada de forma segura en las variables de entorno de producción
+app.config['SECRET_KEY'] = 'secure-application-cryptographic-salt-key-998811'
+@app.route('/session')
+def load_session_secure():
+    cookie_data = request.cookies.get('session_data')
+    if not cookie_data:
+        abort(400, "Missing session metadata")
+    # Utilizar un serializador seguro y firmado de forma asimétrica/simétrica
+    serializer = itsdangerous.URLSafeSerializer(app.config['SECRET_KEY'], serializer=json)
+    try {
+        # loads() valida la firma digital antes de decodificar el formato JSON plano
+        data = serializer.loads(cookie_data)
+        return f"Welcome back, {data.get('user')}"
+    except itsdangerous.BadSignature:
+        abort(403, "Tampering detected in session fingerprint")
+PA-05-03-846: Deserialización Insegura en Node.js mediante node-serialize
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Prohibir el uso de node-serialize o deserializadores dinámicos basados en la función eval(), forzando el uso de serializaciones puramente estáticas e inmutables.
+Código Vulnerable (JavaScript/Node.js)
+JavaScript
+// MAL: node-serialize permite almacenar definiciones de funciones autoejecutables.
+// Un atacante puede enviar un JSON con una IIFE: "{"rce":"_$$ND_FUNC$$_function(){...}()"}"
+const express = require('express');
+const serialize = require('node-serialize');
+const app = express();
+app.get('/unserialize', (req, res) => {
+    const rawData = req.query.data;
+    const obj = serialize.unserialize(rawData); // RCE instantáneo
+    res.send(`User target processed: ${obj.username}`);
+});
+Código Optimizado (JavaScript/Node.js)
+JavaScript
+// BIEN: Emplear parsing JSON nativo que no evalúe funciones ni permita 
+// la modificación del prototipo global del motor V8 (Prototype Pollution).
+const express = require('express');
+const app = express();
+app.get('/unserialize', (req, res) => {
+    const rawData = req.query.data;
+    if (!rawData) {
+        return res.status(400).send("Bad Request: Data is missing");
+    }
+    try {
+        // El parseador estándar JSON no ejecuta código ni instancía clases mágicas
+        const obj = JSON.parse(rawData);
+        // Sanitizar y validar la estructura esperada
+        if (typeof obj.username !== 'string') {
+            return res.status(400).send("Invalid format");
+        }
+        res.send(`User target processed safely: ${obj.username}`);
+    } catch (e) {
+        res.status(400).send("Malformed JSON data");
+    }
+});
+PA-05-03-847: Deserialización Insegura en .NET con TypeNameHandling de Json.NET
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Forzar que la propiedad TypeNameHandling de Newtonsoft.Json se establezca en None para evitar la instanciación de objetos del sistema (.NET Gadgets) maliciosos.
+Código Vulnerable (C#/.NET)
+C#
+// MAL: Configurar JsonSerializerSettings con TypeNameHandling que no sea None.
+// Permite que la cadena JSON especifique la clase .NET que se va a construir dinámicamente.
+using Newtonsoft.Json;
+public class SessionManager {
+    public object RestoreSession(string payload) {
+        var settings = new JsonSerializerSettings {
+            TypeNameHandling = TypeNameHandling.All // Altamente peligroso
+        };
+        return JsonConvert.DeserializeObject(payload, settings);
+    }
+}
+Código Optimizado (C#/.NET)
+C#
+// BIEN: Configurar de forma explícita TypeNameHandling.None y forzar que el método 
+// deserialice únicamente hacia una clase DTO fuertemente tipada y sellada.
+using Newtonsoft.Json;
+using System;
+public sealed class UserSessionDto {
+    public string Username { get; set; }
+    public string Role { get; set; }
+}
+public class SessionManagerSecure {
+    public UserSessionDto RestoreSessionSecure(string payload) {
+        var settings = new JsonSerializerSettings {
+            TypeNameHandling = TypeNameHandling.None, // No se admiten especificaciones de clase dinámicas
+            MaxDepth = 5 // Limitar la recursión de anidamiento
+        };
+        try {
+            // Deserialización estrictamente tipada
+            return JsonConvert.DeserializeObject<UserSessionDto>(payload, settings);
+        } catch (JsonException) {
+            throw new ArgumentException("Session payload corrupted or violating strict format");
+        }
+    }
+}
+PA-05-03-848: Exposición de Endpoints de Documentación de API (Swagger/OpenAPI) con Acceso de Escritura
+Severidad: Media
+Mapeo CWE: CWE-213 (Exposure of Sensitive Information Due to Incompatible Schemas)
+Métricas Operacionales: Proteger las rutas de documentación técnica de APIs restringiéndolas tras autenticación fuerte o limitando su despliegue exclusivamente en entornos de desarrollo y staging.
+Código Vulnerable (TypeScript/NestJS)
+TypeScript
+// MAL: Documentación expuesta públicamente en producción sin mecanismos de control de acceso,
+// permitiendo ingeniería inversa y análisis de vulnerabilidades automatizado a atacantes externos.
+import { NestFactory } from '@nestjs/core';
+import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
+import { AppModule } from './app.module';
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  const config = new DocumentBuilder().setTitle('Core API').build();
+  const document = SwaggerModule.createDocument(app, config);
+  SwaggerModule.setup('api/docs', app, document); // Expuesto sin autenticación
+  await app.listen(3000);
+}
+Código Optimizado (TypeScript/NestJS)
+TypeScript
+// BIEN: Condicionar la exposición de la documentación de la API al entorno de desarrollo
+// o proteger la ruta utilizando un middleware de autenticación básica (Basic Auth) robusto.
+import { NestFactory } from '@nestjs/core';
+import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
+import { AppModule } from './app.module';
+import basicAuth from 'express-basic-auth';
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  const isProduction = process.env.NODE_ENV === 'production';
+  if (isProduction) {
+    // Proteger el endpoint de Swagger bajo credenciales seguras
+    app.use('/api/docs', basicAuth({
+        users: { 'ops-admin': process.env.SWAGGER_PASS || 'fallback-supersecure-pass' },
+        challenge: true
+    }));
+  }
+  const config = new DocumentBuilder().setTitle('Core API').build();
+  const document = SwaggerModule.createDocument(app, config);
+  SwaggerModule.setup('api/docs', app, document);
+  await app.listen(3000);
+}
+PA-05-03-849: Fuga de Datos Sensibles en Mensajes de Error de API REST (Stack Traces)
+Severidad: Media
+Mapeo CWE: CWE-209 (Generation of Error Message Containing Sensitive Information)
+Métricas Operacionales: Garantizar que ningún entorno productivo retorne trazas de pila (stack traces), consultas de bases de datos o rutas internas de archivos del sistema en la respuesta JSON.
+Código Vulnerable (Python/Flask)
+Python
+# MAL: Retornar la excepción cruda directamente al cliente. Revela bases de datos,
+# variables internas de código y arquitecturas de librerías del sistema en el error.
+from flask import Flask, jsonify
+app = Flask(__name__)
+@app.route('/compute')
+def compute():
+    try:
+        1 / 0
+    except Exception as e:
+        return jsonify({"error": str(e), "traceback": e.__class__.__name__}), 500
+Código Optimizado (Python/Flask)
+Python
+# BIEN: Capturar errores de forma centralizada y retornar respuestas opacas y genéricas,
+# almacenando los detalles técnicos y trazas de pila de manera segura en archivos de log de acceso restringido.
+from flask import Flask, jsonify
+import logging
+app = Flask(__name__)
+# Configurar logs para auditoría interna
+logging.basicConfig(filename='/var/log/app_errors.log', level=logging.ERROR)
+@app.errorhandler(Exception)
+def handle_unexpected_error(error):
+    # Loguear el error completo con el traceback de forma interna
+    logging.exception("An unhandled exception occurred")
+    # Retornar una respuesta neutral y opaca
+    response = jsonify({
+        "status": "fail",
+        "message": "An internal system failure occurred. Please contact the administrator with reference ID."
+    })
+    return response, 500
+PA-05-03-850: Exposición de Archivos de Configuración de API en Rutas Públicas (/.env)
+Severidad: Crítica
+Mapeo CWE: CWE-552 (Files or Directories Accessible to External Parties)
+Métricas Operacionales: Asegurar que el servidor web de archivos estáticos tenga prohibido por directivas del sistema el servicio de cualquier archivo con prefijo . u otras extensiones de configuración (.env, .yaml, .ini).
+Código Vulnerable (TypeScript/Node.js Express Static)
+TypeScript
+// MAL: El middleware de archivos estáticos apunta directamente a la raíz de la aplicación,
+// exponiendo involuntariamente el archivo de variables de entorno '.env' que contiene credenciales críticas.
+import express from 'express';
+import path from 'path';
+const app = express();
+app.use(express.static(path.join(__dirname, '../'))); // Error crítico: Expone la raíz del proyecto
+Código Optimizado (TypeScript/Node.js Express Static)
+TypeScript
+// BIEN: Diseñar y estructurar un directorio aislado para recursos públicos independientes (ej. 'public')
+// y bloquear cualquier acceso a archivos ocultos (dotfiles) de forma proactiva.
+import express from 'express';
+import path from 'path';
+const app = express();
+// 1. Limitar el contenido servido al subdirectorio dedicado "public"
+app.use(express.static(path.join(__dirname, '../public'), {
+    dotfiles: 'ignore', // Ignorar y descartar solicitudes a archivos que comiencen con "."
+    index: false
+}));
+PA-05-03-851: Falta de Límite de Tamaño de Carga Útil (Payload) en Endpoints REST
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Mitigar el riesgo de denegación de servicio por agotamiento de búfer limitando las cargas útiles JSON entrantes a un tamaño estricto (máximo 1MB para operaciones estándar).
+Código Vulnerable (TypeScript/Express Parse)
+TypeScript
+// MAL: El parseador JSON de Express se incluye sin restricciones de tamaño.
+// Permite solicitudes POST de gigabytes de peso, saturando instantáneamente el buffer del nodo de red.
+import express from 'express';
+const app = express();
+app.use(express.json()); // Permite cualquier tamaño de payload
+Código Optimizado (TypeScript/Express Parse)
+TypeScript
+// BIEN: Configurar límites rígidos de longitud de bytes en cada parseador de payloads
+// e interceptar errores de límite excedido de manera limpia.
+import express, { Request, Response, NextFunction } from 'express';
+const app = express();
+// Forzar un límite máximo de 50KB para peticiones JSON estándar
+app.use(express.json({ limit: '50kb' }));
+// Middleware para gestionar excepciones por carga de payload sobredimensionado
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+    if (err.type === 'entity.too.large') {
+        return res.status(413).json({ 
+            error: "Security Policy Violation: Target payload body size exceeds maximum limit" 
+        });
+    }
+    next(err);
+});
+PA-05-03-852: Ataques de Inyección NoSQL en REST APIs mediante Manipulación de Tipos JSON
+Severidad: Alta
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in a Command ('Injection'))
+Métricas Operacionales: Sanitizar e impedir la aceptación de valores de tipo objeto/diccionario en parámetros dinámicos donde se requieran estrictamente cadenas de texto (Strings).
+Código Vulnerable (JavaScript/Node.js Mongoose)
+JavaScript
+// MAL: Pasar el objeto req.body directamente a la consulta de Mongoose.
+// Si el cliente envía {"password": {"$ne": "admin"}}, se iniciará la sesión de forma ilegítima.
+const express = require('express');
+const User = require('./models/User');
+const app = express();
+app.post('/login', async (req, res) => {
+    // Si req.body es {"username": "admin", "password": {"$ne": null}}
+    const user = await User.findOne({ 
+        username: req.body.username, 
+        password: req.body.password 
+    });
+    res.json(user);
+});
+Código Optimizado (JavaScript/Node.js Mongoose)
+JavaScript
+// BIEN: Forzar que las variables de la consulta sean estrictamente tipadas como valores primitivos,
+// o utilizar sanitizadores automáticos de NoSQL para purgar operadores dinámicos (como '$').
+const express = require('express');
+const User = require('./models/User');
+const mongoSanitize = require('express-mongo-sanitize');
+const app = express();
+app.use(express.json());
+app.use(mongoSanitize()); // Remueve de fábrica claves que comiencen con "$" o que contengan "."
+app.post('/login', async (req, res) => {
+    const { username, password } = req.body;
+    // Forzar validación de tipo para garantizar que sean strings planos
+    if (typeof username !== 'string' || typeof password !== 'string') {
+        return res.status(400).json({ error: "Invalid input types" });
+    }
+    const user = await User.findOne({ 
+        username: username, 
+        password: password 
+    });
+    res.json(user);
+});
+PA-05-03-853: Falta de Validación de Esquema JSON de Entrada (JSON Schema Enforcement)
+Severidad: Alta
+Mapeo CWE: CWE-20 (Improper Input Validation)
+Métricas Operacionales: Garantizar que ninguna petición con cuerpo JSON sea procesada por el controlador sin haber superado una validación estricta de esquema y tipos de datos en la capa de frontera de la API.
+Código Vulnerable (Python/Flask Manual Parsing)
+Python
+# MAL: Procesar los datos de entrada leyendo propiedades dinámicas del diccionario.
+# No valida propiedades requeridas, tipos de datos ni campos adicionales maliciosos.
+from flask import Flask, request, jsonify
+app = Flask(__name__)
+@app.route('/create-profile', methods=['POST'])
+def create_profile():
+    data = request.json
+    # Vulnerable a inyección de campos, asignación masiva o crashes por valores nulos
+    save_to_db(data['username'], data['age'])
+    return jsonify({"status": "success"})
+Código Optimizado (Python/Flask Schema Validation)
+Python
+# BIEN: Utilizar librerías robustas de modelado de datos como Pydantic para validar
+# de manera rigurosa las propiedades requeridas, tipos de datos, longitudes y formatos.
+from flask import Flask, request, jsonify
+from pydantic import BaseModel, Field, ValidationError
+app = Flask(__name__)
+# Definir un esquema con restricciones estrictas para la entrada de datos
+class ProfileSchema(BaseModel):
+    username: str = Field(..., min_length=3, max_length=20, pattern="^[a-zA-Z0-9_]+$")
+    age: int = Field(..., ge=18, le=120)
+    # Bloquear campos adicionales no definidos explícitamente en el esquema
+    class Config:
+        extra = "forbid"
+@app.route('/create-profile', methods=['POST'])
+def create_profile_secure():
+    try:
+        # Parsear y validar de manera determinista el esquema JSON
+        validated_data = ProfileSchema(**request.json)
+    except ValidationError as e:
+        return jsonify({"errors": e.errors()}), 400
+    save_to_db(validated_data.username, validated_data.age)
+    return jsonify({"status": "success"})
+def save_to_db(user, age): pass
+PA-05-03-854: Inyección de Cabeceras JWT para Evasión de Firma (JWT Algorithm Confusion)
+Severidad: Crítica
+Mapeo CWE: CWE-347 (Improper Verification of Cryptographic Signature)
+Métricas Operacionales: Impedir la evasión de autenticación invalidando dinámicamente tokens firmados con el algoritmo "none" o rechazando llaves públicas como simétricas (HMAC).
+Código Vulnerable (Go/JWT Standard Parsing)
+Go
+// MAL: El parseador de tokens delega ciegamente la obtención de la clave de validación
+// en el algoritmo especificado en la cabecera del token recibido, permitiendo usar "none" o HMAC.
+package main
+import (
+"fmt"
+"github.com/golang-jwt/jwt/v4"
+)
+func VerifyTokenVulnerable(tokenString string) (*jwt.Token, error) {
+return jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
+// Vulnerable: Acepta cualquier método de firma especificado en la cabecera del propio token
+return []byte("my-public-key-or-secret"), nil
+})
+}
+Código Optimizado (Go/JWT Enforce Verification)
+Go
+// BIEN: Forzar de forma inmutable a nivel de código el algoritmo de verificación esperado
+// (ej. forzar exclusivamente HS256) antes de proceder a la verificación criptográfica.
+package main
+import (
+"errors"
+"fmt"
+"github.com/golang-jwt/jwt/v4"
+)
+var mySecretHMACKey = []byte("my-corporate-hmac-key-highly-protected")
+func VerifyTokenOptimized(tokenString string) (*jwt.Token, error) {
+return jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
+// Validar de forma explícita que el método de firma del token sea estrictamente el esperado
+if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+return nil, fmt.Errorf("unexpected signing algorithm: %v", token.Header["alg"])
+}
+// Verificar que el algoritmo exacto sea HS256
+if token.Method.Alg() != "HS256" {
+return nil, errors.New("unauthorized token signing algorithm")
+}
+return mySecretHMACKey, nil
+})
+}
+PA-05-03-855: Falta de Revocación de Tokens Expirados en Caché de Gateway (Token Side-Channel)
+Severidad: Alta
+Mapeo CWE: CWE-613 (Insufficient Session Expiration)
+Métricas Operacionales: Garantizar que el API Gateway consulte periódicamente un almacenamiento distribuido de baja latencia (ej. Redis/Cluster) para validar la lista de tokens revocados (Blacklist) en lugar de depender exclusivamente de la marca de tiempo de expiración integrada.
+Código Vulnerable (TypeScript/API Gateway Custom Logic)
+TypeScript
+// MAL: El Gateway asume que si un token JWT no ha alcanzado su 'exp' y la firma es válida,
+// entonces es legítimo, ignorando si el usuario revocó la sesión o cambió de privilegios recientemente.
+import { Request, Response, NextFunction } from 'express';
+import jwt from 'jsonwebtoken';
+export function checkToken(req: Request, res: Response, next: NextFunction) {
+    const token = req.headers['authorization']?.split(' ')[1];
+    if (!token) return res.sendStatus(401);
+    jwt.verify(token, 'key_secret', (err, decoded) => {
+        if (err) return res.sendStatus(403);
+        // Pasa directamente: El token robado sigue siendo válido hasta su fecha de caducidad física
+        next();
+    });
+}
+Código Optimizado (TypeScript/API Gateway Custom Logic)
+TypeScript
+// BIEN: Añadir un paso de validación rápida contra Redis para confirmar si el identificador
+// único del token (jti) o el token completo no se encuentra listado como revocado.
+import { Request, Response, NextFunction } from 'express';
+import jwt from 'jsonwebtoken';
+import { RedisClient } from './redis'; // Cliente configurado en cluster
+interface CustomJwtPayload extends jwt.JwtPayload {
+    jti?: string;
+}
+export async function checkTokenSecure(req: Request, res: Response, next: NextFunction) {
+    const token = req.headers['authorization']?.split(' ')[1];
+    if (!token) return res.sendStatus(401);
+    try {
+        const decoded = jwt.verify(token, 'key_secret') as CustomJwtPayload;
+        if (!decoded.jti) {
+            return res.status(401).send("Forbidden token layout: Missing ID metadata");
+        }
+        // Consultar si el identificador único del token ha sido invalidado
+        const isRevoked = await RedisClient.get(`revoked_token:${decoded.jti}`);
+        if (isRevoked) {
+            return res.status(401).json({ error: "Access Denied: Token has been revoked" });
+        }
+        next();
+    } catch (err) {
+        return res.sendStatus(403);
+    }
+}
+PA-05-03-856: Vulnerabilidad de Sobreescritura de Parámetros Masiva (Mass Assignment)
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improperly Controlled Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Denegar la asignación directa de objetos de entrada del cliente a las entidades de negocio persistentes de base de datos utilizando capas DTO exclusivas.
+Código Vulnerable (C#/.NET Controller)
+C#
+// MAL: El método asocia las propiedades directamente con la clase del modelo User.
+// Si el cliente inyecta "IsAdmin": true en la petición JSON, la propiedad se actualizará en base de datos.
+using Microsoft.AspNetCore.Mvc;
+[ApiController]
+[Route("api/users")]
+public class UserController : ControllerBase {
+    [HttpPut("update")]
+    public IActionResult UpdateProfile([FromBody] User userModel) {
+        _dbContext.Users.Update(userModel); // Actualización ciega
+        _dbContext.SaveChanges();
+        return Ok();
+    }
+}
+Código Optimizado (C#/.NET Controller)
+C#
+// BIEN: Mapear explícitamente de forma estricta los campos que el cliente tiene permitido actualizar
+// mediante una clase exclusiva DTO (Data Transfer Object) y omitir propiedades sensibles del modelo de datos.
+using Microsoft.AspNetCore.Mvc;
+public sealed class UpdateProfileDto {
+    public string FirstName { get; set; }
+    public string LastName { get; set; }
+    public string PhoneNumber { get; set; }
+}
+[ApiController]
+[Route("api/users")]
+public class UserControllerSecure : ControllerBase {
+    [HttpPut("update")]
+    public IActionResult UpdateProfileSecure([FromBody] UpdateProfileDto dto) {
+        var userId = GetCurrentUserId();
+        var existingUser = _dbContext.Users.Find(userId);
+        if (existingUser == null) return NotFound();
+        // Asignación manual y estrictamente controlada
+        existingUser.FirstName = dto.FirstName;
+        existingUser.LastName = dto.LastName;
+        existingUser.PhoneNumber = dto.PhoneNumber;
+        _dbContext.Users.Update(existingUser);
+        _dbContext.SaveChanges();
+        return Ok("Profile updated securely");
+    }
+    private int GetCurrentUserId() => 123; // Simulación
+}
+PA-05-03-857: Falta de Control de Acceso basado en Atributos (ABAC) en APIs Multi-inquilino (IDOR)
+Severidad: Crítica
+Mapeo CWE: CWE-639 (Authorization Bypass Through User-Controlled Key)
+Métricas Operacionales: Garantizar que todas las consultas de API validen de forma mandatoria que el tenant_id y el user_id de la sesión coincidan exactamente con la entidad propietaria del recurso accedido.
+Código Vulnerable (TypeScript/Node.js)
+TypeScript
+// MAL: El endpoint devuelve información del recurso basándose únicamente en el ID 
+// que recibe de la URL. Facilita que un usuario autenticado de otra compañía consulte datos de terceros (IDOR).
+import express from 'express';
+const app = express();
+app.get('/api/tenants/invoices/:invoiceId', async (req, res) => {
+    // Busca y expone la factura directamente sin comprobar el origen corporativo de la sesión
+    const invoice = await InvoiceDb.findById(req.params.invoiceId);
+    res.json(invoice);
+});
+Código Optimizado (TypeScript/Node.js)
+TypeScript
+// BIEN: Validar explícitamente en la consulta que el ID del recurso consultado 
+// pertenezca al `tenantId` de la sesión del usuario obtenida del token verificado.
+import express, { Response } from 'express';
+const app = express();
+interface AuthenticatedRequest extends express.Request {
+    userSession?: {
+        tenantId: string;
+        userId: string;
+    };
+}
+app.get('/api/tenants/invoices/:invoiceId', async (req: AuthenticatedRequest, res: Response) => {
+    const session = req.userSession;
+    if (!session) {
+        return res.status(401).json({ error: "Session identification missing" });
+    }
+    // Filtrar de forma mandatoria por el ID del recurso y por el Tenant ID inyectado
+    const invoice = await InvoiceDb.findOne({
+        _id: req.params.invoiceId,
+        tenantId: session.tenantId // Forzar el aislamiento del contexto de datos
+    });
+    if (!invoice) {
+        return res.status(404).json({ error: "Resource not found or access restricted" });
+    }
+    res.json(invoice);
+});
+PA-05-03-858: Inyección SQL a través de Parámetros de Ordenamiento Dinámico (ORDER BY)
+Severidad: Alta
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Limitar y validar de forma estricta los nombres de las columnas que se admiten en la directiva de ordenamiento contra un listado estático predefinido (Allowlist).
+Código Vulnerable (Python/SQLAlchemy Raw)
+Python
+# MAL: Concatenar el parámetro de ordenamiento directamente en la cadena de consulta SQL.
+# Las consultas parametrizadas clásicas no protegen nombres de columnas u operadores ORDER BY.
+from flask import Flask, request
+from database import db_session
+app = Flask(__name__)
+@app.route('/users')
+def list_users():
+    sort_column = request.args.get('sort', 'id')
+    # Vulnerable a Inyección SQL basada en tiempo/booleana en el ORDER BY
+    query = f"SELECT id, username FROM users ORDER BY {sort_column} ASC"
+    result = db_session.execute(query)
+    return serialize_users(result)
+Código Optimizado (Python/SQLAlchemy Raw)
+Python
+# BIEN: Validar que el parámetro ingresado pertenezca rigurosamente a un listado cerrado
+# de nombres de columna válidos del esquema actual, aplicando un mecanismo de escape estricto.
+from flask import Flask, request, abort
+from database import db_session
+app = Flask(__name__)
+# Listado estático inmutable de columnas que pueden ser ordenadas de forma dinámica
+ALLOWED_SORT_COLUMNS = {
+    'id': 'id',
+    'username': 'username',
+    'created_at': 'created_at'
+}
+@app.route('/users')
+def list_users_secure():
+    user_sort = request.args.get('sort', 'id').lower().strip()
+    # Validar rigurosamente el parámetro de entrada
+    if user_sort not in ALLOWED_SORT_COLUMNS:
+        abort(400, "Invalid column specification for sorting parameters")
+    sanitized_column = ALLOWED_SORT_COLUMNS[user_sort]
+    # La inyección se hace imposible ya que el valor se mapea contra un conjunto seguro inmutable
+    query = f"SELECT id, username FROM users ORDER BY {sanitized_column} ASC"
+    result = db_session.execute(query)
+    return serialize_users(result)
+def serialize_users(res): return []
+PA-05-03-859: Exposición Insegura de Canales gRPC sin Cifrado TLS (gRPC Insecure Connections)
+Severidad: Crítica
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: Deshabilitar por completo las conexiones de transporte inseguras (insecure credentials) en clientes y servidores gRPC productivos, exigiendo cifrado TLS con algoritmos modernos.
+Código Vulnerable (Go/gRPC Server Initialization)
+Go
+// MAL: Iniciar el servidor gRPC utilizando credenciales inseguras en texto plano.
+// Permite la interceptación completa de la trama binaria de datos sensibles en tránsito.
+package main
+import (
+"google.golang.org/grpc"
+"net"
+)
+func startGrpcServer() {
+lis, _ := net.Listen("tcp", ":50051")
+// Vulnerable: Canal de comunicación expuesto en texto plano
+s := grpc.NewServer()
+_ = s.Serve(lis)
+}
+Código Optimizado (Go/gRPC Server Initialization)
+Go
+// BIEN: Configurar y forzar el uso de credenciales de transporte seguras (TLS/Credentials) 
+// utilizando certificados digitales válidos firmados por una CA reconocida.
+package main
+import (
+"google.golang.org/grpc"
+"google.golang.org/grpc/credentials"
+"log"
+"net"
+)
+func startGrpcServerSecure() {
+lis, err := net.Listen("tcp", ":50051")
+if err != nil {
+log.Fatalf("Failed to listen: %v", err)
+}
+// Cargar credenciales TLS
+creds, err := credentials.NewServerTLSFromFile(
+"/etc/ssl/certs/grpc-server.crt",
+"/etc/ssl/certs/grpc-server.key",
+)
+if err != nil {
+log.Fatalf("Failed to load TLS certificates: %v", err)
+}
+// Crear el servidor gRPC forzando el transporte cifrado
+s := grpc.NewServer(grpc.Creds(creds))
+log.Println("gRPC Server started on port 50051 (TLS Active)")
+if err := s.Serve(lis); err != nil {
+log.Fatalf("Failed to serve: %v", err)
+}
+}
+PA-05-03-860: Vulnerabilidad de Inyección de Rutas en API Gateways por Configuración Dinámica
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Impedir la creación dinámica o arbitraria de reglas de ruteo de red en el API Gateway a partir de parámetros no validados provistos directamente por el cliente en cabeceras o peticiones de enrutado.
+Código Vulnerable (JavaScript/Node.js Custom Gateway Proxy)
+JavaScript
+// MAL: El enrutador intermedio extrae el destino de la redirección de forma dinámica 
+// utilizando cabeceras ingresadas por el cliente, lo que expone servicios internos (SSRF).
+const express = require('express');
+const axios = require('axios');
+const app = express();
+app.use('/api/gateway', async (req, res) => {
+    const targetService = req.headers['x-target-service']; 
+    // Un atacante puede definir "http://localhost:9200" (Elasticsearch local) para exfiltrar datos
+    const response = await axios.get(`${targetService}${req.url}`);
+    res.send(response.data);
+});
+Código Optimizado (JavaScript/Node.js Custom Gateway Proxy)
+JavaScript
+// BIEN: Definir un mapa estático cerrado de ruteo interno (Route Map) e impedir 
+// que cualquier parámetro dinámico o cabecera arbitraria defina el destino físico de la conexión.
+const express = require('express');
+const axios = require('axios');
+const app = express();
+// Listado seguro de microservicios internos registrados oficialmente
+const SERVICE_ROUTES = {
+    'users': 'http://internal-users-service.local:8081',
+    'orders': 'http://internal-orders-service.local:8082',
+    'billing': 'http://internal-billing-service.local:8083'
+};
+app.use('/api/gateway/:serviceKey', async (req, res) => {
+    const serviceKey = req.params.serviceKey;
+    // Verificar si el microservicio destino existe en el mapa de control estático
+    if (!Object.prototype.hasOwnProperty.call(SERVICE_ROUTES, serviceKey)) {
+        return res.status(404).json({ error: "Routing exception: Destination service not mapped" });
+    }
+    const targetBaseUrl = SERVICE_ROUTES[serviceKey];
+    const targetUrl = `${targetBaseUrl}${req.url}`;
+    try {
+        const response = await axios({
+            method: req.method,
+            url: targetUrl,
+            data: req.body,
+            headers: { 
+                'X-Gateway-Auth-Token': process.env.GATEWAY_INTERNAL_SECRET || 'secret' 
+            },
+            timeout: 5000 // Limitar tiempos de conexión física
+        });
+        res.status(response.status).send(response.data);
+    } catch (error) {
+        res.status(502).json({ error: "Communication breakdown with upstream microservice" });
+    }
+});

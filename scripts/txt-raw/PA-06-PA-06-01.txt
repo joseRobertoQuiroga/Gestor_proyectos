@@ -1,0 +1,655 @@
+﻿Como Auditor de Seguridad Principal e Ingeniero de Gobernanza de Software, procederé a realizar y estructurar formalmente la investigación técnica detallada del Dominio 6 (Validación de Datos, Sanitización y Manejo de Entradas de Usuario), abordando específicamente su Subdominio 6.1 (Secuencias de Comandos en Sitios Cruzados [XSS] Almacenado, Reflejado y Basado en DOM) de forma exhaustiva.
+A continuación, se presentan los 20 puntos de control técnicos normativos (del identificador PA-06-01-1001 al PA-06-01-1020), respetando rigurosamente el formato incremental, la numeración de base de conocimientos RAG, los mapeos de vulnerabilidad de la industria (CWE), métricas de impacto operativo y directrices de código seguro basadas en la norma RULE-0001.
+INVESTIGACIONES DE GOBERNANZA TÉCNICA — LOTE 07 (DOMINIO 6)
+BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+PA-06-01-1001: Sanitización Defectuosa de Atributos HTML dinámicos en Angular (bypassSecurityTrustHtml)
+Severidad: CRÍTICO
+Mapeo CWE: CWE-79 (Improper Neutralization of Input During Web Page Generation / Cross-Site Scripting)
+Métricas Operacionales: Reducción a 0% de inyecciones XSS basadas en bypass de seguridad del framework mediante el uso sistemático de validadores automáticos de tipado abstracto de confianza.
+1. Diagnóstico Técnico e Incumplimiento
+El uso indebido de los métodos de desprotección nativos de Angular como bypassSecurityTrustHtml, bypassSecurityTrustScript o bypassSecurityTrustStyle desactiva por completo el analizador contextual integrado (DomSanitizer). Esto introduce un fallo crítico de inyección de código si la entrada del usuario es concatenada o interpretada directamente sin un paso previo de sanitización criptográfica o sintáctica estricta, permitiendo que un payload de script malicioso se ejecute bajo el dominio y la sesión del usuario víctima.
+2. Evidencia del Hallazgo
+TypeScript
+// MAL: Desactiva de forma deliberada el mecanismo de seguridad nativo de Angular con una entrada cruda de usuario.
+import { Component, OnInit } from '@angular/core';
+import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
+@Component({
+  selector: 'app-unsafe-profile',
+  template: `<div [innerHTML]="trustedBio"></div>`
+})
+export class UnsafeProfileComponent implements OnInit {
+  trustedBio!: SafeHtml;
+  constructor(private sanitizer: DomSanitizer) {}
+  ngOnInit() {
+    const rawUserInput = new URLSearchParams(window.location.search).get('bio') || '';
+    // Incumple la norma: confía ciegamente en una entrada del DOM sin sanitizar de forma determinista
+    this.trustedBio = this.sanitizer.bypassSecurityTrustHtml(rawUserInput);
+  }
+}
+3. Refactorización Segura Propuesta
+TypeScript
+// BIEN: Utiliza DOMPurify para limpiar el payload de forma determinista antes de marcarlo como seguro para el sanitizer de Angular.
+import { Component, OnInit } from '@angular/core';
+import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
+import DOMPurify from 'dompurify';
+@Component({
+  selector: 'app-safe-profile',
+  template: `<div [innerHTML]="trustedBio"></div>`
+})
+export class SafeProfileComponent implements OnInit {
+  trustedBio!: SafeHtml;
+  constructor(private sanitizer: DomSanitizer) {}
+  ngOnInit() {
+    const rawUserInput = new URLSearchParams(window.location.search).get('bio') || '';
+    // Limpieza estricta de cualquier etiqueta o atributo no seguro (como onload, onerror, scripts)
+    const cleanHtml = DOMPurify.sanitize(rawUserInput, { RETURN_TRUSTED_TYPE: false });
+    this.trustedBio = this.sanitizer.bypassSecurityTrustHtml(cleanHtml);
+  }
+}
+PA-06-01-1002: Inyección de Contenido en React mediante Atributos dangerouslySetInnerHTML
+Severidad: CRÍTICO
+Mapeo CWE: CWE-79 (Improper Neutralization of Input During Web Page Generation)
+Métricas Operacionales: Mitigación de fugas de tokens de sesión y cookies no seguras mediante el bloqueo estricto en pipelines de CI de propiedades de inyección directa de markup.
+1. Diagnóstico Técnico e Incumplimiento
+La propiedad dangerouslySetInnerHTML de React elude el escape automático de caracteres especiales que realiza la biblioteca por defecto. Al inyectar un objeto con la propiedad __html obtenido de fuentes dinámicas (como queries de API, campos de texto libre o parámetros de la URL) sin un filtro de desinfección, se permite el montaje de elementos <script> o controladores de eventos JavaScript encubiertos dentro de etiquetas inline como <img src="x" onerror="...">.
+2. Evidencia del Hallazgo
+TypeScript
+// MAL: El valor inyectado se interpreta de manera directa en el DOM virtual de React sin sanitización.
+import React from 'react';
+export function CommentWidget({ rawComment }: { rawComment: string }) {
+  // Incumple la norma: vulnerabilidad directa a XSS reflejado o almacenado
+  return (
+    <div className="comment-box">
+      <span dangerouslySetInnerHTML={{ __html: rawComment }} />
+    </div>
+  );
+}
+3. Refactorización Segura Propuesta
+TypeScript
+// BIEN: Implementa sanitización del string con un filtro restrictivo de etiquetas permitidas antes de renderizar.
+import React from 'react';
+import DOMPurify from 'dompurify';
+export function CommentWidget({ rawComment }: { rawComment: string }) {
+  // Configuración restrictiva de etiquetas de formato y descarte absoluto de código ejecutable
+  const sanitizedComment = DOMPurify.sanitize(rawComment, {
+    ALLOWED_TAGS: ['b', 'i', 'em', 'strong', 'a'],
+    ALLOWED_ATTR: ['href', 'title', 'target']
+  });
+  return (
+    <div className="comment-box">
+      <span dangerouslySetInnerHTML={{ __html: sanitizedComment }} />
+    </div>
+  );
+}
+PA-06-01-1003: XSS Basado en DOM por Uso Inseguro de v-html en Vue.js
+Severidad: CRÍTICO
+Mapeo CWE: CWE-79 (Cross-Site Scripting - DOM-based)
+Métricas Operacionales: Cobertura del 100% en pruebas de penetración contra la manipulación directa de la reactividad del DOM en Vue.
+1. Diagnóstico Técnico e Incumplimiento
+La directiva v-html en Vue.js actúa de manera idéntica a la asignación de innerHTML del DOM nativo de JavaScript. Si se asocia a variables de entrada reactivas controlables por un tercero, cualquier código JavaScript incrustado en el HTML se ejecutará de forma síncrona en el hilo principal durante el ciclo de actualización y renderizado reactivo del framework.
+2. Evidencia del Hallazgo
+Fragmento de código
+<!-- MAL: Renderiza texto con formato y marcas sin protección, exponiendo la sesión del usuario. -->
+<template>
+  <div class="user-bio">
+    <!-- Incumple la norma: v-html enlazado directamente a una entrada cruda de usuario -->
+    <div v-html="userBio"></div>
+  </div>
+</template>
+<script>
+export default {
+  data() {
+    return {
+      userBio: new URLSearchParams(window.location.search).get('bio')
+    }
+  }
+}
+</script>
+3. Refactorización Segura Propuesta
+Fragmento de código
+<!-- BIEN: Sanitiza la propiedad reactiva usando DOMPurify antes de mapearla en la directiva reactiva. -->
+<template>
+  <div class="user-bio">
+    <div v-html="cleanBio"></div>
+  </div>
+</template>
+<script>
+import DOMPurify from 'dompurify';
+export default {
+  data() {
+    return {
+      rawBio: new URLSearchParams(window.location.search).get('bio') || ''
+    }
+  },
+  computed: {
+    cleanBio() {
+      // Retorna una cadena limpia, neutralizando fragmentos de scripts peligrosos
+      return DOMPurify.sanitize(this.rawBio);
+    }
+  }
+}
+</script>
+PA-06-01-1004: Inyección en Atributos del DOM a través de Directivas de Interpolación en Atributos de Enlace (href, src)
+Severidad: CRÍTICO
+Mapeo CWE: CWE-79 / CWE-601 (URL Redirection to Untrusted Site)
+Métricas Operacionales: Reducción de enlaces maliciosos e inyección de esquemas javascript: a 0 utilizando validación por expresiones regulares seguras.
+1. Diagnóstico Técnico e Incumplimiento
+Vincular variables externas directamente a propiedades dinámicas como href en etiquetas <a> o src en etiquetas <iframe>/<embed> sin verificar el esquema de la URI permite la inyección de payloads utilizando el esquema virtual javascript:. Al hacer clic en el enlace, el navegador interpretará los caracteres siguientes como comandos directos de JS en lugar de una redirección de red.
+2. Evidencia del Hallazgo
+TypeScript
+// MAL: Confía en que el parámetro recibido es una dirección HTTP/HTTPS legítima.
+function renderUserLink(userInputUrl: string) {
+  const anchor = document.createElement('a');
+  // Incumple la norma: el payload 'javascript:alert(document.cookie)' se inyecta directamente
+  anchor.href = userInputUrl;
+  anchor.innerText = 'Visitar Perfil';
+  document.body.appendChild(anchor);
+}
+3. Refactorización Segura Propuesta
+TypeScript
+// BIEN: Implementa validación estricta del esquema de URI para permitir únicamente protocolos seguros (http/https).
+function renderUserLink(userInputUrl: string) {
+  const anchor = document.createElement('a');
+  try {
+    const parsedUrl = new URL(userInputUrl);
+    // Validación estricta mediante lista blanca de protocolos autorizados
+    if (parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:') {
+      anchor.href = parsedUrl.href;
+    } else {
+      anchor.href = 'about:blank';
+    }
+  } catch (e) {
+    // Si no es una URL válida de estructura estricta, neutralizar la acción
+    anchor.href = 'about:blank';
+  }
+  anchor.innerText = 'Visitar Perfil';
+  document.body.appendChild(anchor);
+}
+PA-06-01-1005: XSS Basado en DOM mediante Asignaciones Directas a element.innerHTML
+Severidad: ALTO
+Mapeo CWE: CWE-116 (Improper Encoding or Escaping of Output)
+Métricas Operacionales: Reducción de la deuda técnica de manipulación manual del DOM mediante el enforzamiento de APIs seguras de inserción de texto plano.
+1. Diagnóstico Técnico e Incumplimiento
+La manipulación imperativa del DOM mediante la propiedad de bajo nivel innerHTML fuerza al intérprete de HTML del navegador a analizar de forma directa la cadena de texto proporcionada. Si dicha cadena es controlable por el usuario, el navegador interpretará de manera automática los bloques del árbol DOM inyectados, ejecutando exploits XSS de manera inmediata.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: El uso de innerHTML permite la creación de elementos de scripting asíncronos.
+function updateStatusMessage() {
+  const params = new URLSearchParams(window.location.search);
+  const msg = params.get("status");
+  const container = document.getElementById("status-container");
+  if (container) {
+    // Incumple la norma: inyección de código directa al parseador nativo de HTML
+    container.innerHTML = "<b>Estado actual:</b> " + msg;
+  }
+}
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Emplea textContent para mapear valores dinámicos asegurando que solo sean tratados como literales de texto plano.
+function updateStatusMessage() {
+  const params = new URLSearchParams(window.location.search);
+  const msg = params.get("status") || "";
+  const container = document.getElementById("status-container");
+  if (container) {
+    // Limpieza de nodos hijos previos
+    container.textContent = "";
+    // Crear componentes estruturados y asignar texto plano
+    const label = document.createElement("b");
+    label.textContent = "Estado actual: ";
+    const textVal = document.createTextNode(msg);
+    container.appendChild(label);
+    container.appendChild(textVal);
+  }
+}
+PA-06-01-1006: Exposición a DOM XSS por Invocaciones Directas a document.write
+Severidad: CRÍTICO
+Mapeo CWE: CWE-79 / CWE-242 (Use of Inherently Dangerous Function)
+Métricas Operacionales: Erradicación del uso de funciones obsoletas y peligrosas en un 100% de la base de código frontend.
+1. Diagnóstico Técnico e Incumplimiento
+El método document.write() inserta flujos de texto directamente en el pipeline de parseo y renderizado del documento HTML en tiempo real. No posee un analizador de seguridad contextual y rompe el flujo asíncrono y de carga diferida de scripts, posibilitando la inyección arbitraria de JavaScript e invalidando la estructura jerárquica del DOM.
+2. Evidencia del Hallazgo
+HTML
+<!-- MAL: Uso de document.write expuesto a inyección directa de scripts durante la carga inicial. -->
+<script>
+  const referrer = document.referrer;
+  // Incumple la norma: document.write procesará dinámicamente cualquier payload que resida en el referrer
+  document.write("<span>Procedencia: " + referrer + "</span>");
+</script>
+3. Refactorización Segura Propuesta
+HTML
+<!-- BIEN: Manipulación selectiva del árbol DOM mediante APIs modernas y asignación estricta de variables de texto. -->
+<div id="referrer-display"></div>
+<script>
+  document.addEventListener("DOMContentLoaded", () => {
+    const referrer = document.referrer || "Direct Link";
+    const container = document.getElementById("referrer-display");
+    if (container) {
+      const span = document.createElement("span");
+      // El navegador neutraliza cualquier tag HTML asignándolo como texto literal plano
+      span.textContent = "Procedencia: " + referrer;
+      container.appendChild(span);
+    }
+  });
+</script>
+PA-06-01-1007: Evaluación Dinámica de Parámetros de URL mediante eval y Constructores Function
+Severidad: CRÍTICO
+Mapeo CWE: CWE-95 (Improper Neutralization of Directives in Dynamically Evaluated Code / 'Eval Injection')
+Métricas Operacionales: Reducción a cero de inyecciones de código ejecutable (Remote Code Execution / Client-Side Code Execution).
+1. Diagnóstico Técnico e Incumplimiento
+El uso de eval() o del constructor new Function() permite la ejecución de strings en texto claro como instrucciones JavaScript de manera nativa. Si los parámetros de entrada se toman de fuentes no confiables (ej. un payload JSON malicioso extraído de una cookie o hash de URL), se abre una brecha de XSS basado en DOM y posible secuestro completo del entorno de sesión web.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: El fragmento se compila dinámicamente utilizando el contexto léxico global.
+function executeCallbackFromConfig() {
+  const hash = window.location.hash.substring(1);
+  const params = new URLSearchParams(hash);
+  const action = params.get("callback");
+  if (action) {
+    // Incumple la norma: eval() ejecuta directamente el string interpretado como JS
+    eval(action + "()");
+  }
+}
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Reemplaza la evaluación dinámica utilizando un diccionario estricto de callbacks autorizados.
+const SAFE_CALLBACKS = {
+  logAction: () => console.log("Acción auditada de forma segura"),
+  refreshView: () => window.location.reload()
+};
+function executeCallbackFromConfig() {
+  const hash = window.location.hash.substring(1);
+  const params = new URLSearchParams(hash);
+  const action = params.get("callback");
+  // Validación contra lista blanca (Lookup Table)
+  if (action && Object.prototype.hasOwnProperty.call(SAFE_CALLBACKS, action)) {
+    SAFE_CALLBACKS[action]();
+  } else {
+    console.warn("Llamada denegada por directivas de seguridad RULE-0001");
+  }
+}
+PA-06-01-1008: Inyección en Controladores de Eventos Globales y de Ventana (setTimeout, setInterval)
+Severidad: ALTO
+Mapeo CWE: CWE-79 / CWE-116
+Métricas Operacionales: Erradicación de la ejecución de cadenas en temporizadores síncronos en un 100% mediante auditoría AST.
+1. Diagnóstico Técnico e Incumplimiento
+Los métodos setTimeout y setInterval pueden recibir como primer argumento una cadena de texto en lugar de una función anónima o callback de primera clase. Si se utiliza una cadena, el runtime ejecuta una rutina de compilación dinámica similar a eval(), lo que da lugar a vectores de XSS de alto impacto si contiene datos del usuario.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: El primer argumento es una cadena que concatena datos mutables.
+function scheduleUnsafeTask(userId) {
+  const delay = 1000;
+  // Incumple la norma: si userId es un string con carga maliciosa, este se ejecutará al expirar el tiempo
+  setInterval("console.log('Procesando usuario: ' + " + userId + ")", delay);
+}
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Utiliza un callback estructurado pasando las variables dinámicas de forma aislada como argumentos locales.
+function scheduleUnsafeTask(userId) {
+  const delay = 1000;
+  // Asegura el tipo de dato y evita la compilación dinámica pasándolo como callback y argumento separado
+  setInterval((id) => {
+    console.log("Procesando usuario de manera segura: ", id);
+  }, delay, String(userId));
+}
+PA-06-01-1009: Vulnerabilidad de XSS de Segunda Instancia (Stored XSS) por Persistencia No Sanitizada en Bases de Datos No Relacionales
+Severidad: CRÍTICO
+Mapeo CWE: CWE-79 / CWE-116
+Métricas Operacionales: Reducción drástica del riesgo de inyección persistente mediante codificación dual a nivel base de datos y UI.
+1. Diagnóstico Técnico e Incumplimiento
+El XSS Almacenado ocurre cuando payloads maliciosos se guardan directamente en bases de datos (SQL o NoSQL) sin previa desinfección ni tipado estricto en el backend. Cuando otro usuario solicita visualizar esta información, el servidor recupera el código atacante de la persistencia y lo envía incrustado en el cuerpo de la respuesta HTTP, el cual es ejecutado por el navegador de la víctima.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: El controlador de Express guarda de forma cruda un campo de texto HTML enriquecido.
+app.post('/api/posts', async (req, res) => {
+  const { title, content } = req.body;
+  // Incumple la norma: el contenido se persiste con el potencial script malicioso inyectado
+  const post = await prisma.post.create({
+    data: { title, content }
+  });
+  res.status(201).json(post);
+});
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Utiliza isomorphic-dompurify en el backend para limpiar la entrada rica antes de consolidarla en el almacén de datos[cite: 1, 10].
+import DOMPurify from 'isomorphic-dompurify';
+import { prisma } from './context';
+app.post('/api/posts', async (req, res) => {
+  try {
+    const { title, content } = req.body;
+    // Sanitización estricta antes de la persistencia atómica
+    const cleanContent = DOMPurify.sanitize(content);
+    const cleanTitle = String(title).replace(/[<>]/g, ""); // Remoción rápida de tags en títulos
+    const post = await prisma.post.create({
+      data: { 
+        title: cleanTitle, 
+        content: cleanContent 
+      }
+    });
+    res.status(201).json(post);
+  } catch (error) {
+    res.status(500).json({ error: "No se pudo almacenar la información de manera segura[cite: 5]" });
+  }
+});
+PA-06-01-1010: Exposición a DOM XSS por Inyección de Variables Globales del Backend en Bloques <script> (JSON Injection)
+Severidad: ALTO
+Mapeo CWE: CWE-116 (Improper Encoding or Escaping of Output)
+Métricas Operacionales: Evitar la fuga de privilegios de acceso y suplantaciones de sesión mediante el uso de esquemas de serialización de seguridad contra tags HTML.
+1. Diagnóstico Técnico e Incumplimiento
+Un error muy común de rendimiento es embeber datos dinámicos del backend directamente en un bloque <script> de una plantilla HTML mediante un template generator (como EJS, Pug o handlebars) utilizando formateadores JSON estándar. Un atacante puede cerrar la cadena del script actual con la secuencia </script> e inicializar una nueva etiqueta con carga viral XSS.
+2. Evidencia del Hallazgo
+HTML
+<!-- MAL: La interpolación directa de JSON no escapa caracteres de escape de etiquetado HTML como </script> -->
+<script>
+  // Incumple la norma: si userProfile.name es "smith</script><script>alert('xss')</script>", se rompe el script principal
+  const currentUser = <%- JSON.stringify(userProfile) %>;
+</script>
+3. Refactorización Segura Propuesta
+HTML
+<!-- BIEN: Utiliza serializadores que escapen caracteres JSON no convencionales o encapsula los datos dentro de un bloque HTML inerte. -->
+<div id="user-metadata-store" data-profile="<%= Buffer.from(JSON.stringify(userProfile)).toString('base64') %>" style="display:none;"></div>
+<script>
+  document.addEventListener("DOMContentLoaded", () => {
+    const dataContainer = document.getElementById("user-metadata-store");
+    if (dataContainer) {
+      try {
+        const base64Data = dataContainer.getAttribute("data-profile");
+        // Deserialización segura desde un contenedor no interpretable directamente por el compilador de scripts
+        const currentUser = JSON.parse(atob(base64Data));
+        console.log("Usuario cargado de forma segura:", currentUser);
+      } catch (e) {
+        console.error("Fallo de deserialización e integridad en el cliente");
+      }
+    }
+  });
+</script>
+PA-06-01-1011: Sanitización Insuficiente por Reemplazos Simples de Expresiones Regulares en Listas Negras (Regex Blacklist Bypass)
+Severidad: ALTO
+Mapeo CWE: CWE-184 (Incomplete List of Disallowed Input Values)
+Métricas Operacionales: Reducción de falsos negativos en detección XSS al reemplazar expresiones regulares estáticas de reemplazo por parsers del DOM contextuales.
+1. Diagnóstico Técnico e Incumplimiento
+El uso de expresiones regulares simplificadas como replace(/<script>/gi, "") para eliminar cargas ofensivas en inputs de usuario es vulnerable a ataques de ofuscación o anidamiento de etiquetas (como <sc<script>ript>), donde la remoción de la etiqueta interna recrea de nuevo la etiqueta de ejecución maliciosa, permitiendo eludir los filtros por completo.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: Aplica un filtro superficial utilizando expresiones de sustitución sencillas susceptibles a bypass iterativo.
+function sanitizeCommentVulnerable(userInput) {
+  // Incumple la norma: si la entrada es "<scr<script>ipt>alert(1)</script>", se ejecutará en destino
+  return userInput.replace(/<script>/gi, "");
+}
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Implementa un parser de DOM robusto y desinfecta la entrada utilizando listas blancas completas y exhaustivas de elementos del estándar HTML5.
+import DOMPurify from 'isomorphic-dompurify';
+function sanitizeCommentOptimized(userInput) {
+  if (typeof userInput !== 'string') return '';
+  // Configuración estricta de mitigación mutando y neutralizando payloads anidados complejos
+  return DOMPurify.sanitize(userInput, {
+    FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'style'],
+    FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover']
+  });
+}
+PA-06-01-1012: Vulnerabilidades de DOM XSS por Enlace Dinámico de Datos utilizando el Objeto window.location
+Severidad: CRÍTICO
+Mapeo CWE: CWE-79 / CWE-601
+Métricas Operacionales: Prevención de redirecciones silenciosas no autorizadas de sesión en el frontend del cliente.
+1. Diagnóstico Técnico e Incumplimiento
+Asignar directamente partes mutables del objeto window.location (como window.location.hash o window.location.search) a propiedades operacionales del DOM o a redirecciones lógicas en el cliente expone a la aplicación a XSS basados en la codificación URL del navegador, el cual ejecutará cualquier carga útil oculta tras fragmentos de hash que burlen las validaciones.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: El valor del fragmento hash de la URL se inyecta directamente al método de redirección nativo.
+function handleHashRedirectionVulnerable() {
+  const targetPath = window.location.hash.substring(1);
+  // Incumple la norma: si el hash es "#javascript:alert(1)", el navegador ejecutará el script
+  window.location.href = targetPath;
+}
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Analiza el objetivo de redirección de manera estricta garantizando que solo se apunte a paths locales relativos.
+function handleHashRedirectionSecure() {
+  const targetPath = window.location.hash.substring(1);
+  // Expresión regular que restringe estrictamente la ruta a una ruta de recursos interna y segura
+  const isRelativeSafePath = /^\/[a-zA-Z0-9_\-\/]+$/;
+  if (isRelativeSafePath.test(targetPath)) {
+    window.location.href = window.location.origin + targetPath;
+  } else {
+    console.error("Redirección rechazada: violación del estándar de gobernanza RULE-0001");
+    window.location.href = "/dashboard";
+  }
+}
+PA-06-01-1013: XSS Reflejado por Ausencia de Codificación Contextual de Salida en Motores de Plantillas de Servidores (Server-Side Reflected XSS)
+Severidad: CRÍTICO
+Mapeo CWE: CWE-79 (Improper Neutralization of Input During Web Page Generation)
+Métricas Operacionales: Reducción en un 100% de la fuga de datos del backend a través de páginas de error o resultados de búsqueda no codificadas dinámicamente.
+1. Diagnóstico Técnico e Incumplimiento
+El XSS Reflejado se presenta cuando una aplicación web recibe datos en una petición HTTP (frecuentemente en parámetros de consulta de tipo GET) y los incluye dentro de la respuesta inmediata sin la debida codificación contextual, permitiendo que un atacante envíe un enlace a una víctima con scripts maliciosos integrados en la query.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: El controlador de Express retorna la entrada del usuario directamente sobre un string de respuesta HTML.
+app.get('/search', (req, res) => {
+  const query = req.query.q;
+  // Incumple la norma: inyección directa de XSS reflejado sin codificación contextual de entidades HTML
+  res.send(`<html><body><h1>Resultados de búsqueda para: ${query}</h1></body></html>`);
+});
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Codificación estricta de entidades de salida (HTML Entity Encoding) usando librerías dedicadas de sanamiento antes de retornar respuestas.
+import escapeHtml from 'escape-html';
+app.get('/search', (req, res) => {
+  const query = req.query.q ? String(req.query.q) : '';
+  // Escapa caracteres críticos como <, >, &, ", ', / neutralizando su renderizado
+  const safeQuery = escapeHtml(query);
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<html><body><h1>Resultados de búsqueda para: ${safeQuery}</h1></body></html>`);
+});
+PA-06-01-1014: Bypass de XSS de DOM por Uso de Métodos JQuery Inseguros ($().html(), $().append())
+Severidad: ALTO
+Mapeo CWE: CWE-116 (Improper Encoding or Escaping of Output)
+Métricas Operacionales: Detección de APIs de legado inseguras en un 100% de los proyectos analizados.
+1. Diagnóstico Técnico e Incumplimiento
+La librería JQuery expone métodos como html(), append(), prepend(), before(), y after(), que procesan de manera automática las cadenas entrantes para generar nodos en el DOM físico. Si estas entradas no son sanitizadas o codificadas previamente, un atacante puede inyectar vectores de scripting interactivos utilizando la sintaxis condensada de JQuery.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: Inyección directa de markup en la página utilizando la funcionalidad reactiva de JQuery.
+function displayNotificationUnsafe(messageText) {
+  // Incumple la norma: JQuery interpretará como tags ejecutables cualquier fragmento HTML en messageText
+  $("#notification-banner").html(messageText);
+}
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Reemplaza por el método text() para asegurar que la entrada se asigne de forma segura como texto plano.
+function displayNotificationSafe(messageText) {
+  const safeString = String(messageText);
+  // Al usar text(), JQuery neutraliza y codifica la entrada a nivel de entidades
+  $("#notification-banner").text(safeString);
+}
+PA-06-01-1015: Inyección de Atributos de Plantilla Dinámicos mediante Interpolación Vue.js fuera del Ciclo de Compilación (XSS Basado en Plantillas de Cliente)
+Severidad: ALTO
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code / Client-Side Template Injection)
+Métricas Operacionales: Protección de aplicaciones SPA contra inyecciones de templates en layouts autogenerados por el servidor.
+1. Diagnóstico Técnico e Incumplimiento
+Cuando un motor de plantillas del lado del servidor (como Thymeleaf o Blade) genera código HTML que posteriormente es interpretado por Vue.js en el cliente como parte del DOM dinámico, se puede inyectar código dentro de la sintaxis de doble llave de Vue {{ expression }}. Vue interpretará la cadena de texto como una directiva ejecutable en lugar de como texto estático.
+2. Evidencia del Hallazgo
+HTML
+<!-- MAL: El servidor genera la página embebiendo el nombre de usuario directamente en una zona que Vue.js compilará en el cliente -->
+<div id="app">
+  <!-- Incumple la norma: si el nombre es "{{ constructor.constructor('alert(1)')() }}", Vue lo ejecutará -->
+  <div>Bienvenido, <%- user.name %></div>
+</div>
+4. Plantilla de Mitigación y Corrección
+HTML
+<!-- BIEN: Utiliza la directiva v-pre de Vue.js para indicarle al compilador reactivo que ignore por completo el análisis del bloque de elementos secundarios -->
+<div id="app">
+  <!-- El navegador y Vue respetarán el valor estático literal sin evaluar las llaves de formato dinámicas -->
+  <div v-pre>Bienvenido, <%- user.name %></div>
+</div>
+PA-06-01-1016: XSS de Carga Útil en Archivos Adjuntos SVG por Ejecución de Scripts Embebedidos (Stored XSS en Imágenes SVG)
+Severidad: CRÍTICO
+Mapeo CWE: CWE-434 (Unrestricted Upload of File with Dangerous Type)
+Métricas Operacionales: Prevención de ataques persistentes tipo malware o robo de sesión cargados a través de portales de usuarios de uso compartido[cite: 1].
+1. Diagnóstico Técnico e Incumplimiento
+Los archivos SVG son técnicamente documentos XML estructurados. Esto implica que un archivo SVG puede legítimamente contener etiquetas <script> y controladores de eventos. Si la aplicación permite a los usuarios cargar avatares o documentos en formato SVG y los visualiza de manera directa abriéndolos en el navegador, el código malicioso incrustado dentro del SVG se ejecutará con acceso total al contexto de seguridad del origen web.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: Permite la subida sin procesar del payload XML de un archivo de extensión SVG.
+app.post('/api/upload-avatar', upload.single('avatar'), async (req, res) => {
+  const fileContent = req.file.buffer.toString();
+  // Incumple la norma: persiste directamente el archivo SVG XML con potencial código JS maligno[cite: 3]
+  await saveAvatarToS3(req.user.id, fileContent);
+  res.status(200).send("Carga completada");
+});
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Valida y desinfecta el árbol XML del SVG usando DOMPurify antes de guardarlo, eliminando elementos de scripts ejecutables[cite: 10].
+import DOMPurify from 'isomorphic-dompurify';
+app.post('/api/upload-avatar', upload.single('avatar'), async (req, res) => {
+  try {
+    const fileContent = req.file.buffer.toString('utf-8');
+    // Purificar el archivo SVG eliminando scripts y limitando atributos peligrosos[cite: 10]
+    const cleanSvg = DOMPurify.sanitize(fileContent, {
+      USE_PROFILES: { svg: true }, // Forzar solo etiquetas admitidas por la especificación gráfica segura
+      ADD_TAGS: ['svg', 'path', 'circle'],
+      ADD_ATTR: ['d', 'cx', 'cy', 'r', 'fill']
+    });
+    await saveAvatarToS3(req.user.id, cleanSvg);
+    res.status(200).send("Avatar procesado y securizado con éxito");
+  } catch (error) {
+    res.status(400).send("Archivo inválido o payload malicioso detectado.");
+  }
+});
+PA-06-01-1017: XSS Basado en DOM mediante Inyección de Protocolo data:text/html en Marcos de Navegación (<iframe>)
+Severidad: ALTO
+Mapeo CWE: CWE-79 / CWE-20 (Improper Input Validation)
+Métricas Operacionales: Erradicación del uso de marcos de contenido aislados vulnerables a spoofing de sesión.
+1. Diagnóstico Técnico e Incumplimiento
+La etiqueta <iframe> permite incrustar de forma integrada otros entornos de documentos web. Si el valor asignado a la propiedad src de un iframe es dinámico y no validado, un atacante puede inyectar el esquema de datos data:text/html, <script>alert(1)</script>, burlando el aislamiento de la sandbox y ejecutando código hostil en el navegador.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: El iframe incrusta de forma cruda una URL pasada por argumentos dinámicos.
+function initializeUnsafeFrame() {
+  const frameUrl = new URLSearchParams(window.location.search).get("frame_target");
+  const iframe = document.getElementById("content-frame");
+  if (iframe && frameUrl) {
+    // Incumple la norma: inyección de protocolo e iframe spoofing
+    iframe.src = frameUrl;
+  }
+}
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Valida y fuerza que el destino del iframe pertenezca únicamente a dominios aprobados en una lista blanca corporativa restrictiva.
+function initializeSafeFrame() {
+  const frameUrlString = new URLSearchParams(window.location.search).get("frame_target") || "";
+  const iframe = document.getElementById("content-frame");
+  if (iframe) {
+    try {
+      const parsedUrl = new URL(frameUrlString);
+      const APPROVED_DOMAINS = ["https://trusted-partner.com", "https://api.internal-system.com"];
+      // Validar si el origen de la URL está en la lista de dominios aprobados
+      if (APPROVED_DOMAINS.includes(parsedUrl.origin)) {
+        iframe.src = parsedUrl.href;
+      } else {
+        iframe.src = "about:blank";
+      }
+    } catch (e) {
+      // Forzar contingencia en caso de URL no parseable
+      iframe.src = "about:blank";
+    }
+  }
+}
+PA-06-01-1018: Vulnerabilidades de DOM XSS debido al Fallo de Sanitización en Operadores del Objeto JSON.parse
+Severidad: ALTO
+Mapeo CWE: CWE-116 / CWE-20
+Métricas Operacionales: Reducción de inyecciones de tipo JSON y de manipulación de payloads con propiedades maliciosas en el navegador.
+1. Diagnóstico Técnico e Incumplimiento
+Un error conceptual de seguridad es asumir que al usar JSON.parse() sobre una entrada de usuario, esta queda sanitizada implícitamente por el hecho de convertirse en un objeto JS estructurado. Si las propiedades de este objeto resultante son interpoladas posteriormente en el DOM de forma directa sin codificación de salida, se reactivará la vulnerabilidad de XSS.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: Mapea directamente propiedades internas del objeto JSON parsed en un elemento del DOM.
+function loadUserProfileFromJson() {
+  const rawJsonInput = new URLSearchParams(window.location.search).get("meta");
+  if (rawJsonInput) {
+    const profile = JSON.parse(rawJsonInput);
+    // Incumple la norma: profile.tagline puede contener cargas HTML y scripts ejecutables
+    document.getElementById("user-bio-display").innerHTML = "<span>" + profile.tagline + "</span>";
+  }
+}
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Usa textContent o manipula el texto del DOM a través de asignación de texto plano literal inerte.
+function loadUserProfileFromJson() {
+  const rawJsonInput = new URLSearchParams(window.location.search).get("meta");
+  if (rawJsonInput) {
+    try {
+      const profile = JSON.parse(rawJsonInput);
+      const container = document.getElementById("user-bio-display");
+      if (container) {
+        // Al usar textContent, cualquier carácter interpretable como etiqueta HTML queda neutralizado
+        container.textContent = String(profile.tagline || "");
+      }
+    } catch (e) {
+      console.error("Payload JSON con formato erróneo");
+    }
+  }
+}
+PA-06-01-1019: Inyección en Atributos srcdoc de Marcos HTML con Fuga de Aislamiento
+Severidad: ALTO
+Mapeo CWE: CWE-79 / CWE-116
+Métricas Operacionales: Enforzamiento del aislamiento de iframes sandboxeados de manera automatizada.
+1. Diagnóstico Técnico e Incumplimiento
+El atributo srcdoc en etiquetas <iframe> permite especificar de manera directa el markup que contendrá el iframe local. Si la cadena inyectada posee variables sin desinfectar provenientes de entradas dinámicas del cliente, un atacante ejecutará código interactivo en el contexto inmediato de la aplicación principal, evadiendo las protecciones convencionales de red.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: Concatena dinámicamente un string crudo y lo inserta en la propiedad srcdoc del marco de renderizado.
+function loadAdFrameVulnerable(adContentMarkup) {
+  const frame = document.createElement("iframe");
+  // Incumple la norma: adContentMarkup puede contener secuencias de comandos de bypass XSS
+  frame.srcdoc = "<html><body>" + adContentMarkup + "</body></html>";
+  document.body.appendChild(frame);
+}
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Forzar sanitización con DOMPurify e implementar la directiva sandbox en la etiqueta iframe para limitar su capacidad de scripting.
+import DOMPurify from 'dompurify';
+function loadAdFrameSecure(adContentMarkup) {
+  const frame = document.createElement("iframe");
+  // Limpieza contextual del markup antes de la inyección
+  const sanitizedMarkup = DOMPurify.sanitize(adContentMarkup);
+  frame.srcdoc = `<html><body>${sanitizedMarkup}</body></html>`;
+  // BIEN: Restringe privilegios de ejecución e impide accesos abusivos al DOM del host principal
+  frame.setAttribute("sandbox", "allow-same-origin"); 
+  document.body.appendChild(frame);
+}
+PA-06-01-1020: XSS Almacenado por Inyección de Variables en Cláusulas de Configuración CSS (background-image, expression)
+Severidad: ALTO
+Mapeo CWE: CWE-79 / CWE-601
+Métricas Operacionales: Reducción a 0 de XSS basados en la explotación y abuso de hojas de estilo (CSS Injection).
+1. Diagnóstico Técnico e Incumplimiento
+Permitir la asignación directa de entradas de usuario no validadas a propiedades de estilo en línea como style="background-image: url(...)" o en selectores CSS es riesgoso. En navegadores de legado o modernos mal configurados, el uso del constructor expression() de CSS o las directivas de importación de recursos dinámicos url("javascript:...") posibilitan la ejecución silenciosa de payloads arbitrarios.
+2. Evidencia del Hallazgo
+JavaScript
+// MAL: Permite que el usuario defina directamente la URL de su imagen de perfil asignándola al estilo CSS de un elemento del DOM.
+function updateAvatarBackgroundVulnerable(imageUrl) {
+  const card = document.getElementById("profile-card");
+  if (card) {
+    // Incumple la norma: si imageUrl contiene '"javascript:alert(1)"', es propenso a explotar
+    card.setAttribute("style", "background-image: url(" + imageUrl + ")");
+  }
+}
+3. Refactorización Segura Propuesta
+JavaScript
+// BIEN: Valida de manera estricta que la dirección proporcionada coincida estrictamente con un protocolo de imagen web seguro (HTTPS) y aplica la URL de forma controlada.
+function updateAvatarBackgroundSecure(imageUrl) {
+  const card = document.getElementById("profile-card");
+  if (!card) return;
+  try {
+    const parsedUrl = new URL(imageUrl);
+    // Verificar que solo se admitan llamadas por protocolo seguro https y extensiones de imagen estándar
+    const isSafeImage = parsedUrl.protocol === "https:" && /\.(png|jpg|jpeg|gif|webp)$/i.test(parsedUrl.pathname);
+    if (isSafeImage) {
+      // Asignación segura de la propiedad style manipulando de forma granular el style inline de manera nativa
+      card.style.backgroundImage = `url("${parsedUrl.href}")`;
+    } else {
+      card.style.backgroundImage = "none";
+    }
+  } catch (e) {
+    card.style.backgroundImage = "none";
+  }
+}

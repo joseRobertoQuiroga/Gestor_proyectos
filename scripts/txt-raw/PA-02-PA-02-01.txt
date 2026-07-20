@@ -1,0 +1,139 @@
+﻿Subdominio 2.1: Fugas de Memoria por Retención de Referencias Muertas en Grafos de Objetos Complejos (PA-02-01-201 a PA-02-01-220)
+Este subdominio se enfoca en identificar, analizar y mitigar las ineficiencias de software donde objetos que ya no son necesarios para la lógica del negocio permanecen en memoria debido a relaciones de referencia persistentes o cíclicas que impiden su recolección por parte del Garbage Collector (GC) o su correcta liberación en runtimes con conteo de referencias.
+A continuación, se presentan los primeros 20 puntos de control de este subdominio estructurados detalladamente para tu base de conocimientos:
+PA-02-01-201: Retención por Cierres (Closures) de Larga Vida en Callbacks Asíncronos
+Descripción: Un callback asíncrono o promesa de larga vida captura y retiene variables del ámbito léxico (closure) que contienen referencias a objetos grandes, impidiendo que estos se liberen incluso si el flujo principal del objeto creador ha terminado.
+Mecanismo de Fallo: El runtime empaqueta las variables capturadas en un contexto de activación oculto. Si la función asíncrona queda encolada indefinidamente o tarda demasiado en ejecutarse, todo el grafo de objetos referenciado en el closure permanecerá en el Heap de memoria.
+Patrón de Detección: Buscar funciones anónimas o lambdas declaradas dentro de métodos de corta vida que referencien variables de instancia de la clase contenedora (this o self) y que luego se registren en un despachador global o temporizador de larga ejecución.
+Mitigación: * Copiar únicamente las propiedades primitivas estrictamente necesarias antes de pasar el contexto al callback.
+Romper manualmente la referencia asignando las variables capturadas a null al inicio o final del callback asíncrono.
+PA-02-01-202: Ciclos de Referencia en Grafos de Objetos con Conteo de Referencias (ARC)
+Descripción: Dos o más objetos se referencian mutuamente de forma fuerte en entornos sin Garbage Collector basado en rastreo (como Swift/Objective-C o extensiones de C++ con std::shared_ptr), impidiendo que el contador de referencias de cualquiera de ellos llegue a cero.
+Mecanismo de Fallo: Al salir del ámbito de ejecución, las variables raíz se destruyen, pero el contador de referencias de los objetos en el ciclo mutuo permanece en $\ge 1$. El sistema no puede liberar la memoria, aislando permanentemente el ciclo en el Heap.
+Patrón de Detección: Analizar el código en busca de relaciones bidireccionales fuertes (p. ej., Parent contiene un puntero fuerte a Child y Child contiene un puntero fuerte a Parent).
+Mitigación: * Romper el ciclo declarando uno de los extremos del enlace bidireccional mediante referencias débiles (weak o std::weak_ptr) o no deseadas (unowned).
+PA-02-01-203: Suscripciones Huérfanas a Eventos y Patrón Observador
+Descripción: Un objeto de vida corta (Observador) se suscribe a los eventos de un objeto de vida larga o estático (Sujeto), pero nunca se cancela la suscripción explicitamente cuando el objeto de vida corta ya no es necesario.
+Mecanismo de Fallo: El objeto de vida larga mantiene una lista interna de delegados o callbacks hacia todos sus suscriptores. Al conservar la referencia fuerte hacia el observador, este último permanece en memoria indefinidamente junto con cualquier recurso que tenga asociado.
+Patrón de Detección: Detección de patrones de asignación de manejadores (event += Handler o .subscribe()) sin la correspondiente presencia simétrica de eliminación (event -= Handler, .unsubscribe() o métodos de limpieza Dispose).
+Mitigación:
+Implementar la interfaz de liberación adecuada (como IDisposable en .NET o AutoCloseable en Java) para remover manualmente el manejador en el método de limpieza.
+Utilizar referencias de eventos débiles (Weak Event Pattern) donde el despachador de eventos use referencias débiles hacia los manejadores de destino.
+PA-02-01-204: Colecciones y Diccionarios de Almacenamiento Estático (Cache Local Ilimitada)
+Descripción: El uso de colecciones estáticas (static Map, static Dictionary) o de nivel de aplicación para almacenar datos de transacciones o cachés improvisadas sin políticas de desalojo ni límites de tamaño.
+Mecanismo de Fallo: A medida que el sistema procesa transacciones, los objetos se añaden a la colección estática. Al estar anclados a la raíz del GC (GC Roots) a través de un campo de clase estático, ningún objeto dentro de la colección podrá ser recolectado jamás, resultando en un crecimiento lineal e ilimitado de la memoria.
+Patrón de Detección: Búsqueda en el código de variables marcadas como static o global que instancien estructuras de datos de tipo lista, mapa o conjunto donde se realicen operaciones de inserción (add, put) pero no se identifiquen llamadas consistentes de eliminación (remove, clear).
+Mitigación:
+Reemplazar las colecciones tradicionales por estructuras que utilicen claves o valores débiles (como WeakHashMap en Java o ConditionalWeakTable en .NET).
+Implementar una caché formal con algoritmos de desalojo explícitos (LRU, LFU) y políticas de expiración por tiempo (TTL).
+PA-02-01-205: Retención de Contexto de Hilos (ThreadLocal) sin Limpieza de Variables
+Descripción: Almacenamiento de referencias a grafos de objetos complejos dentro de variables locales asociadas al ciclo de vida de un hilo de ejecución (ThreadLocal), especialmente en entornos que utilizan grupos de hilos reutilizables (Thread Pools).
+Mecanismo de Fallo: En un servidor de aplicaciones, los hilos del pool nunca mueren; simplemente se devuelven al pool para procesar nuevas solicitudes. Si la variable almacenada en el ThreadLocal no se remueve explícitamente al finalizar la solicitud, el objeto permanecerá retenido en el hilo indefinidamente, fugando memoria con cada hilo expuesto.
+Patrón de Detección: Localizar el uso de clases ThreadLocal en componentes de middleware, filtros de peticiones o controladores que no contengan un bloque finally con la invocación al método .remove() o .clear().
+Mitigación:
+Asegurar que toda asignación a un ThreadLocal sea limpiada de forma obligatoria en la salida del flujo operativo usando un patrón estructurado de manejo de excepciones:
+Java
+try {
+    threadLocalContext.set(complexObject);
+    // Ejecutar lógica
+} finally {
+    threadLocalContext.remove(); // Limpieza obligatoria
+}
+PA-02-01-206: Fugas por Retención de Ámbitos Estáticos en Runtimes de Javascript (V8 / Node.js)
+Descripción: Retención involuntaria de variables de gran tamaño dentro de closures encadenados debido al comportamiento optimizado del compilador JIT del motor V8, que unifica los contextos de variables compartidas.
+Mecanismo de Fallo: Si dos funciones internas se declaran en el mismo ámbito y una de ellas es retenida globalmente (por ejemplo, mediante un callback asíncrono o intervalo), ambas funciones compartirán el mismo objeto de contexto léxico. Si la otra función referenciaba un objeto masivo del ámbito padre, dicho objeto se retendrá aunque la función que lo usa jamás se ejecute de nuevo.
+Patrón de Detección: Identificación de patrones de closures anidados donde variables locales masivas queden expuestas en un ámbito léxico que declara otros closures que se exportan o registran en el entorno global.
+Mitigación:
+Redefinir las variables locales pesadas a null al final de la función externa antes de que se creen o exporten los closures internos de larga vida.
+PA-02-01-207: Retención de Nodos del DOM Desconectados (Detached DOM Elements)
+Descripción: Una referencia a un elemento de la interfaz gráfica del navegador (DOM) es retenida en el código de ejecución JavaScript después de que el elemento físico ha sido eliminado del árbol visible.
+Mecanismo de Fallo: El motor de renderizado del navegador no puede liberar la memoria asignada al nodo HTML ni a sus hijos, porque el código de JavaScript aún conserva una variable de referencia fuerte apuntando al elemento. Esto se conoce como un "Nodo DOM Desconectado".
+Patrón de Detección: Uso de herramientas de perfilado de memoria (Heapsnapshot) filtrando por clases del tipo Detached HTMLDivElement u otros nodos de UI que no tienen un ancestro en el nodo raíz de la página física (document).
+Mitigación:
+Garantizar que las variables locales que apuntan a elementos del DOM sean reasignadas a null o destruidas del alcance cuando el elemento sea eliminado mediante .remove() o manipulación de estado.
+PA-02-01-208: Fugas de Memoria por el Uso Inadecuado de Colecciones No Indexadas en Grafos de Objetos
+Descripción: El almacenamiento de referencias a objetos dinámicos en colecciones de búsqueda lineal (como ArrayList o listas enlazadas) en lugar de usar colecciones basadas en hashes de identidad, lo que dificulta su localización y posterior remoción selectiva.
+Mecanismo de Fallo: Cuando se intenta realizar la limpieza de un objeto específico, los fallos de correspondencia en los métodos de comparación (equals/hashCode) impiden que el método .remove(objeto) localice la referencia exacta dentro de la lista. El objeto permanece permanentemente atrapado en la colección.
+Patrón de Detección: Sobrescrituras inconsistentes o ausentes del método de igualdad (equals) y funciones hash (hashCode) en las clases de entidad que forman parte del grafo de objetos dinámico.
+Mitigación:
+Implementar con rigor matemática y lógica de negocio los métodos de comparación de identidad de los objetos.
+Utilizar referencias débiles en el almacenamiento intermedio para que el GC tenga el poder absoluto de recolectar el objeto independientemente de la colección contenedora.
+PA-02-01-209: Fugas por Retención en Estructuras de Datos Auto-Optimizadas (Árboles de Búsqueda y Grafos)
+Descripción: Estructuras de datos complejas personalizadas (como árboles de decisión, redes de neuronas artificiales locales o representaciones de topología de red) que no rompen los enlaces internos de los nodos cuando se eliminan de la estructura lógica de búsqueda.
+Mecanismo de Fallo: Al remover un "nodo lógico" de un árbol o grafo, si solo se reasigna la referencia de entrada de la estructura principal pero no se limpian las referencias secundarias de los nodos vecinos (punteros a hermanos, padres o hijos), el subgrafo completo sigue conectado a las raíces de rastreo del GC y no se libera.
+Patrón de Detección: Algoritmos de eliminación de nodos que carecen de una rutina sistemática de nulificación o desvinculación bidireccional (node.parent = null, node.left = null, etc.).
+Mitigación:
+Diseñar métodos explícitos de desmantelamiento (tearDown o disconnect) en la clase nodo que rompan recursivamente todas las dependencias fuertes con elementos adyacentes.
+PA-02-01-210: Fugas de Memoria debidas a la Inicialización Tardía de Singletons Dinámicos
+Descripción: Objetos de corta vida que inyectan datos de estado específicos de un caso de uso dentro de una instancia Singleton global sin un ciclo de desasignación claro.
+Mecanismo de Fallo: El patrón Singleton vive durante todo el ciclo de ejecución de la máquina virtual. Si un flujo de trabajo transitorio registra callbacks o grafos de datos pesados directamente en el Singleton y el sistema asume que la recolección de basura ocurrirá de manera automática al finalizar el caso de uso, se produce una fuga severa.
+Patrón de Detección: Clases Singleton globales que exponen colecciones mutables públicas o métodos de registro donde las clases transitorias pasan referencias de sí mismas (this).
+Mitigación:
+Restringir el estado mutable dentro de los Singletons.
+Utilizar un modelo de publicación/suscripción débil o forzar la limpieza explícita de los registros locales tan pronto finalice el alcance de ejecución transitorio.
+PA-02-01-211: Retención por Uso de "Finalizadores" (Finalizers/Destructors) Ineficientes
+Descripción: El uso de métodos de finalización obsoletos (como el método finalize() en Java o destructores no administrados con lógica pesada) que retrasan la liberación del grafo completo de objetos.
+Mecanismo de Fallo: Los objetos que definen finalizadores no se recolectan en el ciclo de limpieza primario del GC; en su lugar, se encolan en una "cola de finalización" (Finalization Queue) de baja prioridad. El objeto y todo su grafo referenciado se promueven a generaciones más antiguas del Heap, viviendo mucho más de lo necesario y agotando el espacio de memoria activa.
+Patrón de Detección: Clases que implementan destructores o finalizadores personalizados sin una justificación de interacción con recursos nativos fuera del entorno de ejecución administrado.
+Mitigación:
+Eliminar por completo el uso de finalizadores.
+Implementar patrones de control de recursos explícitos como try-with-resources (Java) o declaraciones using (.NET).
+PA-02-01-212: Retención de Contexto de Actividades / Controladores en Motores de UI por Clases Internas No Estáticas
+Descripción: Declaración de clases internas no estáticas (como manejadores de hilos de fondo o tareas asíncronas) dentro de controladores de vista o actividades que tienen un ciclo de vida corto y dinámico.
+Mecanismo de Fallo: En lenguajes como Java/Kotlin, las clases internas no estáticas mantienen una referencia implícita invisible a la clase contenedora externa (por ejemplo, una pantalla de interfaz de usuario). Si el hilo de fondo o la tarea asíncrona se ejecuta más allá de la destrucción de la pantalla, toda la pantalla y su árbol de elementos gráficos se fugarán de la memoria.
+Patrón de Detección: Creación de hilos, temporizadores o handlers no estáticos dentro de controladores o actividades sin usar referencias débiles al contexto de la vista.
+Mitigación:
+Declarar siempre las clases internas como static (lo que elimina la referencia implícita al padre) y pasar referencias del contexto de UI encapsuladas en una estructura WeakReference.
+PA-02-01-213: Fugas de Memoria en la Capa de Caché de Consultas de Mapeadores Objeto-Relacional (ORMs)
+Descripción: Retención de grafos de entidades de base de datos cargados en la caché de primer o segundo nivel de un ORM debido a sesiones de larga duración o no administradas correctamente.
+Mecanismo de Fallo: Las entidades cargadas quedan vinculadas al contexto de persistencia (Session/EntityManager). Si la sesión permanece abierta durante ciclos transaccionales masivos continuos sin limpiezas periódicas (clear/evict), el ORM mantendrá todas las entidades en memoria, saturando el Heap.
+Patrón de Detección: Patrones de arquitectura con sesiones de persistencia abiertas de manera permanente ("Open Session in View") o procesos batch que iteran sobre miles de registros usando el mismo contexto del ORM.
+Mitigación:
+Utilizar sesiones transaccionales de corta duración.
+Ejecutar limpiezas sistemáticas (session.clear()) en bloques iterativos o implementar procesamiento batch sin estado (Stateless Sessions).
+PA-02-01-214: Retención por Enlace de Propiedades (Property Binding) Bidireccional en Frameworks MVVM
+Descripción: El enlace dinámico (data binding) de propiedades de modelos de vista a componentes gráficos de la interfaz de usuario en arquitecturas MVVM sin desconexión de enlaces tras la destrucción de los componentes de UI.
+Mecanismo de Fallo: Los mecanismos de data binding registran escuchas de cambio de propiedades en el modelo. Si el modelo de vista es de mayor duración que la vista misma, esta última permanecerá retenida en memoria debido al canal de comunicación establecido por el enlace de propiedades, imposibilitando su destrucción.
+Patrón de Detección: Ausencia de llamadas de desvinculación (unbind()) en los ciclos de desmontaje de las vistas de usuario o falta de uso de propiedades observables que gestionen automáticamente referencias débiles.
+Mitigación:
+Implementar métodos de limpieza que llamen de forma explícita al método de desvinculación de los componentes de binding de datos durante el evento de destrucción de la vista.
+PA-02-01-215: Fugas de Memoria en la Serialización y Deserialización Dinámica de Metadatos
+Descripción: Crecimiento incontrolado de estructuras de metadatos o cachés de reflexión interna utilizadas por librerías de serialización (JSON/XML) al procesar tipos de datos generados dinámicamente.
+Mecanismo de Fallo: Librerías que almacenan en caché descriptores de clase y metadatos de reflexión para optimizar el rendimiento. Al procesar tipos dinámicos o cargas de clases dinámicas que mutan constantemente, la caché acumula metadatos permanentemente en el Heap de metadatos o Non-Heap de la máquina virtual, desencadenando fallos de memoria.
+Patrón de Detección: Generación dinámica de clases sobre la marcha (p. ej., proxies dinámicos, lambdas compiladas dinámicamente) que son procesadas repetidamente por motores de serialización global.
+Mitigación:
+Configurar límites estrictos de tamaño para las cachés de reflexión interna de los deserializadores.
+Evitar la generación continua de tipos dinámicos efímeros si no es posible asegurar la reutilización de sus descriptores de metadatos.
+PA-02-01-216: Fugas por Buffers Internos Reutilizables y Agrupamiento de Recursos (Object Pools)
+Descripción: Buffers de datos o arrays asignados dentro de objetos reutilizables en un pool que no disminuyen su tamaño o no son limpiados tras haber procesado solicitudes que requerían una capacidad de memoria inusualmente grande.
+Mecanismo de Fallo: Si un hilo o recurso del pool procesa una consulta atípica de 100 MB y expande su buffer interno de datos para albergarla, al devolver el objeto al pool, dicho buffer gigante se conserva. Esto desplaza el límite base de consumo de memoria del pool entero a niveles críticos.
+Patrón de Detección: Estructuras de pooling personalizadas donde las llamadas de devolución (release / recycle) no redimensionan o no restablecen a su estado inicial las estructuras de datos de almacenamiento interno de los elementos.
+Mitigación:
+Implementar una validación de umbral en el método de liberación del pool: si el tamaño del buffer excede un tamaño máximo normalizado, se descarta el buffer y se asigna uno de tamaño estándar predeterminado antes de reincorporar el objeto al pool.
+PA-02-01-217: Retención por Uso de Estructuras de Cache Global de Terceros (p. ej., Ehcache, Guava Cache) mal configuradas
+Descripción: Declaración de cachés de aplicación en memoria sin definir políticas explícitas de desalojo, límites de tamaño máximos basados en recuento de objetos o consumo de memoria físico.
+Mecanismo de Fallo: El sistema utiliza la caché de forma indiscriminada bajo la presunción de que el framework gestionará la memoria. Sin directrices claras de límites físicos (maxEntries, maxBytes), la caché consume la memoria disponible del Heap hasta que ocurre un desbordamiento de memoria (OutOfMemoryError).
+Patrón de Detección: Definiciones de Beans o instancias de configuración de cachés de datos globales en los archivos de configuración del framework que omitan parámetros de desalojo de tipo LRU/FIFO o límites físicos de almacenamiento.
+Mitigación:
+Garantizar que toda caché local cuente de manera obligatoria con un límite de tamaño máximo razonable y una política de desalojo activa adecuada al patrón de acceso de datos de la organización.
+PA-02-01-218: Fugas de Memoria por Uso de Proxies Dinámicos e Instrumentación de Código en Tiempo de Ejecución
+Descripción: Generación recursiva de proxies dinámicos (p. ej., CGLIB, ByteBuddy, JDK Dynamic Proxies) en capas de inyección de dependencias o aspectos que no reutilizan los cargadores de clases (ClassLoaders) ni las clases compiladas creadas previamente.
+Mecanismo de Fallo: Cada proxy dinámico generado de forma incorrecta crea una nueva definición de clase en el runtime. Al no ser reutilizada, la clase se registra en el ClassLoader, el cual nunca se recolecta. Esto provoca que el espacio destinado a metadatos de clases (Metaspace / PermGen) se sature por completo.
+Patrón de Detección: Monitoreo del número de clases cargadas (Loaded Class Count) que muestra un patrón de incremento constante sin estabilización a lo largo de ciclos de estrés del sistema.
+Mitigación:
+Implementar estrategias estrictas de almacenamiento y reutilización de clases proxy ya generadas a través de factorías centralizadas con soporte para caché de definiciones de tipos.
+PA-02-01-219: Fugas por Retención de Referencias en Contextos de Ejecución de Motor de Expresiones (SpEL, MVEL)
+Descripción: Evaluación repetida de expresiones dinámicas complejas utilizando contextos de evaluación que acumulan y retienen variables de entrada y metadatos resueltos de ejecuciones previas.
+Mecanismo de Fallo: Si los objetos de contexto de evaluación (como StandardEvaluationContext en Spring Expression Language) se declaran como variables de larga duración o reutilizables, estos conservarán referencias fuertes a todos los objetos y colecciones pasados como variables de entrada de las expresiones, fugarando de forma silenciosa el grafo de entrada.
+Patrón de Detección: Instanciación y reutilización de contextos de evaluación dinámicos a los que continuamente se les inyectan variables con el método .setVariable() sin un vaciado posterior.
+Mitigación:
+Utilizar contextos de evaluación de ciclo de vida corto (efímeros por cada evaluación).
+Configurar los motores de expresiones para usar contextos de solo lectura o limpiar sistemáticamente las variables al finalizar cada proceso de evaluación de expresiones.
+PA-02-01-220: Fugas de Memoria de Grafos por Uso Inseguro de Enlaces de Árbol de Clases (ClassLoaders)
+Descripción: Retención de toda una jerarquía de clases y sus instancias asociadas debido a que un hilo de ejecución persistente del sistema operativo o una clase global del contenedor de aplicaciones mantiene una referencia fuerte a una sola instancia de clase cargada por un ClassLoader personalizado.
+Mecanismo de Fallo: En arquitecturas modulares (como OSGi o servidores de aplicaciones JEE), las clases se cargan en espacios aislados (ClassLoader). Si una referencia a un objeto de un módulo dinámico se registra en un singleton global del servidor principal, el ClassLoader completo de ese módulo y todas sus definiciones de clases se vuelven imposibles de descargar de la memoria, incluso tras desinstalar o actualizar el módulo.
+Patrón de Detección: Presencia de volcados de memoria donde un cargador de clases inactivo o detenido permanece referenciado en la memoria Heap a través de una cadena de referencias que llega a un hilo global del servidor.
+Mitigación:
+Evitar registrar instancias de clases locales de módulos dinámicos en contextos compartidos globales.
+Garantizar la anulación rigurosa y explícita de registros de servicios y oyentes de eventos globales durante las rutinas de parada o desinstalación de los módulos.
+¿Continuamos de la misma manera con el desarrollo detallado de los 20 puntos de control para el Subdominio 2.2: Fragmentación del Heap debido a Alocaciones y Desalocaciones Dinámicas Cortas y Continuas?

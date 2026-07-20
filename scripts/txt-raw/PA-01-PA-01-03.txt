@@ -1,0 +1,499 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 1: COMPLEJIDAD ALGORÍTMICA Y ANÁLISIS DE FLUJO DE CONTROL
+Subdominio 1.3: Ineficiencias en Estructuras de Datos y Operaciones de Colección Masivas
+Este documento técnico detalla los puntos de control orientados a mitigar fugas de memoria, optimizar la alocación de recursos en el Heap y corregir la sobrecarga en la manipulación de colecciones.
+PA-01-03-041: Alocación Dinámica Excesiva de Objetos en Ciclos de Alta Frecuencia
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Incremento de la actividad del Garbage Collector (GC) provocando caídas de rendimiento (GC Pauses) de hasta 500ms.
+Código Vulnerable (JavaScript)
+JavaScript
+function processTelemetryVulnerable(events) {
+    const statusSummary = [];
+    for (let i = 0; i < events.length; i++) {
+        // Se instancia un nuevo objeto intermedio en el Heap por cada iteración
+        const context = { id: events[i].id, timestamp: Date.now(), valid: true };
+        if (events[i].value > 100) {
+            statusSummary.push(context);
+        }
+    }
+    return statusSummary;
+}
+Código Optimizado (JavaScript)
+JavaScript
+function processTelemetryOptimized(events) {
+    const statusSummary = [];
+    // Reutilización de una estructura mutabla estática (Flyweight Pattern) para reducir presión al GC
+    const sharedContext = { id: null, timestamp: 0, valid: true };
+    const len = events.length;
+    for (let i = 0; i < len; i++) {
+        if (events[i].value > 100) {
+            sharedContext.id = events[i].id;
+            sharedContext.timestamp = Date.now();
+            // Clonación explícita controlada solo cuando cumple la condición de negocio
+            statusSummary.push({ ...sharedContext });
+        }
+    }
+    return statusSummary;
+}
+PA-01-03-042: Redimensionamiento Dinámico de Arrays sin Pre-alocación de Capacidad
+Severidad: Media
+Mapeo CWE: CWE-770 (Allocation of Resources Without Limits or Throttling)
+Métricas Operacionales: Complejidad de tiempo amortizada degradada debido a la re-alocación física y copia del array en memoria básica.
+Código Vulnerable (Go)
+Go
+package main
+func BuildDatasetVulnerable(size int) []int {
+    // Slice inicializado con tamaño y capacidad cero
+    var data []int
+    for i := 0; i < size; i++ {
+        // Cada rebasamiento de capacidad duplica el tamaño del buffer subyacente y genera copias O(N)
+        data = append(data, i)
+    }
+    return data
+}
+Código Optimizado (Go)
+Go
+package main
+func BuildDatasetOptimized(size int) []int {
+    // Reserva de memoria exacta contigua en el Heap desde la inicialización
+    data := make([]int, 0, size)
+    for i := 0; i < size; i++ {
+        data = append(data, i)
+    }
+    return data
+}
+PA-01-03-043: Copia Profunda Innecesaria de Estructuras Complejas mediante Serialización
+Severidad: Media-Alta
+Mapeo CWE: CWE-1053 (Inefficient Mapping / Processing)
+Métricas Operacionales: Consumo innecesario de ciclos de CPU para parseo sintáctico de strings.
+Código Vulnerable (TypeScript)
+TypeScript
+function updateConfigVulnerable(settings: any) {
+    // Clonación profunda ineficiente que destruye el rendimiento en objetos anidados de gran tamaño
+    const copy = JSON.parse(JSON.stringify(settings));
+    copy.updatedAt = new Date().toISOString();
+    return copy;
+}
+Código Optimizado (TypeScript)
+TypeScript
+function updateConfigOptimized(settings: any) {
+    // Uso de APIs nativas optimizadas de bajo nivel como structuredClone() o mutaciones poco profundas (shallow)
+    const copy = structuredClone(settings);
+    copy.updatedAt = new Date().toISOString();
+    return copy;
+}
+PA-01-03-044: Búsquedas Secuenciales en Listas No Indexadas
+Severidad: Alta
+Mapeo CWE: CWE-1073 (Non-Standard / Inefficient Control Flow)
+Métricas Operacionales: Complejidad de búsqueda temporal de orden $O(N^2)$ si se integra dentro de bucles anidados.
+Código Vulnerable (Python)
+Python
+def verify_access_vulnerable(user_tokens, required_tokens):
+    # user_tokens es una lista con miles de elementos
+    for token in required_tokens:
+        if token in user_tokens: # Búsqueda O(N) lineal por cada iteración
+            return True
+    return False
+Código Optimizado (Python)
+Python
+def verify_access_optimized(user_tokens, required_tokens):
+    # Conversión de la estructura a tabla Hash con costo de búsqueda O(1) constante
+    token_set = set(user_tokens)
+    for token in required_tokens:
+        if token in token_set:
+            return True
+    return False
+PA-01-03-045: Crecimiento Ilimitado de Estructuras de Caché Internas en Memoria
+Severidad: Crítica
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Bloqueo del servidor por agotamiento total de memoria RAM tras operaciones continuas de producción.
+Código Vulnerable (TypeScript)
+TypeScript
+const sessionCache = new Map<string, any>();
+function cacheSessionVulnerable(sessionId: string, data: any) {
+    // Los datos se insertan de forma permanente sin políticas de desalojo o expiración
+    sessionCache.set(sessionId, data);
+}
+Código Optimizado (TypeScript)
+TypeScript
+import { LRUCache } from 'lru-cache';
+// Configuración explícita de límites máximos y tiempo de vida de los datos (TTL)
+const sessionCacheOptimized = new LRUCache<string, any>({
+    max: 5000, 
+    ttl: 1000 * 60 * 15 // Expiración estricta a los 15 minutos
+});
+function cacheSessionOptimized(sessionId: string, data: any) {
+    sessionCacheOptimized.set(sessionId, data);
+}
+PA-01-03-046: Concatenación Ineficiente de Strings en Bucles Intensivos
+Severidad: Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Creación repetitiva de objetos string inmutables intermedios en memoria.
+Código Vulnerable (Java)
+Java
+public String buildReportVulnerable(List<String> records) {
+    String report = "";
+    for (String record : records) {
+        // Crea una nueva instancia de String en el heap en cada iteración
+        report += record + "\n"; 
+    }
+    return report;
+}
+Código Optimizado (Java)
+Java
+public String buildReportOptimized(List<String> records) {
+    // Uso de un buffer mutable diseñado específicamente para concatenaciones eficientes O(N)
+    StringBuilder reportBuilder = new StringBuilder(records.size() * 32);
+    for (String record : records) {
+        reportBuilder.append(record).append("\n");
+    }
+    return reportBuilder.toString();
+}
+PA-01-03-047: Fugas de Memoria por Contextos Cursivos (Closures) Retenidos en Iteradores
+Severidad: Alta
+Mapeo CWE: CWE-401 (Missing Release of Memory after Effective Lifetime)
+Métricas Operacionales: Retención indebida de contextos léxicos masivos que impiden la liberación de variables locales.
+Código Vulnerable (JavaScript)
+JavaScript
+function setupHandlersVulnerable(largeDataPayload) {
+    const elements = document.querySelectorAll('.action-btn');
+    for (let i = 0; i < elements.length; i++) {
+        // Cada función lambda retiene todo el ámbito de 'largeDataPayload' en su clausura
+        elements[i].addEventListener('click', () => {
+            console.log("Button clicked: " + i);
+        });
+    }
+}
+Código Optimizado (JavaScript)
+JavaScript
+function setupHandlersOptimized(largeDataPayload) {
+    const elements = document.querySelectorAll('.action-btn');
+    // Se extrae la dependencia pesada o se limita el contexto delegando la lógica
+    for (let i = 0; i < elements.length; i++) {
+        const index = i;
+        elements[i].addEventListener('click', makeHandler(index));
+    }
+}
+function makeHandler(index) {
+    // Al no heredar variables masivas de manera implícita, el Heap permanece limpio
+    return () => console.log("Button clicked: " + index);
+}
+PA-01-03-048: Uso Indiscriminado del Operador delete en Objetos JavaScript
+Severidad: Baja-Media
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Alteración de la estructura interna del objeto (Hidden Classes en motores V8), desactivando optimizaciones JIT.
+Código Vulnerable (JavaScript)
+JavaScript
+function sanitizeUserVulnerable(userObj) {
+    // 'delete' altera la clase oculta del objeto obligando al motor a usar un diccionario lento
+    delete userObj.passwordHash;
+    return userObj;
+}
+Código Optimizado (JavaScript)
+JavaScript
+function sanitizeUserOptimized(userObj) {
+    // Asignar undefined preserva la forma (Shape) de la clase optimizada en JIT
+    userObj.passwordHash = undefined;
+    return userObj;
+}
+PA-01-03-049: Alocación de Matrices Multidimensionales mediante Bucles No Contiguos
+Severidad: Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Pérdida de la localidad de caché del hardware (Cache Misses frecuentes de CPU).
+Código Vulnerable (TypeScript)
+TypeScript
+function initMatrixVulnerable(size: number) {
+    const matrix = [];
+    for (let i = 0; i < size; i++) {
+        matrix[i] = [];
+        for (let j = 0; j < size; j++) {
+            matrix[i][j] = 0; // Alocaciones fragmentadas en el direccionamiento de memoria
+        }
+    }
+    return matrix;
+}
+Código Optimizado (TypeScript)
+TypeScript
+function initMatrixOptimized(size: number) {
+    // Uso de buffers de memoria tipados contiguos (TypedArrays)
+    const buffer = new Float64Array(size * size);
+    return {
+        get: (row: number, col: number) => buffer[row * size + col],
+        set: (row: number, col: number, value: number) => { buffer[row * size + col] = value; }
+    };
+}
+PA-01-03-050: Fugas de Memoria por Fragmentación de Slices en Sub-rebanado
+Severidad: Alta
+Mapeo CWE: CWE-401
+Métricas Operacionales: El recolector de basura no puede liberar arrays subyacentes gigantescos porque una pequeña sección sigue referenciada.
+Código Vulnerable (Go)
+Go
+package main
+var dynamicStorage []byte
+func StoreHeaderVulnerable(hugeLog []byte) {
+    // Retiene todo el array subyacente de 'hugeLog' en memoria de por vida
+    dynamicStorage = hugeLog[0:4] 
+}
+Código Optimizado (Go)
+Go
+package main
+var dynamicStorage []byte
+func StoreHeaderOptimized(hugeLog []byte) {
+    // Copia explícita a un nuevo buffer independiente; permite liberar el recurso original
+    dynamicStorage = make([]byte, 4)
+    copy(dynamicStorage, hugeLog[0:4])
+}
+PA-01-03-051: Uso Erróneo de Tipos "Boxed" en Operaciones Aritméticas de Alta Frecuencia
+Severidad: Baja-Media
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Operaciones continuas de Autoboxing generan miles de objetos temporales espurios por segundo.
+Código Vulnerable (Java)
+Java
+public Double calculateSumVulnerable(List<Double> values) {
+    Double total = 0.0; // Tipo Object wrapper (Boxed)
+    for (Double val : values) {
+        total += val; // Desempaquetado y re-empaquetado implícito constante
+    }
+    return total;
+}
+Código Optimizado (Java)
+Java
+public double calculateSumOptimized(List<Double> values) {
+    double total = 0.0; // Tipo primitivo directo en pila de ejecución (Stack)
+    int size = values.size();
+    for (int i = 0; i < size; i++) {
+        total += values.get(i);
+    }
+    return total;
+}
+PA-01-03-052: Acumulación de Suscripciones No Canceladas (Event Listeners)
+Severidad: Alta
+Mapeo CWE: CWE-401
+Métricas Operacionales: Degradación progresiva de la memoria libre en clientes de larga ejecución (Single Page Applications / Daemons).
+Código Vulnerable (TypeScript)
+TypeScript
+export class DataConsumerVulnerable {
+    constructor(private eventBus: HTMLElement) {
+        // Vinculación anónima incapaz de ser removida de forma selectiva
+        this.eventBus.addEventListener('data-flush', () => this.onFlush());
+    }
+    onFlush() { /* ... */ }
+}
+Código Optimizado (TypeScript)
+TypeScript
+export class DataConsumerOptimized {
+    private boundFlush = () => this.onFlush();
+    constructor(private eventBus: HTMLElement) {
+        this.eventBus.addEventListener('data-flush', this.boundFlush);
+    }
+    // Método de ciclo de vida explícito para liberar recursos e impedir fugas
+    public destroy() {
+        this.eventBus.removeEventListener('data-flush', this.boundFlush);
+    }
+    private onFlush() { /* ... */ }
+}
+PA-01-03-053: Patrón de Consulta Antieficiente N+1 en Componentes de Datos
+Severidad: Alta
+Mapeo CWE: CWE-1073
+Métricas Operacionales: Saturación del pool de conexiones de bases de datos y latencias de red añadidas artificialmente.
+Código Vulnerable (Python)
+Python
+def fetch_user_profiles_vulnerable(db_session, user_ids):
+    profiles = []
+    for uid in user_ids:
+        # Genera una consulta SQL individual por cada elemento en el iterable
+        profile = db_session.execute("SELECT * FROM profiles WHERE user_id = :id", {"id": uid}).fetchone()
+        profiles.append(profile)
+    return profiles
+Código Optimizado (Python)
+Python
+def fetch_user_profiles_optimized(db_session, user_ids):
+    if not user_ids:
+        return []
+    # Una sola consulta agrupada aprovechando optimizaciones internas del motor relacional
+    return db_session.execute("SELECT * FROM profiles WHERE user_id IN :ids", {"ids": tuple(user_ids)}).fetchall()
+PA-01-03-054: Mutación de Matrices Completa en Entornos Funcionales
+Severidad: Media
+Mapeo CWE: CWE-1164 (Irrelevant Code)
+Métricas Operacionales: Copias innecesarias de arrays masivos con complejidad $O(N)$ por cada cambio menor de estado.
+Código Vulnerable (TypeScript)
+TypeScript
+function updateGridStateVulnerable(grid: number[][], row: number, col: number, val: number): number[][] {
+    // Recrea toda la matriz por medio de copias superficiales profundizadas
+    return grid.map((r, rIdx) => r.map((c, cIdx) => (rIdx === row && cIdx === col ? val : c)));
+}
+Código Optimizado (TypeScript)
+TypeScript
+function updateGridStateOptimized(grid: number[][], row: number, col: number, val: number): number[][] {
+    // Mutación controlada local reduciendo la generación de nuevos arrays a un cambio estructural lineal
+    const nextRow = [...grid[row]];
+    nextRow[col] = val;
+    const nextGrid = [...grid];
+    nextGrid[row] = nextRow;
+    return nextGrid;
+}
+PA-01-03-055: Ausencia de Paginación o Topes de Extracción en Queries Masivas
+Severidad: Crítica
+Mapeo CWE: CWE-770
+Métricas Operacionales: Agotamiento de la memoria del proceso al intentar mapear tablas completas de millones de filas en memoria de ejecución.
+Código Vulnerable (Go)
+Go
+package main
+import "database/sql"
+func GetAllTransactionsVulnerable(db *sql.DB) (*sql.Rows, error) {
+    // Sin filtro ni límite superior de seguridad
+    return db.Query("SELECT id, amount, reference FROM transactions")
+}
+Código Optimizado (Go)
+Go
+package main
+import "database/sql"
+func GetTransactionsOptimized(db *sql.DB, limit int, offset int) (*sql.Rows, error) {
+    // Paginación obligatoria por diseño de arquitectura API
+    if limit > 100 { limit = 100 } // Límite estricto de salvaguarda
+    return db.Query("SELECT id, amount, reference FROM transactions LIMIT ? OFFSET ?", limit, offset)
+}
+PA-01-03-056: Mapeo Redundante Completo de Estructuras JSON en Operaciones de Filtrado
+Severidad: Media
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Duplicación transitoria del tamaño total ocupado por variables de transferencia de datos en el Heap.
+Código Vulnerable (JavaScript)
+JavaScript
+function getActiveUserIdsVulnerable(jsonPayload) {
+    const data = JSON.parse(jsonPayload); // Mapea todas las propiedades a memoria
+    return data
+        .filter(user => user.status === 'active')
+        .map(user => user.id);
+}
+Código Optimizado (JavaScript)
+JavaScript
+const oboe = require('oboe'); // Implementación conceptual de Parsing Basado en Eventos (SAX/Streaming)
+function processActiveUserIdsOptimized(streamSource, callback) {
+    // Extrae y procesa los IDs de forma atómica a medida que los bytes pasan por el buffer
+    oboe(streamSource)
+        .node('!.*', function(user) {
+            if (user.status === 'active') {
+                callback(user.id);
+            }
+            return oboe.drop; // Libera inmediatamente el nodo procesado de la memoria
+        });
+}
+PA-01-03-057: Uso Exhaustivo de Maps con Claves de Tipo Objeto Sin Limpieza de Referencia
+Severidad: Alta
+Mapeo CWE: CWE-401
+Métricas Operacionales: El recolector de basura mantiene los objetos en memoria indefinidamente porque la clave del Map aún existe.
+Código Vulnerable (TypeScript)
+TypeScript
+const metadataStore = new Map<object, any>();
+function trackMetadataVulnerable(domElement: object, meta: any) {
+    metadataStore.set(domElement, meta);
+}
+Código Optimizado (TypeScript)
+TypeScript
+// Uso de referencias débiles que permiten la recolección automática cuando el objeto base se destruye
+const metadataStoreOptimized = new WeakMap<object, any>();
+function trackMetadataOptimized(domElement: object, meta: any) {
+    metadataStoreOptimized.set(domElement, meta);
+}
+PA-01-03-058: Retención Excesiva de Buffers en Operaciones de Archivos por Persistencia de Canales
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Agotamiento de descriptores de archivos del sistema operativo y acaparamiento latente de chunks de memoria de red.
+Código Vulnerable (Go)
+Go
+package main
+import "os"
+func ReadConfigVulnerable(path string) ([]byte, error) {
+    file, err := os.Open(path)
+    if err != nil { return nil, err }
+    buffer := make([]byte, 1024*1024*50) // Alloc de 50MB
+    _, err = file.Read(buffer)
+    // Falla crítica: No se cierra el puntero del archivo ni se minimiza el tamaño del descriptor
+    return buffer, err
+}
+Código Optimizado (Go)
+Go
+package main
+import "os"
+func ReadConfigOptimized(path string) ([]byte, error) {
+    file, err := os.Open(path)
+    if err != nil { return nil, err }
+    defer file.Close() // Garantiza la liberación inmediata de recursos del kernel
+    stat, err := file.Stat()
+    if err != nil { return nil, err }
+    // Alocación adaptativa con el tamaño exacto del archivo
+    buffer := make([]byte, stat.Size())
+    _, err = file.Read(buffer)
+    return buffer, err
+}
+PA-01-03-059: Creación de Lambdas en Hilos de Ejecución Críticos (Hot Paths)
+Severidad: Baja-Media
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Pérdida de optimizaciones en registros internos de la CPU debido al desvío constante de punteros de código ejecutado.
+Código Vulnerable (TypeScript)
+TypeScript
+class PhysicsEngineVulnerable {
+    updateParticles(particles: any[]) {
+        // La función de callback se declara e instancia de nuevo en cada frame de renderizado
+        particles.forEach(p => {
+            p.x += p.vx;
+            p.y += p.vy;
+        });
+    }
+}
+Código Optimizado (TypeScript)
+TypeScript
+class PhysicsEngineOptimized {
+    // Declaración estática única de la función de cálculo
+    private static processParticle(p: any) {
+        p.x += p.vx;
+        p.y += p.vy;
+    }
+    updateParticles(particles: any[]) {
+        const len = particles.length;
+        // Bucle monomórfico clásico optimizado para procesamiento por vectores en compiladores JIT
+        for (let i = 0; i < len; i++) {
+            PhysicsEngineOptimized.processParticle(particles[i]);
+        }
+    }
+}
+PA-01-03-060: Falta de Compactación (Batching) en Persistencia Síncrona a Disco
+Severidad: Crítica
+Mapeo CWE: CWE-770
+Métricas Operacionales: Degradación total del subsistema de I/O de almacenamiento persistente ($100\%$ Disk I/O Wait).
+Código Vulnerable (Python)
+Python
+def log_transactions_vulnerable(transaction_stream):
+    for tx in transaction_stream:
+        # Forzar la apertura, escritura y sincronización física en disco por cada registro atómico
+        with open("audit.log", "a") as f:
+            f.write(str(tx) + "\n")
+Código Optimizado (Python)
+Python
+def log_transactions_optimized(transaction_stream, batch_size=500):
+    buffer = []
+    for tx in transaction_stream:
+        buffer.append(str(tx) + "\n")
+        # Escritura agrupada en bloques para optimizar el búfer de sectores del sistema de archivos
+        if len(buffer) >= batch_size:
+            with open("audit.log", "a") as f:
+                f.writelines(buffer)
+            buffer.clear()
+    if buffer: # Vaciar elementos remanentes
+        with open("audit.log", "a") as f:
+            f.writelines(buffer)
+Apéndice: Compilador Automatizado a DOCX (Python)
+Si cuentas con un entorno de ejecución local con Python instalado, puedes ejecutar el siguiente código para empaquetar este banco de conocimientos en un documento .docx real estructurado:
+Python
+# Requiere ejecutar primero: pip install python-docx
+import docx
+doc = docx.Document()
+doc.add_heading('Banco de Conocimiento RAG - Auditoría de Código Avanzada', 0)
+doc.add_heading('Dominio 1 - Subdominio 1.3: Ineficiencias en Estructuras de Datos', 1)
+doc.add_paragraph('Documento de control de los puntos PA-01-03-041 al PA-01-03-060.')
+# Ejemplo de estructura de inserción
+p = doc.add_paragraph()
+p.add_run('Copia el contenido correspondiente de la respuesta aquí dentro para generar tu reporte físico formal.').bold = True
+doc.save('Auditoria_Codigo_Subdominio_1_3.docx')
+print("Documento guardado con éxito como 'Auditoria_Codigo_Subdominio_1_3.docx'")

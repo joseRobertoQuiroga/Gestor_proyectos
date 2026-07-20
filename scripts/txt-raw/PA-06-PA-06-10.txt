@@ -1,0 +1,158 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 6: VALIDACIÓN DE DATOS, SANITIZACIÓN Y MANEJO DE ENTRADAS DE USUARIO
+Subdominio 6.10: Seguridad en el Transporte (TLS), Hardening de Encabezados HTTP y Ciclo de Vida de Cookies (Puntos 1181 a 1200)
+Contexto y Detalle Técnico General del Subdominio
+Este subdominio se enfoca en la capa de transporte y el hardening del servidor web. La gobernanza técnica exige que toda comunicación sea cifrada (TLS 1.2+), que los navegadores reciban instrucciones de seguridad explícitas mediante encabezados (HSTS, CSP, X-Frame-Options) y que el manejo de sesiones en el cliente (cookies) sea inmutable frente a ataques de red o inyección de scripts. La falta de estas configuraciones permite ataques de Man-in-the-Middle (MitM), Clickjacking, Session Hijacking y Cross-Site Request Forgery (CSRF).
+PA-06-10-1181: Ausencia de HSTS (HTTP Strict Transport Security)
+Severidad: Media
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: Implementación obligatoria de Strict-Transport-Security con max-age superior a 6 meses.
+Código Optimizado (Express.js)
+JavaScript
+// BIEN: Forzar HTTPS en el navegador del cliente
+app.use(helmet.hsts({
+  maxAge: 31536000, // 1 año
+  includeSubDomains: true,
+  preload: true
+}));
+PA-06-10-1182: Cookies sin el flag Secure
+Severidad: Alta
+Mapeo CWE: CWE-614 (Sensitive Cookie in HTTPS Session Without 'Secure' Attribute)
+Métricas Operacionales: Prohibición estricta de envío de cookies de sesión sobre canales no cifrados.
+Código Optimizado (Express.js)
+JavaScript
+// BIEN: Asegurar que la cookie solo viaje vía HTTPS
+app.use(session({
+  cookie: { secure: true } // El flag Secure es obligatorio
+}));
+PA-06-10-1183: Cookies sin el flag HttpOnly
+Severidad: Alta
+Mapeo CWE: CWE-1004 (Sensitive Cookie Without 'HttpOnly' Flag)
+Métricas Operacionales: Impedir acceso a cookies desde JavaScript mediante document.cookie.
+Código Optimizado (Express.js)
+JavaScript
+// BIEN: Protección contra XSS exfiltrando la sesión
+app.use(session({
+  cookie: { httpOnly: true }
+}));
+PA-06-10-1184: Falta de X-Content-Type-Options: nosniff
+Severidad: Baja
+Mapeo CWE: CWE-16 (Configuration)
+Métricas Operacionales: Bloqueo de MIME Sniffing por parte del navegador.
+Configuración Segura (Nginx)
+Nginx
+# BIEN: Evitar que el navegador intente adivinar el tipo de contenido
+add_header X-Content-Type-Options nosniff;
+PA-06-10-1185: Vulnerabilidad a Clickjacking (Missing Frame Ancestors)
+Severidad: Alta
+Mapeo CWE: CWE-1021 (Improper Restriction of Rendered UI Redressing)
+Métricas Operacionales: Uso de CSP frame-ancestors 'none' o 'self'.
+Configuración Segura (Helmet/Express)
+JavaScript
+// BIEN: Impedir que la página sea embebida en un iframe externo
+app.use(helmet.frameguard({ action: 'deny' }));
+PA-06-10-1186: Soporte de protocolos TLS obsoletos (SSLv3, TLS 1.0/1.1)
+Severidad: Alta
+Mapeo CWE: CWE-327 (Use of a Broken or Risky Cryptographic Algorithm)
+Métricas Operacionales: Deshabilitar explícitamente protocolos inseguros en el servidor web.
+Configuración Segura (Nginx)
+Nginx
+# BIEN: Solo permitir TLS 1.2 y 1.3
+ssl_protocols TLSv1.2 TLSv1.3;
+PA-06-10-1187: Exposición de encabezados de tecnología (X-Powered-By)
+Severidad: Baja
+Mapeo CWE: CWE-200 (Information Exposure)
+Métricas Operacionales: Eliminación de encabezados que revelen la versión del servidor/framework.
+Código Optimizado (Express.js)
+JavaScript
+// BIEN: Ocultar la tecnología base del servidor
+app.disable('x-powered-by');
+PA-06-10-1188: Falla en SameSite Cookie Attribute (CSRF)
+Severidad: Alta
+Mapeo CWE: CWE-352 (Cross-Site Request Forgery)
+Métricas Operacionales: Uso obligatorio de SameSite=Lax o SameSite=Strict.
+Código Optimizado
+JavaScript
+// BIEN: Prevenir el envío de cookies en peticiones cross-site
+app.use(session({
+  cookie: { sameSite: 'lax' } 
+}));
+PA-06-10-1189: Falta de Referrer-Policy estricta
+Severidad: Media
+Mapeo CWE: CWE-200
+Métricas Operacionales: Definir política para no filtrar URLs internas en el encabezado Referer.
+Configuración Segura
+JavaScript
+app.use(helmet.referrerPolicy({ policy: 'strict-origin-when-cross-origin' }));
+PA-06-10-1190: Algoritmos de cifrado débiles (Cipher Suites)
+Severidad: Alta
+Mapeo CWE: CWE-327
+Métricas Operacionales: Forzar Perfect Forward Secrecy (PFS).
+Configuración Segura (Nginx)
+Nginx
+# BIEN: Preferir suites modernas con ECC y AES-GCM
+ssl_prefer_server_ciphers on;
+ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256;
+PA-06-10-1191: CORS inseguro (Allow-Credentials: true + Origin: *)
+Severidad: Crítica
+Mapeo CWE: CWE-942
+Métricas Operacionales: Prohibición absoluta de wildcard si se permiten credenciales.
+Código Optimizado
+JavaScript
+// BIEN: Validar origen dinámicamente antes de permitir credenciales
+const corsOptions = {
+  origin: 'https://trusted.app',
+  credentials: true 
+};
+PA-06-10-1192: Exposición de metadatos de usuario en cookies
+Severidad: Media
+Mapeo CWE: CWE-311 (Missing Encryption of Sensitive Data)
+Métricas Operacionales: Cifrado del contenido de las cookies si contienen datos críticos.
+PA-06-10-1193: Contenido mixto (Mixed Content)
+Severidad: Media
+Mapeo CWE: CWE-319
+Métricas Operacionales: Implementar Content-Security-Policy: upgrade-insecure-requests.
+PA-06-10-1194: Validación de certificado SSL deshabilitada en código
+Severidad: Crítica
+Mapeo CWE: CWE-295 (Improper Certificate Validation)
+Métricas Operacionales: Prohibición de rejectUnauthorized: false en clientes HTTP (Axios/Node-fetch).
+PA-06-10-1195: Redirección insegura (HTTP -> HTTP)
+Severidad: Alta
+Mapeo CWE: CWE-319
+Métricas Operacionales: Todo tráfico entrante 80 debe redirigir a 443 antes de cualquier procesamiento de lógica de negocio.
+PA-06-10-1196: Falta de Cross-Origin-Opener-Policy (COOP)
+Severidad: Media
+Mapeo CWE: CWE-16
+Métricas Operacionales: Implementar para aislar el contexto de navegación.
+Configuración Segura
+HTTP
+Cross-Origin-Opener-Policy: same-origin
+PA-06-10-1197: Falta de Cross-Origin-Embedder-Policy (COEP)
+Severidad: Media
+Mapeo CWE: CWE-16
+Métricas Operacionales: Prevenir la carga de recursos no autorizados (cooperación con COOP).
+Configuración Segura
+HTTP
+Cross-Origin-Embedder-Policy: require-corp
+PA-06-10-1198: Envío de tokens de autorización en URL (Query Params)
+Severidad: Crítica
+Mapeo CWE: CWE-598 (Use of GET Request Method to Transmit Sensitive Information)
+Métricas Operacionales: Los tokens deben viajar exclusivamente en encabezados Authorization: Bearer.
+PA-06-10-1199: Falta de Subresource Integrity (SRI)
+Severidad: Alta
+Mapeo CWE: CWE-829 (Inclusion of Functionality from Untrusted Control Sphere)
+Métricas Operacionales: Verificación de hash obligatoria para todos los scripts externos (CDNs).
+Código Optimizado (HTML)
+HTML
+<script src="https://code.jquery.com/jquery-3.6.0.min.js" 
+        integrity="sha384-..." 
+        crossorigin="anonymous"></script>
+PA-06-10-1200: Predictibilidad de Session ID
+Severidad: Crítica
+Mapeo CWE: CWE-330 (Use of Insufficiently Random Values)
+Métricas Operacionales: Uso de CRNG (Cryptographically Secure Random Number Generator) para IDs de sesión.
+Código Optimizado
+JavaScript
+// BIEN: Usar librerías que garanticen entropía suficiente (ej: uuid v4)
+const { v4: uuidv4 } = require('uuid');
+const sessionId = uuidv4();

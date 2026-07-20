@@ -1,0 +1,118 @@
+﻿Subdominio 3.3: Almacenamiento e Inyección de Claves Secretas Hardcoded en Código Fuente y Archivos de Configuración (Hardcoded Secrets & Configuration Leaks) (PA-03-03-441 a PA-03-03-460)
+Este subdominio audita la persistencia indebida, exposición y ciclo de vida inseguro de credenciales de acceso, API keys, tokens de autenticación, llaves criptográficas y cadenas de conexión incrustadas directamente dentro del código fuente, imágenes de contenedor o archivos de configuración locales.
+A continuación, se presentan los 20 puntos de control detallados para este subdominio:
+PA-03-03-441: Credenciales de Base de Datos Hardcoded en Archivos de Propiedades (Database Credentials Leak)
+Descripción: Almacenamiento directo en texto plano de nombres de usuario y contraseñas de bases de datos dentro de archivos de propiedades de la aplicación (p. ej., application.properties, hibernate.cfg.xml, context.xml).
+Mecanismo de Fallo: Cualquier actor con acceso de lectura al repositorio de código fuente (incluyendo desarrolladores, herramientas de integración continua o atacantes que clonen el código) obtendrá de inmediato credenciales con privilegios sobre bases de datos productivas u organizacionales, comprometiendo la integridad y confidencialidad total de los esquemas de persistencia.
+Patrón de Detección: El análisis estático de código encuentra patrones explícitos de configuración del tipo spring.datasource.password=Admin123* o connection.password=MySecretPass.
+Mitigación: * Retirar toda credencial física de los archivos de configuración estáticos.
+Inyectar las credenciales mediante variables de entorno dinámicas cargadas en tiempo de ejecución o consumirlas de un almacén de secretos dedicado (Vault, AWS Secrets Manager, Azure Key Vault).
+PA-03-03-442: Claves de API de Terceros Incrustadas en Código Fuente (Embedded Third-Party API Keys)
+Descripción: Presencia de tokens y claves de acceso de APIs de servicios externos (p. ej., Stripe, SendGrid, OpenAI, Google Maps) escritas directamente en las clases de lógica de la aplicación.
+Mecanismo de Fallo: Los desarrolladores suelen incrustar estas claves de forma temporal para pruebas rápidas y omiten retirarlas al pasar a producción. Esto permite que terceros accedan a las cuentas corporativas de los proveedores de servicios, utilicen la API de forma fraudulenta o generen consumos y costos financieros elevados no autorizados.
+Patrón de Detección: Cadenas de caracteres largas y de alta entropía asignadas a variables constantes en el código fuente, coincidiendo con nombres del tipo STRIPE_KEY = "sk_live_..." o OPENAI_API_KEY = "sk-proj-...".
+Mitigación: * Configurar los clientes de APIs externas para leer las llaves desde el entorno (System.getenv()).
+Implementar escaneos automáticos de secretos (como GitGuardian o Trufflehog) en los pipelines de CI/CD para bloquear commits con secretos incrustados.
+PA-03-03-443: Claves Privadas Asimétricas Almacenadas en Recursos Locales (Asymmetric Private Keys in Resources)
+Descripción: Inclusión de archivos de clave privada (con formatos .pem, .pkcs12, .der, .pfx) directamente en la carpeta de recursos de la aplicación para firmar o cifrar tokens JWT o datos locales.
+Mecanismo de Fallo: Si la clave privada que garantiza el no repudio de los tokens o comunicaciones se empaqueta junto con el artefacto distribuible (JAR/WAR/Docker), cualquier persona con acceso al ejecutable podrá extraer la clave, falsificar firmas digitales idénticas a las del servidor y suplantar identidades de forma indetectable.
+Patrón de Detección: Presencia de archivos binarios con extensiones de llaves criptográficas dentro de los directorios /src/main/resources o referencias en código de carga directa del tipo resourceLoader.getResource("classpath:private-key.pem").
+Mitigación: * Desplazar las claves privadas fuera del empaquetado de la aplicación.
+Almacenar las llaves en un Hardware Security Module (HSM) o en un gestor de secretos seguro con políticas estrictas de control de acceso (IAM).
+PA-03-03-444: Claves Simétricas de Cifrado Estáticas (Static Symmetric Cryptographic Keys)
+Descripción: Declaración de arreglos de bytes constantes o cadenas de texto estáticas para inicializar algoritmos de cifrado simétrico (como AES) en el código.
+Mecanismo de Fallo: Una clave simétrica hardcoded anula toda la seguridad matemática del cifrado. Si la clave se expone, todos los datos históricos cifrados con esa versión de la aplicación podrán ser descifrados de forma retrospectiva de manera trivial. Además, imposibilita la rotación periódica de claves requerida por normativas de seguridad (como PCI-DSS).
+Patrón de Detección: Definición de constantes del tipo private static final byte[] AES_KEY = { 0x01, 0x02, ... } o new SecretKeySpec("MiClaveCifrado12".getBytes(), "AES").
+Mitigación: * Generar y almacenar de forma segura las llaves simétricas en un almacén de claves (KeyStore) nativo del sistema operativo o en un KMS (Key Management Service) en la nube, recuperándolas dinámicamente en memoria durante la inicialización.
+PA-03-03-445: Exposición de Secretos en Archivos de Configuración de Servidores Web (Application Server Credentials)
+Descripción: Definición de nombres de usuario y contraseñas de base de datos o colas de mensajería en texto plano dentro de la configuración del servidor de aplicaciones (p. ej., server.xml de Tomcat, standalone.xml de WildFly).
+Mecanismo de Fallo: Aunque evita poner la contraseña en el repositorio del código de la aplicación, expone los secretos a administradores de sistemas locales o a cualquier intrusión que logre comprometer la lectura de directorios del servidor, permitiendo el movimiento lateral en la infraestructura.
+Patrón de Detección: Configuración de recursos de tipo DataSource (JNDI) con atributos password="texto_plano" en archivos de configuración del servidor web.
+Mitigación: * Utilizar mecanismos de cifrado de contraseñas de configuración soportados por el servidor de aplicaciones (p. ej., Password Vaults en WildFly o interceptores de DataSource que descifren las credenciales en caliente).
+PA-03-03-446: Tokens de Autenticación de Repositorios en Scripts de Automatización (CI/CD Deploy Tokens)
+Descripción: Inclusión de tokens de acceso personal de GitHub/GitLab, credenciales de registros Docker o contraseñas de NPM/Maven escritas directamente en scripts de construcción o despliegue (pom.xml, build.gradle, .gitlab-ci.yml, Jenkinsfile).
+Mecanismo de Fallo: Estos archivos forman parte de la base de código. Al almacenar los tokens allí, se expone el acceso de escritura al repositorio o registros de empaquetado a cualquier atacante, facilitando ataques de envenenamiento de la cadena de suministro (Software Supply Chain attacks).
+Patrón de Detección: Definición de variables globales de despliegue o cabeceras HTTP de autorización que contienen tokens de autenticación fijos en archivos de soporte CI/CD.
+Mitigación: * Eliminar los tokens de los archivos estáticos.
+Emplear variables de CI/CD protegidas y enmascaradas, o delegar la autenticación a perfiles de máquina que usen OpenID Connect (OIDC) para eliminar el uso de secretos estáticos.
+PA-03-03-447: Fuga de Secretos en Comentarios de Código (Secrets in Source Code Comments)
+Descripción: Permanencia de contraseñas de prueba, accesos temporales o explicaciones de depuración que contienen credenciales reales dentro de bloques de comentarios de código.
+Mecanismo de Fallo: Es común que durante las fases de desarrollo se comenten líneas con credenciales reales para "no perderlas de vista". Al subir el código a producción, estos comentarios se preservan en los repositorios históricos, estando disponibles para cualquiera que realice auditorías de código o análisis forenses.
+Patrón de Detección: Líneas marcadas como comentarios (// TODO: password temporal: Admin321) que contienen palabras clave seguidas de valores con alta entropía criptográfica.
+Mitigación: * Integrar linters de seguridad y hooks de pre-commit que impidan subir código con palabras clave sospechosas de contener secretos en comentarios de código.
+PA-03-03-448: Almacenamiento de Secretos en Archivos de Entorno Locales en el Repositorio (.env files)
+Descripción: Subir archivos de entorno de desarrollo (como .env, .env.local, config.json) que contienen variables de configuración y contraseñas reales al repositorio remoto de control de versiones.
+Mecanismo de Fallo: Estos archivos están diseñados para permanecer exclusivamente en el host local del desarrollador. Al subirse al control de versiones por no estar declarados en el archivo .gitignore, todos los secretos de base de datos e integraciones de desarrollo (y a veces de producción) quedan expuestos a toda la organización.
+Patrón de Detección: Presencia física de archivos con nombres .env o similares en los repositorios de código activo de la aplicación.
+Mitigación: * Añadir de forma obligatoria y restrictiva los patrones .env y .env.* al archivo .gitignore del proyecto.
+Proveer un archivo de ejemplo sin contraseñas (como .env.example) para facilitar la configuración local segura de nuevos desarrolladores.
+PA-03-03-449: Exposición de Secretos en Dockerfiles y Capas de Contenedores (Docker Image Secret Leak)
+Descripción: Inclusión de secretos mediante instrucciones estáticas dentro de archivos Dockerfile (como variables de entorno ENV o copias directas de archivos .key).
+Mecanismo de Fallo: Aunque los archivos Dockerfile se compilen en imágenes binarias, las instrucciones como ENV MY_PASS=123 o COPY secret.key /app permanecen legibles para cualquiera que tenga acceso a la imagen final. Un simple comando docker history o la inspección de capas del contenedor revelará las credenciales expuestas sin requerir acceso al host de ejecución.
+Patrón de Detección: Instrucciones ENV o ARG que declaran credenciales o contraseñas por defecto en el Dockerfile compilado.
+Mitigación: * Utilizar montajes en tiempo de ejecución de volúmenes de secretos (docker run -v o secretos de Kubernetes).
+Emplear la funcionalidad de compilación en múltiples etapas (multi-stage builds) o montajes seguros de compilación como RUN --mount=type=secret para evitar inyectar secretos en las capas de la imagen final.
+PA-03-03-450: Claves de Cifrado JWT Estáticas (Static JWT Signing Keys)
+Descripción: Firma y verificación de tokens de sesión JWT (JSON Web Tokens) utilizando una clave de firma estática incrustada directamente en el código de la aplicación.
+Mecanismo de Fallo: Si la firma del JWT es estática y se expone, un atacante puede falsificar de forma autónoma tokens JWT válidos, asignándose a sí mismo privilegios de administrador o suplantando la identidad de cualquier usuario. Esto le permite saltarse por completo el proceso de autenticación de la aplicación de manera inmediata.
+Patrón de Detección: Inicialización de algoritmos de firma que utilizan valores hardcoded como .sign(Algorithm.HMAC256("secreto_estatico_de_la_empresa")).
+Mitigación: * Cargar de forma dinámica la clave de firma desde un almacén seguro de secretos.
+Emplear mecanismos asimétricos con rotación dinámica de llaves basados en JWKS (JSON Web Key Sets).
+PA-03-03-451: Contraseñas por Defecto en Plantillas de Inicialización (Default Hardcoded Setup Credentials)
+Descripción: Configuración de cuentas administrativas, usuarios del sistema o perfiles de soporte técnico con credenciales por defecto incrustadas permanentemente en el script de migración o código de inicialización de bases de datos.
+Mecanismo de Fallo: Si la aplicación crea por defecto un usuario administrador con una contraseña estática al inicializarse la base de datos (p. ej., en scripts como data.sql o V1__init.sql), y el usuario no se ve obligado a cambiarla en el primer inicio de sesión, un atacante podrá tomar el control total de cualquier despliegue estándar usando estas credenciales conocidas de fábrica.
+Patrón de Detección: Inserciones SQL directas de usuarios con hashes de contraseñas de texto plano predecibles (como contraseñas equivalentes a "admin" o "123456") en archivos de base de datos empaquetados.
+Mitigación: * Diseñar el flujo de inicialización para generar contraseñas de un solo uso altamente aleatorias en el primer arranque y mostrarlas de forma segura en los logs de consola del administrador, o forzar su cambio inmediato.
+PA-03-03-452: Fuga de Secretos a través de las Variables de Entorno del Proceso (Process Env Exposure)
+Descripción: Almacenamiento e inyección de secretos críticos en texto plano directamente a través de variables de entorno del sistema operativo sin control de visualización ni protección.
+Mecanismo de Fallo: Aunque es un paso adelante frente a hardcodear secretos, las variables de entorno de un proceso en ejecución no son totalmente confidenciales en entornos comprometidos. Cualquier proceso del sistema que pueda leer la memoria del proceso de la aplicación o ejecutar comandos sencillos (p. ej., ps aux o acceder al directorio /proc/*/environ en Linux) podrá obtener todas las credenciales de la aplicación.
+Patrón de Detección: Volcado de datos de depuración o logs de inicio que muestran la totalidad de las variables de entorno activas del sistema operativo.
+Mitigación: * Evitar almacenar secretos en variables de entorno en entornos de alta seguridad.
+En su lugar, montar los secretos como archivos temporales protegidos en memoria (p. ej., tmpfs) que sean leídos y destruidos en memoria inmediatamente tras el arranque de la aplicación.
+PA-03-03-453: Uso de Claves de Cifrado Derivadas del Nombre de la Aplicación o de la Empresa
+Descripción: Generación "dinámica" de claves de cifrado o salts para hashes combinando el nombre de la empresa, el nombre del proyecto o constantes de dominio de negocio predecibles.
+Mecanismo de Fallo: Este mecanismo simula una clave dinámica, pero en realidad introduce una vulnerabilidad grave debido a su baja entropía. Un atacante que investigue la empresa podrá predecir fácilmente estas combinaciones, reduciendo drásticamente el espacio de búsqueda necesario para descifrar la información o romper hashes de contraseñas por fuerza bruta.
+Patrón de Detección: Algoritmos lógicos que construyen claves utilizando concatenaciones del tipo String key = companyName + "_" + projectName.
+Mitigación: * Prohibir el diseño de claves basadas en metadatos o cadenas legibles del negocio.
+Exigir que todas las claves criptográficas provengan de fuentes con alta entropía e impredecibles gestionadas de forma centralizada por un KMS corporativo.
+PA-03-03-454: Exposición de Secretos en Cabeceras de Archivos YAML de Configuración Orquestada
+Descripción: Almacenamiento de secretos, API tokens o llaves privadas dentro de archivos YAML de configuración de despliegue orquestado (p. ej., manifiestos de Kubernetes o ficheros docker-compose.yml) en texto plano.
+Mecanismo de Fallo: Los manifiestos de despliegue se gestionan y versionan de forma colectiva en los repositorios de control de código de infraestructura (GitOps). Al incrustar las contraseñas reales en los archivos YAML, cualquier acceso al repositorio de infraestructura o visualización de manifiestos comprometerá directamente el entorno de producción.
+Patrón de Detección: Manifiestos de Kubernetes declarando variables de entorno de forma directa con contraseñas del tipo value: "DbProdSecretPass".
+Mitigación: * Utilizar referencias seguras a recursos externos, cargando secretos dinámicamente mediante objetos de tipo Secret o integrando controladores de secretos del lado del clúster (tales como External Secrets Operator conectando con vaults seguros).
+PA-03-03-455: Exposición de Secretos en Clientes y Código Front-End Web
+Descripción: Inclusión de claves de API de servicios backend, tokens administrativos o contraseñas de infraestructura dentro del código compilado enviado a la interfaz del navegador del cliente (p. ej., código fuente de aplicaciones React, Angular o Vue).
+Mecanismo de Fallo: Todo el código fuente de frontend que se envía al navegador del usuario es de carácter público. Los atacantes pueden inspeccionar fácilmente los archivos compilados de JavaScript (e incluso usar archivos de mapa de origen / source-maps) para extraer cualquier credencial de API de terceros o contraseñas internas que hayan sido referenciadas de forma incorrecta por los desarrolladores en el código web.
+Patrón de Detección: Variables declaradas en el código frontend con nombres como process.env.REACT_APP_DB_PASSWORD que terminan hardcodeadas en el bundle final distribuido a los navegadores.
+Mitigación: * Evitar de forma estricta que secretos de infraestructura se procesen o referencien en el frontend.
+Centralizar el acceso a servicios de terceros a través del backend propio (Backend for Frontend - BFF), asegurando que el frontend se comunique únicamente usando tokens de sesión efímeros de corta duración.
+PA-03-03-456: Inclusión de Secretos en Scripts de Bases de Datos dentro del Código
+Descripción: Hardcodear credenciales administrativas del motor de base de datos o claves de cifrado en procedimientos almacenados o scripts de definición de datos (DDL/DML) guardados en el repositorio de la aplicación.
+Mecanismo de Fallo: Los scripts de base de datos sufren de la misma exposición que el código convencional. Si un procedimiento almacenado contiene claves de cifrado o accesos de integración hardcodeados, la seguridad de la información estará en riesgo directo ante cualquier exposición del repositorio o de la propia base de datos.
+Patrón de Detección: Definición de variables constantes en scripts SQL como DECLARE @encryption_key VARCHAR(100) = 'ClaveEstatica123'.
+Mitigación: * Utilizar la integración nativa de la base de datos con sistemas de gestión de claves externos o parametrizar todas las funciones y procedimientos almacenados para recibir las credenciales desde la aplicación de forma dinámica.
+PA-03-03-457: Fuga de Secretos en Datos de Demostración de Código Fuente (Mock/Stub Data Secrets)
+Descripción: Permanencia de credenciales productivas reales bajo la suposición equivocada de que se están utilizando datos simulados de pruebas o demostraciones (mock data).
+Mecanismo de Fallo: Para simplificar el desarrollo rápido, se suele simular la integración con servicios reales usando credenciales de producción para realizar pruebas rápidas en caliente. Al consolidar estas pruebas en código simulado permanente, las credenciales reales se filtran silenciosamente en el repositorio de la aplicación.
+Patrón de Detección: Datos de prueba en carpetas de testing como mock-config.json que contienen valores que desbloquean accesos en sistemas reales o productivos de la organización.
+Mitigación: * Exigir entornos de desarrollo y pruebas completamente aislados e independientes del de producción.
+Implementar procesos de rotación inmediata de credenciales si una clave real se utiliza por error en cualquier escenario de prueba o simulación.
+PA-03-03-458: Fuga de Secretos en Cachés de Compilación y Metadatos de Herramientas de Construcción
+Descripción: Almacenamiento desprotegido de contraseñas de repositorios o tokens de publicación corporativos en archivos de configuración globales del desarrollador (p. ej., settings.xml de Maven, .npmrc de Node) que se exponen a través de logs de construcción de servidores de integración.
+Mecanismo de Fallo: Si las herramientas de construcción leen credenciales desde archivos ubicados en la carpeta del usuario del sistema en texto plano, y la configuración de CI/CD sube accidentalmente estos archivos o los despliega en logs públicos de construcción, se exponen todas las credenciales organizacionales.
+Patrón de Detección: Los archivos de logs de la herramienta CI/CD imprimen el contenido de las variables de configuración de las herramientas de compilación durante las fases de descarga de dependencias.
+Mitigación: * Configurar las herramientas de compilación para usar variables de entorno seguras en lugar de archivos estáticos de configuración local.
+Enmascarar sistemáticamente los logs de los pipelines para evitar la impresión incidental de cualquier información que cumpla con el formato de credenciales conocidas.
+PA-03-03-459: Fugas de Secretos en Respuestas HTTP de Depuración de APIs
+Descripción: Retorno accidental de variables que contienen secretos, contraseñas de infraestructura o tokens de acceso a través de endpoints de depuración o de estado del servidor expuestos públicamente.
+Mecanismo de Fallo: Rutas de diagnóstico expuestas para probar la salud del sistema o comprobar configuraciones cargadas (p. ej., volcados JSON sin filtro de todas las propiedades del sistema) que devuelven el estado completo de la memoria de configuración a cualquier usuario externo malicioso, facilitando el compromiso instantáneo del backend.
+Patrón de Detección: Acceso a endpoints como /actuator/env o /debug/config que imprimen variables del sistema conteniendo passwords e integraciones sin ofuscar ni autenticar el acceso.
+Mitigación: * Deshabilitar de forma absoluta cualquier endpoint de depuración o volcado de configuración en entornos productivos.
+Si se requieren para diagnóstico, protegerlos mediante autenticación multifactor (MFA) y aplicar filtros estrictos de ofuscación de contraseñas de forma nativa.
+PA-03-03-460: Claves de Criptografía de Sesión de Cookies Estáticas (Static Session Cookie Secrets)
+Descripción: Cifrado y firma del estado de las cookies de sesión del navegador utilizando una clave secreta estática declarada directamente en la configuración lógica del framework web.
+Mecanismo de Fallo: Si un framework de backend guarda el estado de la sesión en el navegador cifrado y firmado con una clave fija conocida, cualquier atacante que descubra la clave secreta podrá descifrar y manipular a su conveniencia el contenido de la cookie de sesión (p. ej., cambiando identificadores de rol o cuentas de usuario), firmándola de nuevo para que sea aceptada como legítima por el servidor, consiguiendo privilegios elevados de inmediato.
+Patrón de Detección: Definición de atributos de cifrado de cookies con valores del tipo server.session.cookie.secret="KeyEmpresaFija1".
+Mitigación: * Generar un secreto aleatorio y guardarlo en un almacén de secretos dinámico.
+En su defecto, configurar la aplicación para que autogenere una clave secreta de sesión nueva de forma dinámica en memoria en cada arranque de la instancia, invalidando las cookies heredadas por seguridad.
+¿Continuamos de la misma manera con el desarrollo detallado de los 20 puntos de control para el Subdominio 3.4: Debilidades en la Capa de Transporte (TLS/SSL) y Configuración de Suites de Cifrado (Insecure TLS/SSL & Cipher Suites) (PA-03-04-461 a PA-03-04-480)?

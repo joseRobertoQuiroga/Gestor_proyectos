@@ -1,0 +1,732 @@
+﻿DOMINIO 5: ARQUITECTURA DE RED, COMUNICACIONES Y SERVICIOS DISTRIBUIDOS
+Subdominio 5.6: Seguridad en Infraestructura Edge, CDNs, Balanceadores de Carga y Firewalls de Aplicación Web (WAF) (Puntos 901 a 920)
+Contexto y Detalle Técnico General del Subdominio Este subdominio aborda la protección de la capa perimetral (Edge) y de distribución de contenido. En las arquitecturas modernas, el tráfico de los clientes es recibido en primera instancia por redes de distribución de contenido (CDNs), balanceadores de carga y Firewalls de Aplicación Web (WAF). La configuración incorrecta de estas piezas de infraestructura abre la puerta a vectores de ataque críticos como la evasión de reglas del WAF por spoofing de cabeceras de proxy, envenenamiento de caché (Cache Poisoning), Smuggling de peticiones HTTP, desalineación de políticas TLS con los servidores de origen y exposición accidental de endpoints administrativos. Mitigar estos riesgos requiere configuraciones declarativas robustas, validación estricta de procedencia de tráfico y políticas de Zero-Trust perimetrales.
+PA-05-06-901: Evasión de WAF por Cabeceras de Proxy no Validadas (X-Forwarded-For Spoofing)
+Severidad: Alta
+Mapeo CWE: CWE-290 (Authentication Bypass by Spoofing)
+Métricas Operacionales: Bloquear la evasión de listas de control de acceso (ACLs) y reglas de WAF configurando el proxy inverso para rechazar o sobrescribir cabeceras X-Forwarded-For provenientes de clientes no confiables.
+Código Vulnerable (Configuración Nginx)
+Nginx
+# MAL: Nginx confía ciegamente en cualquier IP enviada en la cabecera X-Forwarded-For por el cliente.
+# Un atacante puede enviar "X-Forwarded-For: 127.0.0.1" para evadir restricciones de IP del WAF.
+http {
+    server {
+        listen 80;
+        server_name api.mycorp.com;
+        location /internal/admin {
+            # Confía en el valor de la cabecera sin validar si proviene de un proxy seguro
+            allow 127.0.0.1;
+            deny all;
+            proxy_pass http://admin_backend;
+        }
+    }
+}
+Código Optimizado (Configuración Nginx)
+Nginx
+# BIEN: Definir explícitamente las direcciones IP de los proxies/WAF de confianza (ej. Cloudflare o AWS ALB)
+# utilizando el módulo real_ip, descartando cabeceras falsificadas desde orígenes externos.
+http {
+    # Definir la lista de IPs de proxies inversos corporativos/CDN confiables
+    set_real_ip_from 103.21.244.0/22;
+    set_real_ip_from 172.64.0.0/13; # Rangos de ejemplo de la CDN
+    # Usar la cabecera específica provista por el proxy de confianza para determinar la IP real
+    real_ip_header CF-Connecting-IP;
+    real_ip_recursive on;
+    server {
+        listen 443 ssl;
+        server_name api.mycorp.com;
+        location /internal/admin {
+            # Ahora la IP real del cliente ha sido restaurada de forma segura
+            allow 192.168.1.0/24; # Subred de administración corporativa interna real
+            deny all;
+            proxy_pass http://admin_backend;
+        }
+    }
+}
+PA-05-06-902: Almacenamiento en Caché Inseguro de Respuestas con Datos Sensibles en CDN (Cache Poisoning)
+Severidad: Alta
+Mapeo CWE: CWE-524 (Use of Cache-control Directive Without Chunk Verification)
+Métricas Operacionales: Garantizar que los endpoints que retornen datos de sesión o datos personales (PII) implementen cabeceras de control de caché estrictas para evitar el almacenamiento accidental en servidores perimetrales.
+Código Vulnerable (JavaScript/Node.js - Express)
+JavaScript
+// MAL: El endpoint de perfil de usuario establece directivas de caché genéricas o permisivas,
+// permitiendo que la CDN almacene la respuesta privada y la sirva a otros usuarios.
+const express = require('express');
+const app = express();
+app.get('/api/v1/user/profile', (req, res) => {
+  // Configuración de caché insegura que permite a proxies intermedios almacenar datos privados
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.json({
+    userId: req.user.id,
+    balance: 5000.45,
+    email: "user@private-domain.com"
+  });
+});
+Código Optimizado (JavaScript/Node.js - Express)
+JavaScript
+const express = require('express');
+const app = express();
+app.get('/api/v1/user/profile', (req, res) => {
+  // BIEN: Forzar a los navegadores y CDNs a no almacenar la respuesta bajo ninguna circunstancia
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  res.json({
+    userId: req.user.id,
+    balance: 5000.45,
+    email: "user@private-domain.com"
+  });
+});
+PA-05-06-903: Desajuste de Reglas SSL/TLS entre CDN y Servidor de Origen (Origin Pull No Seguro)
+Severidad: Crítica
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: Impedir la degradación de conexiones seguras obligando a la CDN a realizar peticiones de origen exclusivamente mediante HTTPS con validación estricta de certificados TLS.
+Código Vulnerable (Terraform - AWS CloudFront Distribution)
+Terraform
+# MAL: Configurar CloudFront para comunicarse con el servidor de origen utilizando el protocolo HTTP plano,
+# o permitiendo la degradación dinámica del cifrado ("match-viewer").
+resource "aws_cloudfront_distribution" "insecure_distribution" {
+  origin {
+    domain_name = "origin.mycorp.com"
+    origin_id   = "myOriginID"
+    custom_origin_config {
+      http_port              = 80
+      https_port             = 443
+      origin_protocol_policy = "match-viewer" # Vulnerable: si el cliente entra por HTTP, viaja plano al origen
+      origin_ssl_protocols   = ["TLSv1", "TLSv1.1"]
+    }
+  }
+  enabled = true
+}
+Código Optimizado (Terraform - AWS CloudFront Distribution)
+Terraform
+# BIEN: Forzar HTTPS de extremo a extremo, exigiendo TLS 1.2/1.3 en el túnel de comunicación
+# entre la CDN y el servidor de origen con suites de cifrado modernas.
+resource "aws_cloudfront_distribution" "secure_distribution" {
+  origin {
+    domain_name = "origin.mycorp.com"
+    origin_id   = "myOriginID"
+    custom_origin_config {
+      http_port              = 80
+      https_port             = 443
+      origin_protocol_policy = "https-only" # Forzar HTTPS estricto al origen
+      origin_ssl_protocols   = ["TLSv1.2", "TLSv1.3"] # Deshabilitar versiones obsoletas
+    }
+  }
+  enabled = true
+}
+PA-05-06-904: Inyección de Cabeceras HTTP en Balanceador de Carga / Reverse Proxy (CRLF Injection)
+Severidad: Alta
+Mapeo CWE: CWE-93 (Improper Neutralization of CRLF Sequences)
+Métricas Operacionales: Sanitizar secuencias de retorno de carro y salto de línea (\r\n) en proxies y balanceadores dinámicos para mitigar ataques de división de respuestas HTTP (HTTP Response Splitting).
+Código Vulnerable (Go - Custom Reverse Proxy)
+Go
+// MAL: El proxy reenvía parámetros de consulta directamente como cabeceras al backend,
+// permitiendo que secuencias de escape inyecten cabeceras adicionales en la comunicación interna.
+package main
+import (
+"net/http"
+"net/http/httputil"
+"net/url"
+)
+func getInsecureProxy() http.HandlerFunc {
+target, _ := url.Parse("http://internal-backend.local")
+proxy := httputil.NewSingleHostReverseProxy(target)
+return func(w http.ResponseWriter, r *http.Request) {
+customHeaderVal := r.URL.Query().Get("tracking-id")
+// Vulnerable: inyección directa sin sanitizar saltos de línea (CRLF)
+r.Header.Set("X-Tracking-ID", customHeaderVal) 
+proxy.ServeHTTP(w, r)
+}
+}
+Código Optimizado (Go - Custom Reverse Proxy)
+Go
+// BIEN: Limpiar rigurosamente cualquier carácter de control de flujo o salto de línea
+// de los valores destinados a cabeceras HTTP antes de enviarlos al backend.
+package main
+import (
+"net/http"
+"net/http/httputil"
+"net/url"
+"strings"
+)
+func sanitizeHeaderValue(val string) string {
+// Remover retornos de carro (\r), saltos de línea (\n) y tabulaciones para evitar CRLF inyecciones
+escaped := strings.ReplaceAll(val, "\r", "")
+escaped = strings.ReplaceAll(escaped, "\n", "")
+return strings.TrimSpace(escaped)
+}
+func getSecureProxy() http.HandlerFunc {
+target, _ := url.Parse("http://internal-backend.local")
+proxy := httputil.NewSingleHostReverseProxy(target)
+return func(w http.ResponseWriter, r *http.Request) {
+customHeaderVal := r.URL.Query().Get("tracking-id")
+sanitizedVal := sanitizeHeaderValue(customHeaderVal)
+r.Header.Set("X-Tracking-ID", sanitizedVal)
+proxy.ServeHTTP(w, r)
+}
+}
+PA-05-06-905: Evasión de CDN por Acceso Directo a la IP del Servidor de Origen
+Severidad: Alta
+Mapeo CWE: CWE-284 (Improper Access Control)
+Métricas Operacionales: Impedir que los atacantes evadan los controles y reglas del WAF perimetral (Cloudflare/AWS WAF) localizando y atacando directamente la dirección IP pública del servidor de origen.
+Código Vulnerable (Terraform - AWS Security Group)
+Terraform
+# MAL: El grupo de seguridad del servidor de origen permite conexiones HTTP/HTTPS desde cualquier IP.
+# Esto permite que un atacante salte las protecciones de CloudFront escaneando rangos de IPs del proveedor cloud.
+resource "aws_security_group" "origin_sg" {
+  name        = "insecure-origin-sg"
+  description = "Allows public access bypassing CDN protections"
+  ingress {
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"] # Vulnerabilidad: Permite el bypass directo de la CDN
+  }
+}
+Código Optimizado (Terraform - AWS Security Group)
+Terraform
+# BIEN: Restringir las reglas de entrada del Security Group del origen de modo que únicamente
+# acepte tráfico que provenga de los rangos oficiales de la CDN o a través de Managed Prefix Lists.
+data "aws_ec2_managed_prefix_list" "cloudfront" {
+  name = "com.amazonaws.global.cloudfront.origin-facing"
+}
+resource "aws_security_group" "secure_origin_sg" {
+  name        = "secure-origin-sg"
+  description = "Allows ingress traffic ONLY from CloudFront managed prefixes"
+  ingress {
+    from_port       = 443
+    to_port         = 443
+    protocol        = "tcp"
+    prefix_list_ids = [data.aws_ec2_managed_prefix_list.cloudfront.id] # Solo IPs de CloudFront
+  }
+}
+PA-05-06-906: Domain Fronting mediante Desajuste de SNI y Cabecera Host
+Severidad: Alta
+Mapeo CWE: CWE-284 (Improper Access Control)
+Métricas Operacionales: Configurar los proxies de entrada de la infraestructura corporativa para comparar la identidad SNI del saludo TLS con la cabecera HTTP Host, rechazando peticiones que presenten discrepancias.
+Código Vulnerable (Configuración Nginx)
+Nginx
+# MAL: Nginx procesa peticiones HTTP sin validar si el host solicitado coincide con el SNI de la conexión TLS.
+# Esto permite usar la infraestructura como puente de Domain Fronting para evadir censuras o controles de salida.
+server {
+    listen 443 ssl;
+    server_name allowed-domain.com;
+    ssl_certificate /etc/ssl/certs/allowed.crt;
+    ssl_certificate_key /etc/ssl/certs/allowed.key;
+    location / {
+        # El backend procesa la petición basándose únicamente en la cabecera Host recibida
+        proxy_pass http://internal_app;
+    }
+}
+Código Optimizado (Configuración Nginx)
+Nginx
+# BIEN: Comparar la variable integrada de Nginx $ssl_server_name (SNI) con la cabecera $host.
+# Si hay discrepancias, abortar la petición de inmediato retornando un código de error de infraestructura.
+server {
+    listen 443 ssl;
+    server_name allowed-domain.com;
+    ssl_certificate /etc/ssl/certs/allowed.crt;
+    ssl_certificate_key /etc/ssl/certs/allowed.key;
+    location / {
+        # Verificar que el SNI provisto en TLS coincida con la cabecera Host HTTP solicitada
+        if ($ssl_server_name != $host) {
+            return 421 "Misdirected Request: SNI and Host header mismatch is forbidden";
+        }
+        proxy_pass http://internal_app;
+    }
+}
+PA-05-06-907: Exposición Pública de Métricas e Interfaz de Control de HAProxy sin Autenticación
+Severidad: Crítica
+Mapeo CWE: CWE-306 (Missing Authentication for Critical Function)
+Métricas Operacionales: Aislar el portal de estadísticas y métricas del balanceador HAProxy, restringiendo su acceso a localhost o requiriendo autenticación robusta mediante hashes seguros.
+Código Vulnerable (Configuración HAProxy)
+Fragmento de código
+# MAL: El panel de estadísticas (stats) de HAProxy está expuesto en un puerto público
+# y carece de controles de autenticación, revelando la topología de red de los backends.
+listen stats
+    bind 0.0.0.0:1936
+    mode http
+    stats enable
+    stats uri /
+    # Sin credenciales ni restricciones de red configuradas
+Código Optimizado (Configuración HAProxy)
+Fragmento de código
+# BIEN: Enlazar el panel de control del balanceador únicamente a la interfaz de administración (IP privada)
+# y exigir credenciales de acceso robustas mediante autenticación básica o de API.
+listen stats
+    bind 10.0.50.15:1936 # Enlazar exclusivamente a la red privada de administración
+    mode http
+    stats enable
+    stats uri /admin-metrics-dashboard
+    stats realm HAProxy\ Statistics
+    stats auth admin-ops:SuperSecurePassphraseGenerate99! # Requerir credenciales fuertes
+    stats hide-version # Ocultar la versión exacta de HAProxy para dificultar el fingerprinting
+PA-05-06-908: Reglas de Origen Permisivas en Web Application Firewalls (AWS WAF)
+Severidad: Alta
+Mapeo CWE: CWE-693 (Protection Mechanism Failure)
+Métricas Operacionales: Configurar la acción por defecto del WAF en modo restrictivo (Block) para peticiones anómalas o de alta criticidad, evitando el uso de configuraciones de solo conteo (Count) en producción.
+Código Vulnerable (Terraform - AWS WAFv2 Rule Group)
+Terraform
+# MAL: Las reglas del WAF de producción están configuradas con la acción modificadora "count".
+# Esto permite que las peticiones maliciosas que coincidan con firmas SQLi o XSS sean registradas pero no bloqueadas.
+resource "aws_wafv2_web_acl" "insecure_waf" {
+  name        = "production-waf"
+  scope       = "REGIONAL"
+  default_action {
+    allow {}
+  }
+  rule {
+    name     = "SQLiRule"
+    priority = 1
+    override_action {
+      count {} # Vulnerable: Solo cuenta los ataques de inyección de código sin detenerlos
+    }
+    statement {
+      sqli_match_statement {
+        field_to_match {
+          all_query_arguments {}
+        }
+      }
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "SQLiRule"
+      sampled_requests_enabled   = true
+    }
+  }
+}
+Código Optimizado (Terraform - AWS WAFv2 Rule Group)
+Terraform
+# BIEN: Aplicar la acción "block" de forma directa a las firmas críticas del WAF
+# y configurar límites de tasa (rate limiting) para anular intentos sistemáticos de fuerza bruta o escaneo.
+resource "aws_wafv2_web_acl" "secure_waf" {
+  name        = "production-waf-secure"
+  scope       = "REGIONAL"
+  default_action {
+    allow {}
+  }
+  rule {
+    name     = "SQLiRuleSecure"
+    priority = 1
+    override_action {
+      none {} # Forzar el uso de la acción nativa de la regla (Block)
+    }
+    statement {
+      sqli_match_statement {
+        field_to_match {
+          all_query_arguments {}
+        }
+      }
+    }
+    action {
+      block {} # Bloquear de forma activa cualquier intento de inyección de código
+    }
+    visibility_config {
+      cloudwatch_metrics_enabled = true
+      metric_name                = "SQLiRuleSecure"
+      sampled_requests_enabled   = true
+    }
+  }
+}
+PA-05-06-909: Omisión de Validación de Certificados TLS en Proxies de Salida (Egress Proxies)
+Severidad: Crítica
+Mapeo CWE: CWE-295 (Improper Certificate Validation)
+Métricas Operacionales: Garantizar que todos los proxies de salida y clientes de red verifiquen rigurosamente la validez de los certificados TLS del servidor de destino antes de iniciar transferencias.
+Código Vulnerable (Python / Requests mediante Egress Proxy)
+Python
+# MAL: Deshabilitar explícitamente la verificación SSL/TLS al realizar peticiones externas,
+# exponiendo la comunicación del servidor a ataques de interceptación (MitM) en el perímetro de salida.
+import requests
+def call_partner_api(payload):
+    proxy_config = {
+        "http": "http://egress-proxy.local:8080",
+        "https": "http://egress-proxy.local:8080"
+    }
+    # Vulnerabilidad crítica: Ignorar advertencias de certificados comprometidos o caducados
+    response = requests.post(
+        "https://api.partner-services.com/data",
+        json=payload,
+        proxies=proxy_config,
+        verify=False 
+    )
+    return response.json()
+Código Optimizado (Python / Requests mediante Egress Proxy)
+Python
+# BIEN: Forzar la verificación TLS apuntando explícitamente a un almacén centralizado
+# de certificados de confianza de la organización (CA Bundle).
+import requests
+def call_partner_api_secure(payload):
+    proxy_config = {
+        "http": "http://egress-proxy.local:8080",
+        "https": "http://egress-proxy.local:8080"
+    }
+    # Exigir la validación estricta de la cadena de confianza TLS utilizando el almacén del sistema
+    response = requests.post(
+        "https://api.partner-services.com/data",
+        json=payload,
+        proxies=proxy_config,
+        verify="/etc/ssl/certs/ca-certificates.crt" # Cargar exclusivamente CAs verificadas
+    )
+    return response.json()
+PA-05-06-910: Inyección de Comandos del Sistema en Secuencias Lua dentro de Proxies de Entrada
+Severidad: Crítica
+Mapeo CWE: CWE-78 (Improper Neutralization of Special Elements used in an OS Command)
+Métricas Operacionales: Prohibir la invocación directa de subprocesos del sistema utilizando parámetros sin sanitizar dentro de motores de extensión embebidos del proxy (como OpenResty o Nginx Lua).
+Código Vulnerable (Lua / Nginx OpenResty)
+Lua
+-- MAL: Tomar un valor de cabecera proporcionado por el cliente y concatenarlo
+-- en un comando del sistema ejecutado mediante io.popen().
+local custom_id = ngx.req.get_headers()["X-Client-ID"] -- Entrada no confiable
+if custom_id then
+    -- Vulnerabilidad extrema de inyección de comandos del sistema operativo
+    local handle = io.popen("verify-client-id " .. custom_id)
+    local result = handle:read("*a")
+    handle:close()
+    ngx.say(result)
+end
+Código Optimizado (Lua / Nginx OpenResty)
+Lua
+-- BIEN: Evitar la ejecución de intérpretes de comandos de shell. Emplear APIs nativas
+-- de lenguaje o validar rígidamente las entradas contra patrones estrictos antes de procesarlas.
+local custom_id = ngx.req.get_headers()["X-Client-ID"]
+if custom_id then
+    -- Validar que la cabecera contenga única y exclusivamente un UUID seguro de formato estandarizado
+    if not string.match(custom_id, "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$") then
+        ngx.status = ngx.HTTP_BAD_REQUEST
+        ngx.say("Security Alert: Invalid client ID format supplied")
+        ngx.exit(ngx.HTTP_BAD_REQUEST)
+    end
+    -- Invocar la verificación de forma segura utilizando librerías nativas o APIs HTTP internas libres de inyección
+    local http = require "resty.http"
+    local httpc = http.new()
+    local res, err = httpc:request_uri("http://internal-id-verifier/verify?id=" .. custom_id, {
+        method = "GET",
+        headers = { ["Content-Type"] = "application/json" }
+    })
+    if res then
+        ngx.say(res.body)
+    end
+end
+PA-05-06-911: Agotamiento de Descriptores de Conexión en Proxy Reverso por Slowloris
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Proteger los sockets del balanceador de carga Nginx de ataques de denegación de servicio de tipo Slowloris definiendo tiempos de espera cortos pero funcionales para la lectura del cuerpo y cabeceras de peticiones.
+Código Vulnerable (Configuración Nginx)
+Nginx
+# MAL: Nginx está configurado con valores predeterminados o exageradamente altos para timeouts de lectura,
+# permitiendo que clientes maliciosos abran conexiones y envíen cabeceras lentamente para agotar el pool de descriptores.
+http {
+    # Ausencia de directivas restrictivas de timeouts sobre cabeceras y sockets
+    keepalive_timeout 300s; # Mantener conexiones zombies por demasiado tiempo
+}
+Código Optimizado (Configuración Nginx)
+Nginx
+# BIEN: Configurar timeouts reducidos que exijan al cliente enviar datos de forma constante,
+# cerrando proactivamente hilos de conexión improductivos antes de que afecten la disponibilidad general.
+http {
+    # Forzar el envío oportuno de las cabeceras HTTP (máximo 10 segundos)
+    client_header_timeout 10s;
+    # Establecer tiempo máximo de espera para la transferencia del cuerpo de la petición
+    client_body_timeout 10s;
+    # Tiempo límite para el envío de datos de respuesta de vuelta al cliente
+    send_timeout 10s;
+    # Mantener la conexión Keep-Alive por un máximo controlado
+    keepalive_timeout 15s 15s;
+    # Limitar la capacidad máxima de tamaño del cuerpo para evitar subidas de archivos infinitas no deseadas
+    client_max_body_size 5M;
+}
+PA-05-06-912: Exposición de Secretos en Archivos de Configuración de Proxy Reverso (Nginx / Apache)
+Severidad: Alta
+Mapeo CWE: CWE-522 (Insufficiently Protected Credentials)
+Métricas Operacionales: Evitar guardar credenciales, llaves SSL o tokens de autenticación en texto plano dentro de repositorios de configuración de proxy reverso, usando sistemas de gestión de variables de entorno y cargadores criptográficos.
+Código Vulnerable (Configuración Nginx)
+Nginx
+# MAL: Guardar contraseñas de autenticación básica o claves de API directamente
+# en el archivo de configuración del proxy que se almacena en sistemas Git públicos o compartidos.
+http {
+    server {
+        listen 443 ssl;
+        server_name internal.mycorp.com;
+        location /secure-gateway {
+            proxy_pass http://backend;
+            # Credenciales de API críticas expuestas directamente en texto plano en la regla de proxy
+            proxy_set_header Authorization "Basic dXNlcjpTdXBlclNlY3JldFBhc3NwaHJhc2U5OSE="; 
+        }
+    }
+}
+Código Optimizado (Configuración Nginx / System Environment)
+Nginx
+# BIEN: Externalizar los secretos. Configurar el proxy para leer el valor de las cabeceras
+# desde variables de entorno inyectadas dinámicamente en tiempo de ejecución por el orquestador (Kubernetes).
+http {
+    server {
+        listen 443 ssl;
+        server_name internal.mycorp.com;
+        location /secure-gateway {
+            proxy_pass http://backend;
+            # Utilizar una variable inyectada dinámicamente que no se almacene en el archivo de texto estático
+            # Requiere la configuración previa de: env BACKEND_API_AUTH_TOKEN; en el bloque main de Nginx
+            proxy_set_header Authorization $env_backend_api_auth_token;
+        }
+    }
+}
+PA-05-06-913: Cifrado de Transporte Débil en Balanceadores de Carga (Soporte TLS 1.0 / TLS 1.1)
+Severidad: Alta
+Mapeo CWE: CWE-327 (Use of a Broken or Risky Cryptographic Algorithm)
+Métricas Operacionales: Deshabilitar los protocolos criptográficos TLS obsoletos (1.0 y 1.1) junto con suites de cifrado débiles como RC4 o 3DES, limitando la negociación de cifrado a TLS 1.2 y TLS 1.3 con secreto hacia adelante (PFS).
+Código Vulnerable (Terraform - AWS ALB Listener Policy)
+Terraform
+# MAL: Configurar un listener del balanceador de carga de AWS que acepte políticas SSL obsoletas
+# y permita negociaciones de algoritmos vulnerables que faciliten ataques de descifrado pasivo.
+resource "aws_lb_listener" "insecure_listener" {
+  load_balancer_arn = aws_lb.my_alb.arn
+  port              = "443"
+  protocol          = "HTTPS"
+  # Uso de una política de seguridad sumamente antigua
+  ssl_policy        = "ELBSecurityPolicy-2016-08" 
+  certificate_arn   = "arn:aws:acm:us-east-1:123456789:certificate/some-id"
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.tg.arn
+  }
+}
+Código Optimizado (Terraform - AWS ALB Listener Policy)
+Terraform
+# BIEN: Forzar de forma estricta la política de cifrado más reciente proporcionada por AWS
+# que limite los protocolos únicamente a TLS 1.2 y 1.3, bloqueando de raíz intentos de downgrade TLS.
+resource "aws_lb_listener" "secure_listener" {
+  load_balancer_arn = aws_lb.my_alb.arn
+  port              = "443"
+  protocol          = "HTTPS"
+  # Exigir TLSv1.2 o TLSv1.3 con suites seguras (FS)
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06" 
+  certificate_arn   = "arn:aws:acm:us-east-1:123456789:certificate/some-id"
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.tg.arn
+  }
+}
+PA-05-06-914: Exposición Pública del Panel de Administración del Gateway sin Controles (Traefik Dashboard)
+Severidad: Crítica
+Mapeo CWE: CWE-306 (Missing Authentication for Critical Function)
+Métricas Operacionales: Forzar la aplicación de middlewares de autenticación básica o delegada (OAuth2) en el panel administrativo de Traefik para bloquear accesos no autorizados a la topología de la infraestructura.
+Código Vulnerable (Traefik Dynamic Configuration)
+YAML
+# MAL: Exponer el panel de control gráfico de Traefik (dashboard) en producción
+# sin asociarle ningún tipo de protección ni filtro de subred.
+http:
+  routers:
+    api:
+      rule: "Host(`traefik.mycorp.com`)"
+      service: api@internal
+      # No se configuran middlewares para el router de la API interna
+Código Optimizado (Traefik Dynamic Configuration)
+YAML
+# BIEN: Crear y asociar middlewares de autenticación (BasicAuth con contraseñas seguras bajo algoritmo bcrypt)
+# y restringir la visibilidad del enrutador a través de HTTPS únicamente.
+http:
+  middlewares:
+    auth-dashboard:
+      basicAuth:
+        # Credenciales cifradas con bcrypt (ej. admin:secure_password_hash)
+        users:
+          - "admin:$2y$05$LwS8XyQzR0pQv9I7BOnFne4f/T8MMy61eM4y0j3E0C1hQ5XoKFebe"
+  routers:
+    api:
+      rule: "Host(`traefik.mycorp.com`) && (PathPrefix(`/api`) || PathPrefix(`/dashboard`))"
+      entryPoints:
+        - websecure # Solo habilitar bajo canal seguro HTTPS
+      service: api@internal
+      middlewares:
+        - auth-dashboard # Vincular la validación de credenciales obligatoria
+PA-05-06-915: SSRF Mediante Configuración Dinámica de Destinos Upstream (Dynamic Proxying)
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Evitar la resolución dinámica de hosts en la directiva proxy_pass basándose en parámetros enviados directamente por el cliente, lo que podría convertir el balanceador en un gateway para ataques internos (SSRF).
+Código Vulnerable (Configuración Nginx)
+Nginx
+# MAL: El proxy inverso resuelve dinámicamente la dirección IP o dominio de destino
+# basándose en un parámetro de consulta recibido en la URL de la petición.
+server {
+    listen 80;
+    server_name proxy.mycorp.com;
+    location /redirect-service {
+        # Vulnerabilidad crítica: Permite a un atacante acceder a servicios privados internos (SSRF)
+        # ej. http://proxy.mycorp.com/redirect-service?target=localhost:8080/internal-status
+        proxy_pass http://$arg_target;
+    }
+}
+Código Optimizado (Configuración Nginx)
+Nginx
+# BIEN: Definir un bloque estático y acotado (upstream) para determinar las rutas,
+# controlando explícitamente qué hosts internos están autorizados para recibir redirecciones de tráfico.
+upstream secure_billing_backend {
+    server billing-service-01.internal.local:8080;
+    server billing-service-02.internal.local:8080;
+}
+server {
+    listen 443 ssl;
+    server_name proxy.mycorp.com;
+    location /billing/ {
+        # El tráfico es ruteado exclusivamente a destinos predefinidos e imposibles de alterar por el usuario
+        proxy_pass http://secure_billing_backend;
+        proxy_set_header Host $host;
+    }
+}
+PA-05-06-916: Fuga de Direcciones IP Reales en Registros Centralizados (Falta de Anonimización de Logs en Edge)
+Severidad: Media
+Mapeo CWE: CWE-532 (Insertion of Sensitive Information into Log File)
+Métricas Operacionales: Configurar formatos de registro de logs anonimizados en Nginx para enmascarar de manera proactiva el último octeto de las IPs de los clientes antes de enviarlas a almacenamiento centralizado de auditoría, cumpliendo con regulaciones de privacidad (GDPR).
+Código Vulnerable (Configuración Nginx)
+Nginx
+# MAL: Registrar en texto plano y de forma cruda las direcciones IP completas y cabeceras
+# confidenciales del cliente en los logs de acceso de la infraestructura.
+http {
+    # El formato predeterminado almacena la IP pública completa en disco
+    access_log /var/log/nginx/access.log combined;
+}
+Código Optimizado (Configuración Nginx)
+Nginx
+# BIEN: Definir un formato de log personalizado que aplique máscaras a la IP real del cliente
+# (reemplazando el último octeto) y evite registrar cabeceras de tokens de autorización.
+http {
+    # Definir formato de log seguro anonimizando direcciones IPv4 e IPv6
+    map $remote_addr $masked_ip {
+        ~^(?<ip>\d+\.\d+\.\d+)\.\d+$     $ip.0;
+        ~^(?<ip>[0-9a-fA-F:]+):[0-9a-fA-F]+$ $ip:0000;
+        default                          0.0.0.0;
+    }
+    log_format secure_format '$masked_ip - $remote_user [$time_local] '
+                             '"$request" $status $body_bytes_sent '
+                             '"$http_referer" "$http_user_agent"';
+    access_log /var/log/nginx/access.log secure_format;
+}
+PA-05-06-917: Evasión de la Clave de Caché (Cache Key Confusion) en CDN
+Severidad: Alta
+Mapeo CWE: CWE-524 (Use of Cache-control Directive Without Chunk Verification)
+Métricas Operacionales: Garantizar que las configuraciones de la clave de caché en la CDN incluyan cabeceras decisivas de identidad (como Authorization o Cookie) para evitar que se sirvan páginas dinámicas personalizadas de un usuario a otros.
+Código Vulnerable (Configuración Varnish VCL)
+Fragmento de código
+# MAL: Construir la clave de caché (hash) utilizando exclusivamente la ruta URL (URI)
+# e ignorando las cabeceras de autorización y cookie de sesión que personalizan el contenido de la respuesta.
+sub vcl_hash {
+    hash_data(req.url);
+    # Vulnerabilidad: si el contenido cambia según el token del usuario en Authorization, 
+    # se entregará la misma respuesta a todos los que soliciten la misma URL.
+    return (lookup);
+}
+Código Optimizado (Configuración Varnish VCL)
+Fragmento de código
+# BIEN: Incorporar de forma obligatoria las cabeceras de identidad de sesión o de idioma
+# de forma que la caché segregue los objetos por usuario autenticado.
+sub vcl_hash {
+    hash_data(req.url);
+    # Incluir el Host para segregar por dominio
+    if (req.http.host) {
+        hash_data(req.http.host);
+    } else {
+        hash_data(server.ip);
+    }
+    # Si existe token de autenticación, la clave de caché debe individualizarse
+    if (req.http.Authorization) {
+        hash_data(req.http.Authorization);
+    }
+    # Segregar por cookies de sesión para páginas personalizadas privadas
+    if (req.http.Cookie) {
+        hash_data(req.http.Cookie);
+    }
+    return (lookup);
+}
+PA-05-06-918: Configuración Laxa de HTTP Strict Transport Security (HSTS) en el CDN o Proxy Reverso
+Severidad: Alta
+Mapeo CWE: CWE-523 (Unprotected Transport-layer Information)
+Métricas Operacionales: Exigir de manera incondicional que todas las peticiones utilicen HTTPS inyectando de forma forzada la cabecera HSTS con una directiva de larga duración, incluyendo subdominios y el flag de precarga (preload).
+Código Vulnerable (Configuración Nginx)
+Nginx
+# MAL: No definir la cabecera HSTS o configurarla con un tiempo de vida (max-age) ridículamente corto,
+# permitiendo ataques de despojo de SSL (SSL Stripping).
+server {
+    listen 443 ssl;
+    server_name app.mycorp.com;
+    # Ausencia de directiva de seguridad de transporte estricto
+}
+Código Optimizado (Configuración Nginx)
+Nginx
+# BIEN: Declarar de forma global la cabecera HSTS estableciendo una vigencia mínima de 2 años (63072000 segundos),
+# aplicando la directiva a todos los subdominios corporativos y habilitando su registro en la lista de precarga de los navegadores.
+server {
+    listen 443 ssl;
+    server_name app.mycorp.com;
+    ssl_certificate /etc/ssl/certs/prod_app.crt;
+    ssl_certificate_key /etc/ssl/certs/prod_app.key;
+    # Forzar seguridad de transporte estricta con una directiva robusta y extendida
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+}
+PA-05-06-919: Exposición a Denegación de Servicio por Flujo Rápido HTTP/2 (Rapid Reset Attack)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Mitigar el riesgo de agotamiento de recursos del sistema por denegación de servicio distribuido (DDoS) controlando el número de tramas simultáneas de reinicio de transmisión (RST_STREAM) que los clientes de la API pueden enviar.
+Código Vulnerable (Configuración Nginx)
+Nginx
+# MAL: Habilitar HTTP/2 en el proxy sin limitar la cantidad máxima de solicitudes concurrentes
+# por cada conexión persistente abierta de un cliente.
+server {
+    listen 443 ssl http2;
+    server_name api.mycorp.com;
+    # Valores por defecto permisivos que pueden ser abusados por Rapid Reset
+}
+Código Optimizado (Configuración Nginx)
+Nginx
+# BIEN: Ajustar y restringir los límites máximos de streams y flujos concurrentes permitidos por conexión HTTP/2,
+# forzando el descarte y penalización de clientes que presenten un patrón abusivo.
+server {
+    listen 443 ssl http2;
+    server_name api.mycorp.com;
+    # Acotar el número de solicitudes permitidas de forma concurrente
+    http2_max_concurrent_streams 64;
+    # Limitar el volumen máximo de solicitudes procesables dentro de una misma conexión persistente
+    http2_max_field_size 4k;
+    http2_max_header_size 16k;
+    # Limitar conexiones utilizando módulos de control de peticiones para mitigar ráfagas
+    limit_conn_status 429;
+}
+PA-05-06-920: División de Respuestas HTTP (HTTP Response Splitting) en Servidores Edge
+Severidad: Alta
+Mapeo CWE: CWE-113 (Improper Neutralization of CRLF Sequences in HTTP Headers - Response Splitting)
+Métricas Operacionales: Asegurar que los componentes de la infraestructura que modifican las cabeceras de respuesta o realizan redirecciones dinámicas rechacen entradas del usuario que contengan caracteres CRLF.
+Código Vulnerable (Python / Starlette Proxy Middleware)
+Python
+# MAL: Un middleware del proxy toma un parámetro no confiable del query string 
+# y lo inyecta directamente en la cabecera de la respuesta de redirección.
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import RedirectResponse
+class InsecureRedirectMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        # Si el cliente solicita: /redirect?url=http://malicious.com%0d%0aSet-Cookie:session=fake
+        user_url = request.query_params.get("url")
+        if user_url:
+            # Vulnerabilidad: Inyección de cabeceras adicionales y evasión de cookies seguras
+            return RedirectResponse(url=user_url)
+        return await call_next(request)
+Código Optimizado (Python / Starlette Proxy Middleware)
+Python
+# BIEN: Validar que la dirección URL recibida sea un host autorizado y sanitizar
+# cualquier carácter que permita la inyección de saltos de línea (CRLF) antes de generar la respuesta.
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import RedirectResponse, Response
+from urllib.parse import urlparse
+class SecureRedirectMiddleware(BaseHTTPMiddleware):
+    # Lista de hosts permitidos
+    ALLOWED_HOSTS = {"app.mycorp.com", "billing.mycorp.com"}
+    async def dispatch(self, request, call_next):
+        user_url = request.query_params.get("url")
+        if user_url:
+            # 1. Sanitizar eliminando secuencias de escape CRLF
+            sanitized_url = user_url.replace("\r", "").replace("\n", "")
+            # 2. Validar que la URL pertenezca exclusivamente a la lista blanca de la organización
+            parsed = urlparse(sanitized_url)
+            if parsed.netloc not in self.ALLOWED_HOSTS:
+                return Response(content="Security Exception: Forbidden Redirect Destination", status_code=400)
+            return RedirectResponse(url=sanitized_url)
+        return await call_next(request)

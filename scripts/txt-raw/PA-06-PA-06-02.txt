@@ -1,0 +1,635 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 6: VALIDACIÓN DE DATOS, SANITIZACIÓN Y MANEJO DE ENTRADAS DE USUARIO
+Subdominio 6.2: Inyección de Plantillas del Lado del Servidor (SSTI) mediante Motores de Renderizado Dinámicos (Puntos 1021 a 1040)
+DOCX
+Contexto y Detalle Técnico General del Subdominio
+Este subdominio aborda las vulnerabilidades de Inyección de Plantillas del Lado del Servidor (Server-Side Template Injection - SSTI). Estas se presentan cuando un motor de renderizado dinámico (como Pug, Jinja2, Thymeleaf, Freemarker, Twig, EJS, entre otros) compila o evalúa expresiones de código que incorporan de forma directa y sin sanitizar datos de entrada controlados por el usuario. A diferencia de las inyecciones de scripting en el cliente (XSS), las vulnerabilidades SSTI exponen directamente el contexto de ejecución del servidor, permitiendo la lectura de variables de entorno, fugas de memoria del heap, manipulación de clases reflexivas y, en los escenarios más severos, la ejecución remota de comandos (RCE) en el sistema operativo subyacente.
+DOCX+ 1
+El foco de auditoría se centra en garantizar el uso de contextos de renderizado aislados (Sandboxed), la proscripción absoluta del paso de strings dinámicos concatenados a los métodos de compilación de plantillas (compile, render, renderString), y la separación estricta entre la estructura inmutable de la plantilla y los datos variables pasados al contexto de evaluación.
+PA-06-02-1021: Concatenación Directa de Entrada de Usuario en Plantillas de Pug (Node.js)
+Severidad: Crítica
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code), CWE-1336 (Improper Neutralization of Special Elements Used in a Template Engine)
+Métricas Operacionales: Prevención de ejecución remota de código (RCE) y compromiso de la sandbox del proceso de Node.js mediante el aislamiento absoluto de la cadena base de la plantilla de los valores dinámicos.
+Código Vulnerable (TypeScript)
+TypeScript
+import express from 'express';
+import pug from 'pug';
+const app = express();
+// MAL: El input del usuario se concatena directamente en la cadena de la plantilla Pug.
+// Un atacante puede inyectar código JavaScript ejecutable mediante interpolación de Pug (ej. #{function(){...}()})
+app.get('/welcome', (req, res) => {
+    const name = req.query.name || 'Guest';
+    const templateString = `html\n  head\n    title Welcome\n  body\n    h1 Hello ${name}`;
+    const compiledTemplate = pug.compile(templateString);
+    res.send(compiledTemplate());
+});
+Código Optimizado (TypeScript)
+TypeScript
+import express from 'express';
+import pug from 'pug';
+const app = PatternMatchedExpressInstance();
+// BIEN: La estructura de la plantilla se mantiene inmutable y el input del usuario
+// se pasa estrictamente como una propiedad dentro del contexto de renderizado (locals).
+app.get('/welcome', (req, res) => {
+    const name = String(req.query.name || 'Guest');
+    // Plantilla estática y precompilada
+    const templateString = `html\n  head\n    title Welcome\n  body\n    h1 Hello #{userName}`;
+    const compiledTemplate = pug.compile(templateString);
+    res.send(compiledTemplate({ userName: name }));
+});
+PA-06-02-1022: Evaluación Dinámica de Código del Usuario en Plantillas Jinja2 (Python/Flask)
+Severidad: Crítica
+Mapeo CWE: CWE-1336 (Improper Neutralization of Special Elements Used in a Template Engine)
+Métricas Operacionales: Prevención de evasión de sandboxing y de acceso reflexivo al objeto global (ej., __class__.__mro__) en el runtime de Python.
+Código Vulnerable (Python)
+Python
+from flask import Flask, request, render_template_string
+app = Flask(__name__)
+# MAL: Se utiliza render_template_string con interpolación formateada (f-string) directamente con la entrada.
+# Permite a un atacante inyectar directivas como {{self.__init__.__globals__.__specs__}} para ejecutar comandos.
+@app.route('/greet')
+def greet():
+    user_input = request.args.get('user', '')
+    template = f"<h1>Hola {user_input}</h1>"
+    return render_template_string(template)
+Código Optimizado (Python)
+Python
+from flask import Flask, request, render_template_string
+from markupsafe import escape
+app = Flask(__name__)
+# BIEN: La plantilla se define con marcadores de posición estáticos de Jinja2,
+# y la entrada del usuario se pasa de forma segura como parte del contexto de renderizado,
+# asegurando que sea tratada como datos planos y escapados de manera nativa.
+@app.route('/greet')
+def greet():
+    user_input = request.args.get('user', '')
+    safe_user_input = escape(str(user_input))
+    template = "<h1>Hola {{ username }}</h1>"
+    return render_template_string(template, username=safe_user_input)
+PA-06-02-1023: Exposición de Contexto y Resolución Dinámica de Vistas en Thymeleaf (Java/Spring)
+Severidad: Alta
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Prevención de inyección de expresiones Spring EL (SpEL) y ejecución remota de comandos mediante la restricción del motor de resolución de rutas de Thymeleaf.
+Código Vulnerable (Java)
+Java
+import org.springframework.stereotype.Controller;
+import org.springframework.ui.Model;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+@Controller
+public class ViewControllerVulnerable {
+    // MAL: Retornar directamente la ruta basada en una entrada del usuario permite manipular
+    // el resolvedor de Thymeleaf, logrando inyección SSTI (ej., "__${T(java.lang.Runtime).getRuntime().exec(...)}__::.x")
+    @GetMapping("/doc")
+    public String getDocument(@RequestParam("lang") String lang, Model model) {
+        model.addAttribute("msg", "System Online");
+        return "docs/" + lang + "/welcome"; 
+    }
+}
+Código Optimizado (Java)
+Java
+import org.springframework.stereotype.Controller;
+import org.springframework.ui.Model;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import java.util.Set;
+@Controller
+public class ViewControllerOptimized {
+    private static final Set<String> ALLOWED_LANGUAGES = Set.of("es", "en", "fr");
+    // BIEN: Validación estricta contra una lista blanca permitida de rutas de plantillas (Whitelist).
+    // Evita cualquier manipulación del resolvedor de Thymeleaf redirigiendo a rutas no controladas.
+    @GetMapping("/doc")
+    public String getDocumentOptimized(@RequestParam("lang") String lang, Model model) {
+        if (!ALLOWED_LANGUAGES.contains(lang)) {
+            throw new IllegalArgumentException("Idioma no soportado.");
+        }
+        model.addAttribute("msg", "System Online");
+        return "docs/" + lang + "/welcome";
+    }
+}
+PA-06-02-1024: Interpolación Insegura en Plantillas de Handlebars mediante Compilación en Runtime (TypeScript/Node)
+Severidad: Alta
+Mapeo CWE: CWE-1336 (Improper Neutralization of Special Elements Used in a Template Engine)
+Métricas Operacionales: Prevención de escapes del sandbox del parser de Handlebars mediante el bloqueo de compilación de strings definidos dinámicamente.
+Código Vulnerable (TypeScript)
+TypeScript
+import Handlebars from 'handlebars';
+// MAL: Compilar una plantilla creada dinámicamente concatenando datos de entrada no confiables.
+export function renderTemplateVulnerable(userText: string, data: object): string {
+    const dynamicTemplate = `<div><p>User Input: ${userText}</p></div>`;
+    const compileFn = Handlebars.compile(dynamicTemplate);
+    return compileFn(data);
+}
+Código Optimizado (TypeScript)
+TypeScript
+import Handlebars from 'handlebars';
+// BIEN: La estructura de la plantilla se mantiene estática y predefinida.
+// La entrada del usuario se pasa como valor al contexto de ejecución para que Handlebars lo escape nativamente.
+export function renderTemplateOptimized(userText: string, data: { [key: string]: any }): string {
+    const staticTemplate = '<div><p>User Input: {{userInput}}</p></div>';
+    const compileFn = Handlebars.compile(staticTemplate);
+    const context = {
+        ...data,
+        userInput: String(userText)
+    };
+    return compileFn(context);
+}
+PA-06-02-1025: SSTI en Plantillas de Twig mediante Compilación de Cadenas Dinámicas sin Entorno Seguro (PHP)
+Severidad: Crítica
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Bloqueo de ejecución de filtros arbitrarios o llamadas a constructores del sistema en Twig (ej., _self.env.registerUndefinedFilterCallback).
+Código Vulnerable (PHP)
+PHP
+use Twig\Environment;
+use Twig\Loader\ArrayLoader;
+// MAL: Crear un cargador con una plantilla generada dinámicamente con inputs HTTP de forma directa.
+// Un atacante puede ejecutar código arbitrario usando sintaxis como {{_self.env.setCache('...')}} o filtros maliciosos.
+$userInput = $_GET['custom_header'] ?? 'Default Header';
+$loader = new ArrayLoader([
+    'index' => "<h1>" . $userInput . "</h1>",
+]);
+$twig = new Environment($loader);
+echo $twig->render('index');
+Código Optimizado (PHP)
+PHP
+use Twig\Environment;
+use Twig\Loader\ArrayLoader;
+// BIEN: La plantilla de ArrayLoader se define de forma estática e inmutable.
+// El input del usuario se enlaza y escapa automáticamente de forma nativa por el renderizador.
+$userInput = filter_input(INPUT_GET, 'custom_header', FILTER_SANITIZE_SPECIAL_CHARS) ?: 'Default Header';
+$loader = new ArrayLoader([
+    'index' => "<h1>{{ customHeader }}</h1>",
+]);
+$twig = new Environment($loader, [
+    'autoescape' => 'html' // Forzar escape por defecto
+]);
+echo $twig->render('index', ['customHeader' => $userInput]);
+PA-06-02-1026: Inyección de Código en Plantillas ERB mediante Evaluación de Expresiones No Confiables (Ruby)
+Severidad: Crítica
+Mapeo CWE: CWE-95 (Improper Neutralization of Directives in Dynamically Evaluated Code)
+Métricas Operacionales: Prevención de secuestro de hilos y acceso a métodos de la infraestructura física del sistema en entornos Ruby por inyección de código ERB.
+Código Vulnerable (Ruby)
+Ruby
+require 'erb'
+# MAL: Se interpola el input del usuario en la plantilla ERB antes de instanciar el motor.
+# Un atacante puede inyectar `<%= system('id') %>` o acceso arbitrario al sistema de archivos.
+def render_profile_vulnerable(user_bio)
+  template_string = "<html><body><h1>User Profile</h1><p>Bio: #{user_bio}</p></body></html>"
+  renderer = ERB.new(template_string)
+  renderer.result(binding)
+end
+Código Optimizado (Ruby)
+Ruby
+require 'erb'
+require 'cgi'
+# BIEN: Mantener el string ERB de manera inmutable usando tags estándar de interpolación
+# y asignando el valor a variables de instancia que se evalúan dentro del enlace (binding).
+def render_profile_optimized(user_bio)
+  @user_bio = CGI.escapeHTML(user_bio.to_s)
+  template_string = "<html><body><h1>User Profile</h1><p>Bio: <%= @user_bio %></p></body></html>"
+  renderer = ERB.new(template_string)
+  renderer.result(binding)
+end
+PA-06-02-1027: SSTI en FreeMarker mediante Uso del Built-In ?api o Execute (Java)
+Severidad: Crítica
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Prevención de inicialización de cargadores de clases arbitrarias y ejecución de comandos bash/shell en FreeMarker desactivando las directivas peligrosas.
+Código Vulnerable (Java)
+Java
+import freemarker.template.Configuration;
+import freemarker.template.Template;
+import java.io.StringReader;
+import java.io.StringWriter;
+public class FreeMarkerVulnerable {
+    // MAL: Compilación de plantillas a partir de texto proveído dinámicamente por el usuario.
+    // Atacantes pueden abusar de buit-ins peligrosos: "freemarker.template.utility.Execute"?api
+    public String renderWelcomeVulnerable(String userInput, Object context) throws Exception {
+        Configuration cfg = new Configuration(Configuration.VERSION_2_3_31);
+        Template temp = new Template("welcome", new StringReader("Greeting: " + userInput), cfg);
+        StringWriter out = new StringWriter();
+        temp.process(context, out);
+        return out.toString();
+    }
+}
+Código Optimizado (Java)
+Java
+import freemarker.template.Configuration;
+import freemarker.template.Template;
+import freemarker.template.TemplateClassResolver;
+import java.io.StringWriter;
+import java.util.Map;
+public class FreeMarkerOptimized {
+    private static final Configuration cfg = new Configuration(Configuration.VERSION_2_3_31);
+    static {
+        // BIEN: Configurar el Class Resolver para impedir la instanciación de clases del sistema
+        // y restringir el acceso a APIs reflectivas nativas de FreeMarker.
+        cfg.setNewBuiltinClassResolver(TemplateClassResolver.ALLOWS_NOTHING_RESOLVER);
+        cfg.setAPIBuiltinEnabled(false); // Deshabilitar de forma estricta el acceso a ?api
+    }
+    // BIEN: La plantilla de FreeMarker es completamente estática.
+    // El input del usuario se inyecta como un parámetro tipado seguro en el modelo de datos.
+    public String renderWelcomeOptimized(String userInput, Map<String, Object> model) throws Exception {
+        Template temp = new Template("welcome", "Greeting: ${user_input_plain}", cfg);
+        model.put("user_input_plain", userInput != null ? userInput : "");
+        StringWriter out = new StringWriter();
+        temp.process(model, out);
+        return out.toString();
+    }
+}
+PA-06-02-1028: Inyección y Ejecución de Expresiones en Plantillas de Velocity (VTL) mediante Manipulación de Contexto (Java)
+Severidad: Alta
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Mitigación de la ejecución de scripts a través del parser de Velocity (VTL) encapsulando el cargador de plantillas y saneando el contexto.
+Código Vulnerable (Java)
+Java
+import org.apache.velocity.VelocityContext;
+import org.apache.velocity.app.Velocity;
+import java.io.StringWriter;
+public class VelocityVulnerable {
+    // MAL: La entrada externa se concatena directamente en la cadena del motor de plantillas de Velocity.
+    // Un atacante puede inyectar directivas como `#set($run=$rt.getRuntime().exec("id"))`
+    public String evaluateBannerVulnerable(String userBanner) {
+        Velocity.init();
+        VelocityContext context = new VelocityContext();
+        StringWriter writer = new StringWriter();
+        String templateString = "Current Banner: " + userBanner;
+        Velocity.evaluate(context, writer, "logTag", templateString);
+        return writer.toString();
+    }
+}
+Código Optimizado (Java)
+Java
+import org.apache.velocity.VelocityContext;
+import org.apache.velocity.app.Velocity;
+import java.io.StringWriter;
+public class VelocityOptimized {
+    static {
+        Velocity.setProperty("runtime.references.strict", "true");
+        Velocity.init();
+    }
+    // BIEN: Uso de VelocityContext mapeando la entrada como un valor plano,
+    // garantizando la separación de datos y estructura de plantillas estáticas.
+    public String evaluateBannerOptimized(String userBanner) {
+        VelocityContext context = new VelocityContext();
+        context.put("cleanBanner", userBanner != null ? userBanner : "");
+        StringWriter writer = new StringWriter();
+        String safeTemplate = "Current Banner: $cleanBanner";
+        Velocity.evaluate(context, writer, "secureLogTag", safeTemplate);
+        return writer.toString();
+    }
+}
+PA-06-02-1029: Ejecución Remota de Comandos (RCE) en Scriban mediante Filtros Dinámicos Expuestos (.NET/C#)
+Severidad: Alta
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Reducción de fugas en el servidor IIS/Kestrel impidiendo la compilación dinámica de strings externos con el motor Scriban.
+Código Vulnerable (C#)
+C#
+using Scriban;
+public class ScribanRendererVulnerable {
+    // MAL: Recibe entrada externa no validada y la pasa directo como argumento a Template.Parse.
+    // Scriban interpretará cualquier directiva dinámicamente como código ejecutable.
+    public string RenderLayout(string userLayout) {
+        var template = Template.Parse("<html><body>" + userLayout + "</body></html>");
+        return template.Render();
+    }
+}
+Código Optimizado (C#)
+C#
+using Scriban;
+using System;
+public class ScribanRendererOptimized {
+    // BIEN: La plantilla de Scriban permanece estática. Se utiliza un objeto de contexto fuertemente
+    // tipado o un diccionario para inyectar los datos, evitando el procesamiento de directivas maliciosas.
+    public string RenderLayout(string userContent) {
+        string cleanContent = userContent ?? string.Empty;
+        var template = Template.Parse("<html><body>{{ content }}</body></html>");
+        return template.Render(new { content = cleanContent });
+    }
+}
+PA-06-02-1030: SSTI en Nunjucks por Renderizado Dinámico de Cadenas Controladas por el Usuario (Node.js)
+Severidad: Crítica
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Aislamiento del entorno de Nunjucks evitando ejecuciones por contaminación de prototipos u objetos globales (global.process).
+Código Vulnerable (TypeScript)
+TypeScript
+import nunjucks from 'nunjucks';
+// MAL: nunjucks.renderString compila y ejecuta instantáneamente el string que contiene la entrada de usuario interpolada.
+// Atacantes pueden explotar el sandbox enviando directivas que extraen los constructores del runtime.
+export function handleTemplateVulnerable(themeInput: string): string {
+    const template = `<div>Theme Configuration: ${themeInput}</div>`;
+    return nunjucks.renderString(template, {});
+}
+Código Optimizado (TypeScript)
+TypeScript
+import nunjucks from 'nunjucks';
+const env = nunjucks.configure({ autoescape: true });
+// BIEN: Uso de variables parametrizadas con delimitadores estáticos inmutables.
+// Además, la entrada se restringe de forma explícita antes de asociarse al contexto.
+export function handleTemplateOptimized(themeInput: string): string {
+    const safeInput = String(themeInput || '');
+    const safeTemplate = '<div>Theme Configuration: {{ customTheme }}</div>';
+    return env.renderString(safeTemplate, { customTheme: safeInput });
+}
+PA-06-02-1031: Uso Inseguro de html/template en Go mediante Compilación de Cadenas Dinámicas
+Severidad: Alta
+Mapeo CWE: CWE-116 (Improper Encoding or Escaping of Output)
+Métricas Operacionales: Prevención de la alteración de la semántica de la plantilla HTML mediante análisis estático previo del AST de Go para detectar llamadas dinámicas a template.New.
+Código Vulnerable (Go)
+Go
+package main
+import (
+"html/template"
+"net/http"
+)
+// MAL: Se utiliza template.New compilando directamente una cadena formateada con entradas del cliente.
+// Esto permite a un atacante inyectar directivas de plantilla Go (ej. {{.SecretField}})
+func HandlerVulnerable(w http.ResponseWriter, r *http.Request) {
+userInput := r.URL.Query().Get("user")
+templateStr := "<div>Welcome user: " + userInput + "</div>"
+tmpl, _ := template.New("vulnerable").Parse(templateStr)
+tmpl.Execute(w, nil)
+}
+Código Optimizado (Go)
+Go
+package main
+import (
+"html/template"
+"net/http"
+)
+// BIEN: Definición inmutable de la estructura del template.
+// La entrada del usuario se provee como un campo seguro dentro de la estructura de datos pasada al Execute.
+var safeTmpl = template.Must(template.New("secure").Parse("<div>Welcome user: {{.Username}}</div>"))
+type PageData struct {
+Username string
+}
+func HandlerOptimized(w http.ResponseWriter, r *http.Request) {
+userInput := r.URL.Query().Get("user")
+data := PageData{Username: userInput}
+safeTmpl.Execute(w, data)
+}
+PA-06-02-1032: Inyección en Plantillas de EJS mediante Compilación Dinámica con ejs.render (Node.js)
+Severidad: Crítica
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Reducción del riesgo de ejecuciones asíncronas no autorizadas en el event-loop de Node.js inhabilitando la inyección de tags de control <% %> en EJS.
+Código Vulnerable (TypeScript)
+TypeScript
+import ejs from 'ejs';
+// MAL: Se pasa texto del cliente directamente dentro del primer argumento de ejs.render.
+// Esto permite inyectar código JavaScript ejecutable directamente dentro de los delimitadores nativos (<% %>).
+export function generateHtmlVulnerable(clientSnippet: string): string {
+    const dynamicTemplate = `<span>User content: ${clientSnippet}</span>`;
+    return ejs.render(dynamicTemplate, {});
+}
+Código Optimizado (TypeScript)
+TypeScript
+import ejs from 'ejs';
+// BIEN: La plantilla EJS permanece completamente estática.
+// La entrada se procesa y asocia con variables locales, impidiendo la inyección en tiempo de renderizado.
+export function generateHtmlOptimized(clientSnippet: string): string {
+    const safeSnippet = String(clientSnippet || '');
+    const staticTemplate = '<span>User content: <%= safeUserContent %></span>';
+    return ejs.render(staticTemplate, { safeUserContent: safeSnippet });
+}
+PA-06-02-1033: SSTI en Tornado Templates mediante Evaluación Dinámica sin Sanitizar Variables Locales (Python)
+Severidad: Alta
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Prevención de ataques de inyección de código asíncrono y fugas de variables internas de la aplicación en el framework Tornado de Python.
+Código Vulnerable (Python)
+Python
+from tornado import template
+# MAL: Se construye el template de Tornado concatenando variables externas de forma directa.
+# Permite inyectar bloques {% import os %}{{ os.system('id') }} para ejecutar código malicioso.
+def render_template_vulnerable(user_payload: str) -> bytes:
+    raw_template = "<html><body>" + user_payload + "</body></html>"
+    t = template.Template(raw_template)
+    return t.generate()
+Código Optimizado (Python)
+Python
+from tornado import template, escape
+# BIEN: Utilizar estructuras estáticas con directivas de escape automático activas en el motor de Tornado.
+# La entrada se envía dentro del diccionario de contexto, sanitizada y encapsulada.
+def render_template_optimized(user_payload: str) -> bytes:
+    sanitized_payload = escape.xhtml_escape(user_payload)
+    static_template = "<html><body>{{ payload_content }}</body></html>"
+    t = template.Template(static_template)
+    return t.generate(payload_content=sanitized_payload)
+PA-06-02-1034: Ejecución de Expresiones en Django Templates por Abuso de la Compilación Dinámica Template (Python)
+Severidad: Alta
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Protección de los datos de base de datos ORM limitando la interpretación de expresiones de Django ({{ user.password }}) en la capa de visualización.
+Código Vulnerable (Python)
+Python
+from django.template import Template, Context
+# MAL: Se instancia la clase Template con una cadena que concatena datos del usuario de forma dinámica.
+# Un atacante puede extraer datos confidenciales mediante introspección de atributos del modelo del contexto.
+def generate_django_page_vulnerable(user_input):
+    template_str = f"<div>Feedback: {user_input}</div>"
+    t = Template(template_str)
+    c = Context({})
+    return t.render(c)
+Código Optimizado (Python)
+Python
+from django.template import Template, Context
+from django.utils.html import escape
+# BIEN: Se utiliza una plantilla estática donde la entrada del usuario se mapea estrictamente como
+# una clave del contexto. El escape nativo de Django se aplica automáticamente.
+def generate_django_page_optimized(user_input):
+    safe_input = escape(str(user_input))
+    static_template_str = "<div>Feedback: {{ user_feedback }}</div>"
+    t = Template(static_template_str)
+    c = Context({"user_feedback": safe_input})
+    return t.render(c)
+PA-06-02-1035: SSTI en Plantillas Mustache por Anulación de Sanitización de Variables (Triple Llave)
+Severidad: Media
+Mapeo CWE: CWE-116 (Improper Encoding or Escaping of Output)
+Métricas Operacionales: Mitigación de fugas de HTML no estructurado y manipulación sintáctica en Mustache limitando el escape incorrecto por uso de la sintaxis de "triple llave" ({{{ }}}).
+Código Vulnerable (TypeScript)
+TypeScript
+import Mustache from 'mustache';
+// MAL: El uso de las triples llaves {{{ }}} en Mustache desactiva por completo el escape
+// HTML. Si la plantilla se construye con entradas dinámicas, abre vectores directos de XSS y SSTI.
+export function renderUserInfoVulnerable(rawInput: string): string {
+    const template = "<div>Welcome: {{{ userInput }}}</div>";
+    return Mustache.render(template, { userInput: rawInput });
+}
+Código Optimizado (TypeScript)
+TypeScript
+import Mustache from 'mustache';
+// BIEN: Utilizar de manera predeterminada la interpolación segura con doble llave {{ }}.
+// Esto garantiza que Mustache aplique de forma nativa su codificador HTML interno a toda variable externa.
+export function renderUserInfoOptimized(rawInput: string): string {
+    const safeInput = String(rawInput || '');
+    const template = "<div>Welcome: {{ userInput }}</div>";
+    return Mustache.render(template, { userInput: safeInput });
+}
+PA-06-02-1036: Inyección de Expresiones en Renderizado del Lado del Servidor (SSR) con AngularJS Sandbox Escape
+Severidad: Alta
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Reducción de ataques dirigidos a clientes corporativos a través de inyecciones de directivas en SSR.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: El backend genera una respuesta HTML estática concatenando datos dinámicos de entrada.
+// Si Angular procesa este bloque en el navegador o en SSR, el parser de directivas ejecutará expresiones como {{constructor.constructor('alert(1)')()}}
+function generateAngularViewVulnerable(req, res) {
+    const userNote = req.query.note;
+    const htmlResponse = `
+        <div ng-app>
+            <h1>My Note Board</h1>
+            <p>User Note: ${userNote}</p>
+        </div>
+    `;
+    res.send(htmlResponse);
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Forzar el uso de directivas explícitas de asignación estática como 'ng-non-bindable'
+// para prevenir que el compilador de AngularJS evalúe las cadenas provistas por el usuario.
+function generateAngularViewOptimized(req, res) {
+    const userNote = String(req.query.note || '');
+    const safeNote = userNote.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const htmlResponse = `
+        <div ng-app>
+            <h1>My Note Board</h1>
+            <p ng-non-bindable>User Note: ${safeNote}</p>
+        </div>
+    `;
+    res.send(htmlResponse);
+}
+PA-06-02-1037: SSTI en Vue.js SSR por Compilación Dinámica de Plantillas en Runtime con Inputs
+Severidad: Alta
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Prevención de fugas del heap del servidor Node.js al inhabilitar la inyección de la directiva v-html con datos arbitrarios en compilaciones en tiempo de ejecución.
+Código Vulnerable (TypeScript)
+TypeScript
+import { createSSRApp } from 'vue';
+import { renderToString } from 'vue/server-renderer';
+// MAL: El template del servidor se define interpolando directamente el input no confiable.
+// El motor de renderizado de Vue SSR compilará sintaxis Vue maliciosa provocando SSTI.
+export async function renderVueAppVulnerable(userInput: string) {
+    const app = createSSRApp({
+        template: `<div>User input dynamic: ${userInput}</div>`
+    });
+    return await renderToString(app);
+}
+Código Optimizado (TypeScript)
+TypeScript
+import { createSSRApp } from 'vue';
+import { renderToString } from 'vue/server-renderer';
+// BIEN: Definición inmutable del template de Vue. El valor se enlaza a través de data binding seguro.
+// Esto permite al compilador estático generar representaciones seguras sin riesgo de inyección.
+export async function renderVueAppOptimized(userInput: string) {
+    const safeInput = String(userInput || '');
+    const app = createSSRApp({
+        data() {
+            return {
+                cleanData: safeInput
+            };
+        },
+        template: `<div>User input dynamic: {{ cleanData }}</div>`
+    });
+    return await renderToString(app);
+}
+PA-06-02-1038: Exposición de Secretos y SSTI en Smarty Templates mediante Inyecciones Directas (PHP)
+Severidad: Alta
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Mitigación de fugas de variables de sistema y llamadas a funciones internas de PHP en Smarty forzando la parametrización de etiquetas.
+Código Vulnerable (PHP)
+PHP
+// MAL: El archivo del motor Smarty compila de forma directa variables dinámicas de plantillas.
+// Atacantes pueden inyectar etiquetas Smarty como {php}eval($_GET['cmd']);{/php} o ejecutar funciones directamente {system('id')}.
+$smarty = new Smarty();
+$userInput = $_GET['widget_title'] ?? '';
+$smarty->display("string:Widget Name: " . $userInput);
+Código Optimizado (PHP)
+PHP
+// BIEN: El motor Smarty se configura en "Security Mode" restrictivo, inhabilitando la ejecución
+// de funciones de PHP y prohibiendo la directiva {php} de forma estricta.
+$smarty = new Smarty();
+$security_policy = new Smarty_Security($smarty);
+$security_policy->php_handling = Smarty::PHP_REMOVE; 
+$security_policy->secure_dir = array('./templates/');
+$smarty->enableSecurity($security_policy);
+$userInput = filter_input(INPUT_GET, 'widget_title', FILTER_SANITIZE_SPECIAL_CHARS) ?: '';
+$smarty->assign('widgetTitle', $userInput);
+$smarty->display('widget.tpl'); 
+PA-06-02-1039: SSTI en Pug por Ejecución de Mixins Construidos Dinámicamente (Node.js)
+Severidad: Alta
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Restricción de llamadas a funciones arbitrarias en el motor de renderizado previniendo que los nombres de los mixins se resuelvan dinámicamente con entradas HTTP.
+Código Vulnerable (TypeScript)
+TypeScript
+import pug from 'pug';
+// MAL: El controlador permite evaluar dinámicamente el nombre de un mixin
+// o una llamada de Pug directamente de lo ingresado por el usuario, resultando en SSTI.
+export function executePugMixinVulnerable(userInputMixin: string): string {
+    const template = `
+mixin dangerMixin()
+  p Warning: Action required
+mixin normalMixin()
+  p Welcome to our platform
++${userInputMixin}()
+`;
+    const renderFn = pug.compile(template);
+    return renderFn();
+}
+Código Optimizado (TypeScript)
+TypeScript
+import pug from 'pug';
+const SAFE_MIXINS: Record<string, boolean> = {
+    dangerMixin: true,
+    normalMixin: true
+};
+// BIEN: Se utiliza una validación contra una lista blanca (whitelist) estricta antes de compilar.
+// Solo se permite la ejecución de nombres de mixins registrados formalmente.
+export function executePugMixinOptimized(userInputMixin: string): string {
+    const requestedMixin = String(userInputMixin).trim();
+    const finalMixin = SAFE_MIXINS[requestedMixin] ? requestedMixin : 'normalMixin';
+    const template = `
+mixin dangerMixin()
+  p Warning: Action required
+mixin normalMixin()
+  p Welcome to our platform
++${finalMixin}()
+`;
+    const renderFn = pug.compile(template);
+    return renderFn();
+}
+PA-06-02-1040: Abuso del Motor de Spring Expression Language (SpEL) para Inyección de Expresiones y RCE (Java)
+Severidad: Crítica
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Prevención de ataques de inyección y ejecución de comandos remotos (RCE) a nivel de sistema operativo en aplicaciones Spring Boot, evitando que los strings pasados al evaluador de expresiones de SpEL contengan variables externas directas.
+Código Vulnerable (Java)
+Java
+import org.springframework.expression.ExpressionParser;
+import org.springframework.expression.spel.standard.SpelExpressionParser;
+import org.springframework.expression.Expression;
+public class SpelEvaluatorVulnerable {
+    // MAL: Se pasa la entrada de usuario directamente al analizador de expresiones (ExpressionParser).
+    // Permite evaluar llamadas arbitrarias como "T(java.lang.Runtime).getRuntime().exec('id')"
+    public Object evaluateExpressionVulnerable(String userExpression) {
+        ExpressionParser parser = new SpelExpressionParser();
+        Expression exp = parser.parseExpression(userExpression);
+        return exp.getValue();
+    }
+}
+Código Optimizado (Java)
+Java
+import org.springframework.expression.ExpressionParser;
+import org.springframework.expression.spel.standard.SpelExpressionParser;
+import org.springframework.expression.spel.support.SimpleEvaluationContext;
+import org.springframework.expression.Expression;
+public class SpelEvaluatorOptimized {
+    // BIEN: Si es estrictamente necesario evaluar expresiones con parámetros del usuario,
+    // se debe configurar un SimpleEvaluationContext (de solo lectura y sin acceso a tipos reflectivos)
+    // en lugar de un StandardEvaluationContext. Adicionalmente, el string de la expresión permanece
+    // inmutable y la entrada externa se asocia únicamente como variable.
+    public Object evaluateExpressionOptimized(String userValue) {
+        ExpressionParser parser = new SpelExpressionParser();
+        // Expresión parametrizada estática
+        Expression exp = parser.parseExpression("#inputValue != null");
+        // SimpleEvaluationContext bloquea accesos reflexivos peligrosos como llamadas a constructores del sistema
+        SimpleEvaluationContext context = SimpleEvaluationContext.forReadOnlyDataBinding().build();
+        context.setVariable("inputValue", userValue);
+        return exp.getValue(context);
+    }
+}

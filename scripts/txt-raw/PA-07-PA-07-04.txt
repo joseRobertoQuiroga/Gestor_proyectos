@@ -1,0 +1,789 @@
+﻿DOMINIO 7: CONTROL DE ACCESO, AUTENTICACIÓN Y GESTIÓN DE AUTORIZACIÓN
+Subdominio 7.4: Fallos en el Control de Acceso Basado en Roles (RBAC), Atributos (ABAC) y Flujos Federados (PA-07-04-1261 a PA-07-04-1280)
+🛑 PA-07-04-1261 — Bypass de RBAC por Comparación de Roles "Case-Sensitive" o Inexacta
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La validación de permisos mediante la comparación directa de cadenas de texto sin normalizar (uso de minúsculas/mayúsculas o sanitización de espacios) permite saltarse los controles de acceso. Si el backend espera el rol "administrator" y el token del usuario contiene "Administrator" o "ADMINISTRATOR", un analizador permisivo o inconsistente podría evadir las reglas de restricción de rutas.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Comparación directa de cadenas sensible a mayúsculas o con fallos de normalización
+app.post('/api/system/restart', ensureAuthenticated, (req, res) => {
+  // Si req.user.role viene como "ADMINISTRATOR" o "Admin", fallará la restricción pero no de forma segura,
+  // o viceversa: un atacante podría explotar discrepancias de formato entre microservicios.
+  if (req.user.role !== 'administrator') {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  return res.json({ status: 'Restarting...' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Uso de una enumeración estricta (Enum) y normalización robusta de cadenas
+enum UserRole {
+  ADMINISTRATOR = 'ADMINISTRATOR',
+  USER = 'USER',
+  AUDITOR = 'AUDITOR'
+}
+app.post('/api/system/restart', ensureAuthenticated, (req, res) => {
+  const userRoleNormalized = req.user.role?.trim().toUpperCase() as UserRole;
+  if (userRoleNormalized !== UserRole.ADMINISTRATOR) {
+    return res.status(403).json({ error: 'AccessDeniedInsufficientPrivileges' });
+  }
+  return res.json({ status: 'Restarting...' });
+});
+🛑 PA-07-04-1262 — Escalada de Privilegios mediante Manipulación del Scope en Flujos OAuth 2.0
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Omitir la validación de los alcances (scopes) solicitados por el cliente durante la emisión de tokens en el servidor OAuth local permite que aplicaciones maliciosas se auto-autoricen ámbitos altamente privilegiados (como write:admin) sin el consentimiento explícito del propietario del recurso o del administrador del sistema.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Genera un token con los scopes solicitados directamente por el cliente sin validación
+app.post('/oauth/token', async (req, res) => {
+  const { client_id, scope } = req.body; // El cliente pide 'read write admin'
+  // No se verifica si el cliente tiene permitido el scope 'admin'
+  const token = generateAccessToken(client_id, scope);
+  return res.json({ access_token: token });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación cruzada de scopes autorizados por cliente en el backend antes de la firma
+app.post('/oauth/token', async (req, res) => {
+  const { client_id, scope: requestedScope } = req.body;
+  const client = await prisma.oauthClient.findUnique({ where: { clientId: client_id } });
+  if (!client) {
+    return res.status(400).json({ error: 'invalid_client' });
+  }
+  // Parsear scopes solicitados y filtrar únicamente los permitidos para este cliente específico
+  const requestedScopesArray = requestedScope ? (requestedScope as string).split(' ') : [];
+  const allowedScopes = client.allowedScopes.split(' '); // Ej. ['read', 'write']
+  const finalScopes = requestedScopesArray.filter(scope => allowedScopes.includes(scope));
+  if (finalScopes.length === 0 && requestedScopesArray.length > 0) {
+    return res.status(400).json({ error: 'invalid_scope', message: 'Requested scopes are not allowed for this client' });
+  }
+  const token = generateAccessToken(client_id, finalScopes.join(' '));
+  return res.json({ access_token: token, scope: finalScopes.join(' ') });
+});
+🛑 PA-07-04-1263 — Falta de Validación de Issuer ('iss') y Audiencia ('aud') en Validaciones OpenID Connect (OIDC)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La confianza ciega en la firma criptográfica de un token de identidad (IdToken) sin validar explícitamente los claims de Emisor (iss) y Audiencia (aud) permite a un atacante reutilizar tokens legítimos emitidos por un servidor OIDC diferente o para una aplicación distinta de la organización para suplantar identidades en el sistema objetivo.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se verifica la firma del token pero no quién lo emitió ni para quién fue creado
+import jwt from 'jsonwebtoken';
+app.post('/api/auth/oidc', async (req, res) => {
+  const { idToken } = req.body;
+  const decoded = jwt.decode(idToken) as any;
+  // Solo se valida la clave pública pero no los claims obligatorios OIDC
+  const verified = jwt.verify(idToken, publicKey); 
+  return res.json({ user: verified });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Verificación estricta de las aserciones obligatorias del protocolo OIDC
+import jwt from 'jsonwebtoken';
+app.post('/api/auth/oidc', async (req, res) => {
+  const { idToken } = req.body;
+  try {
+    const verified = jwt.verify(idToken, publicKey, {
+      algorithms: ['RS256'],
+      issuer: 'https://identity.enterprise.com', // Valida el emisor de confianza 'iss'
+      audience: process.env.OIDC_CLIENT_ID // Valida que el token esté destinado a esta app 'aud'
+    }) as any;
+    // Adicionalmente validar que el token no haya expirado y esté activo
+    if (verified.exp < Date.now() / 1000) {
+      return res.status(401).json({ error: 'TokenExpired' });
+    }
+    return res.json({ success: true, user: verified });
+  } catch (err) {
+    return res.status(401).json({ error: 'OIDCValidationError', message: 'Invalid issuer or audience signature' });
+  }
+});
+🛑 PA-07-04-1264 — Bypass de Control de Acceso por "Path Traversal" en Definición de Reglas de Filtro / Gateway
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Si el motor de enrutamiento o el API Gateway aplica reglas de autorización basándose en expresiones de coincidencia de cadenas parciales de la URL (por ejemplo, /api/admin/*), un atacante puede explotar la normalización de URLs no estandarizada (/api/user/../admin/) para engañar al filtro de control de acceso y ejecutar acciones administrativas sin token de autenticación.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Filtro de seguridad que analiza la URL cruda sin normalizarla previamente
+app.use((req, res, next) => {
+  // Si req.path es "/api/user/../admin/delete", startsWith("/api/admin") dará "false"
+  // pero el servidor web subyacente resolverá la ruta a "/api/admin/delete" saltándose el filtro
+  if (req.path.startsWith('/api/admin')) {
+    return ensureAdminRole(req, res, next);
+  }
+  next();
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Normalización exhaustiva del path antes de procesar reglas de control de acceso
+import path from 'path';
+app.use((req, res, next) => {
+  // Normalizar la ruta eliminando secuencias relativas (../, .//, etc.)
+  const normalizedPath = path.posix.normalize(req.path);
+  if (normalizedPath.startsWith('/api/admin')) {
+    return ensureAdminRole(req, res, next);
+  }
+  next();
+});
+const ensureAdminRole = (req: any, res: any, next: any) => {
+  if (!req.user || req.user.role !== 'ADMIN') {
+    return res.status(403).json({ error: 'AccessDeniedAdministrativeRoleRequired' });
+  }
+  next();
+};
+🛑 PA-07-04-1265 — Uso de Atributos del Lado del Cliente Modificables en Políticas ABAC
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Infracción
+El Control de Acceso Basado en Atributos (ABAC) debe alimentarse de metadatos confiables y comprobados en el backend. Confiar en cabeceras HTTP auto-declaradas o parámetros mutables enviados por el frontend (como la cabecera X-User-Country para evaluar geobloqueos o atributos de red) facilita que un atacante altere los atributos para saltarse las restricciones de acceso.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Extrae el atributo de ubicación directamente de cabeceras HTTP falsificables por el cliente
+app.get('/api/compliance/restricted-data', (req, res) => {
+  const userCountry = req.headers['x-user-country']; // Fácilmente modificable
+  if (userCountry !== 'US') {
+    return res.status(403).json({ error: 'AccessAllowedOnlyForUSCompliance' });
+  }
+  return res.json({ confidentialData: 'US-Only-Secrets' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Obtención de atributos contextuales desde fuentes internas seguras y de confianza
+import geoip from 'geoip-lite';
+app.get('/api/compliance/restricted-data', ensureAuthenticated, (req, res) => {
+  // Obtener IP real saneada del proxy de confianza
+  const clientIp = req.ip; 
+  const geo = geoip.lookup(clientIp);
+  const userCountry = geo ? geo.country : 'UNKNOWN';
+  // Adicionalmente comprobar contra el país asignado al perfil del usuario en la Base de Datos segura
+  const dbUserCountry = req.user.registeredCountry;
+  if (userCountry !== 'US' || dbUserCountry !== 'US') {
+    return res.status(403).json({ error: 'GeographicalAccessMismatchOrViolation' });
+  }
+  return res.json({ confidentialData: 'US-Only-Secrets' });
+});
+🛑 PA-07-04-1266 — Falta de Revocación de Permisos de Usuario en Caché tras Cambio de Rol (Stale Cache)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La retención de permisos o de sesiones activas dentro de cachés de memoria (como Redis o Memcached) sin un mecanismo de invalidación reactiva inmediata provoca que un usuario degradado de puesto o despedido continúe ejecutando acciones administrativas hasta que expire el tiempo de vida (TTL) original de la caché.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Al cambiar el rol en BD no se invalida la información de sesión almacenada en Redis
+app.post('/api/admin/demote-user', ensureAdmin, async (req, res) => {
+  const { targetUserId } = req.body;
+  await prisma.user.update({
+    where: { id: targetUserId },
+    data: { role: 'USER' }
+  });
+  // El usuario demotado sigue teniendo acceso de ADMIN en la caché de Redis hasta su expiración (TTL)
+  return res.json({ success: true });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Invalidación explícita y atómica del estado del caché tras modificaciones de privilegios
+import { redisClient } from '../../config/redis';
+app.post('/api/admin/demote-user', ensureAdmin, async (req, res) => {
+  const { targetUserId } = req.body;
+  await prisma.$transaction(async (tx) => {
+    // 1. Actualizar base de datos
+    await tx.user.update({
+      where: { id: targetUserId },
+      data: { role: 'USER' }
+    });
+    // 2. Eliminar o actualizar inmediatamente el caché del perfil del usuario en Redis
+    const cacheKey = `user_session:${targetUserId}`;
+    await redisClient.del(cacheKey);
+    // 3. Forzar el cierre de sesión lógica marcando los tokens como denegados
+    await redisClient.setEx(`revoked_user_sessions:${targetUserId}`, 86400, 'revoked');
+  });
+  return res.json({ success: true, message: 'User role updated and cache cleared successfully' });
+});
+🛑 PA-07-04-1267 — Redirección Insegura en Flujos de Autorización OAuth (Falta de Validación de redirect_uri)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+No validar la URL de retorno (redirect_uri) contra una lista blanca exacta y estricta en el servidor de autorización permite a un atacante inyectar un dominio malicioso en el parámetro de consulta, logrando que el backend envíe el código de autorización o el token directamente al dominio controlado por el atacante.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Permite cualquier redirección enviada en el query string de la petición OAuth
+app.get('/oauth/authorize', (req, res) => {
+  const { client_id, redirect_uri } = req.query;
+  // Redirecciona al usuario sin corroborar la exactitud del URI con los registros del cliente
+  return res.redirect(`${redirect_uri}?code=secure_auth_code_123`);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación exhaustiva de coincidencia exacta de la URI de redirección
+app.get('/oauth/authorize', async (req, res) => {
+  const { client_id, redirect_uri } = req.query;
+  const client = await prisma.oauthClient.findUnique({
+    where: { clientId: client_id as string }
+  });
+  if (!client) {
+    return res.status(400).json({ error: 'invalid_client' });
+  }
+  // Validación de coincidencia exacta (no se permiten comodines o subdominios no registrados)
+  if (client.registeredRedirectUri !== redirect_uri) {
+    return res.status(400).json({ error: 'redirect_uri_mismatch', message: 'The redirect URI provided is not registered.' });
+  }
+  // Continuar con el flujo seguro de generación de códigos de autorización
+  const authCode = generateSecureAuthCode(client_id, req.user.id);
+  return res.redirect(`${client.registeredRedirectUri}?code=${authCode}`);
+});
+🛑 PA-07-04-1268 — Bypass de Autorización por Inyección SQL en Directivas Row-Level Security (RLS)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La concatenación manual de entradas suministradas por el usuario dentro de funciones que configuran variables de entorno de base de datos o directivas RLS invalida el aislamiento a nivel de fila de base de datos, permitiendo a los atacantes recuperar datos de múltiples inquilinos (tenants).
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Concatenación directa de variable de sesión de base de datos que permite SQL Injection
+app.get('/api/records', ensureAuthenticated, async (req, res) => {
+  const tenantId = req.headers['x-tenant-id']; // Inyectable: "1; SET app.current_tenant = 2"
+  // Modifica el estado de sesión de base de datos con consultas sin parametrizar
+  await db.query(`SET app.current_tenant = ${tenantId}`);
+  const records = await db.query('SELECT * FROM tenant_data');
+  return res.json(records);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Parametrización estricta y recuperación inmutable del Tenant ID desde el token JWT verificado
+app.get('/api/records', ensureAuthenticated, async (req, res) => {
+  // El ID del inquilino (tenant) se extrae del JWT, no de cabeceras HTTP arbitrarias
+  const tenantId = req.user.tenantId; 
+  // Garantizar el establecimiento seguro y parametrizado del contexto del inquilino
+  await db.query('SELECT set_config($1, $2, $3)', ['app.current_tenant', tenantId.toString(), true]);
+  // La consulta utiliza el contexto seguro establecido por PostgreSQL de manera interna
+  const records = await db.query('SELECT * FROM tenant_data WHERE tenant_id = current_setting($1)::integer', ['app.current_tenant']);
+  return res.json(records.rows);
+});
+🛑 PA-07-04-1269 — Ausencia de Validación del Contexto del Dispositivo en Políticas de Acceso Condicional
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+No validar el estado de enrolamiento corporativo del dispositivo (Managed Device) o la presencia de certificados cliente TLS permite que un usuario legítimo acceda a recursos organizacionales altamente clasificados desde ordenadores personales comprometidos o fuera de las políticas de cumplimiento de la empresa.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Autoriza el acceso únicamente verificando la contraseña del usuario sin validar el estado de seguridad de la máquina
+app.post('/api/corporate/intellectual-property', ensureAuthenticated, (req, res) => {
+  // Omitir validación de estado de dispositivo (MDM o Certificado Cliente)
+  return res.json({ secretDesigns: 'Enterprise-Core-IP' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Middleware para validar la presencia de certificados cliente de dispositivo confiables (mTLS)
+const requireManagedDevice = (req: any, res: any, next: any) => {
+  const clientCert = req.socket.getPeerCertificate();
+  // Comprobar si hay certificado de cliente TLS firmado por la CA interna corporativa
+  if (!clientCert || !req.client.authorized) {
+    return res.status(403).json({ 
+      error: 'UnmanagedDeviceBlocked', 
+      message: 'Access is only permitted from corporate-managed devices with valid client certificates.' 
+    });
+  }
+  // Comprobar el identificador de dispositivo único mapeado en el certificado contra el inventario MDM
+  const deviceUuid = clientCert.subject.OU; // Unidad Organizativa mapeada a UUID
+  if (!isValidCorporateDevice(deviceUuid)) {
+    return res.status(403).json({ error: 'DeviceNotComplianceInMDM' });
+  }
+  next();
+};
+app.post('/api/corporate/intellectual-property', 
+  ensureAuthenticated, 
+  requireManagedDevice, 
+  (req, res) => {
+    return res.json({ secretDesigns: 'Enterprise-Core-IP' });
+});
+🛑 PA-07-04-1270 — Asignación Implícita de Privilegios Administrativos en Rutas de Registro de Nuevos Tenants
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El auto-registro de cuentas en sistemas multi-inquilino que otorga implícitamente roles globales de administración al primer usuario sin validar las marcas organizacionales permite a un atacante apropiarse de tenants pre-registrados en estado latente mediante técnicas de adivinación de nombres corporativos.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Asigna el rol "GLOBAL_ADMIN" si coincide con la creación de una organización sin validación estricta
+app.post('/api/tenant/signup', async (req, res) => {
+  const { tenantName, email, password } = req.body;
+  const tenant = await prisma.tenant.create({ data: { name: tenantName } });
+  // Asignación directa de privilegios absolutos sobre el tenant sin comprobación jerárquica
+  const user = await prisma.user.create({
+    data: { email, passwordHash: await hash(password), tenantId: tenant.id, role: 'GLOBAL_ADMIN' }
+  });
+  return res.json({ user });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Aislamiento estricto de roles de inquilino limitados (TENANT_OWNER) y segregación de un rol superior central
+app.post('/api/tenant/signup', async (req, res) => {
+  const { tenantName, email, password } = req.body;
+  // Normalización y comprobación de duplicados para evitar apropiación de marcas existentes
+  const normalizedTenantName = tenantName.trim().toLowerCase();
+  const existingTenant = await prisma.tenant.findFirst({ where: { slug: normalizedTenantName } });
+  if (existingTenant) {
+    return res.status(400).json({ error: 'OrganizationAlreadyRegistered' });
+  }
+  const tenant = await prisma.tenant.create({
+    data: { name: tenantName, slug: normalizedTenantName }
+  });
+  // El usuario creador recibe permisos de dueño de su organización local únicamente (TENANT_OWNER)
+  // El rol "GLOBAL_ADMIN" queda exclusivamente reservado para cuentas internas de la plataforma de administración
+  const user = await prisma.user.create({
+    data: { 
+      email, 
+      passwordHash: await hashPassword(password), 
+      tenantId: tenant.id, 
+      role: 'TENANT_OWNER' // Permisos locales limitados a su espacio de trabajo
+    }
+  });
+  return res.status(201).json({ success: true, workspaceId: tenant.id });
+});
+🛑 PA-07-04-1271 — Bypass de Autorización por Omisión de Cabeceras Custom en APIs Protegidas Detrás de API Gateway
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Cuando un microservicio confía ciegamente en que el API Gateway realiza la autenticación de todas las solicitudes, y solo comprueba la presencia de una cabecera inyectada (ej. X-User-Role), cualquier atacante que acceda directamente a la dirección IP interna del microservicio (saltándose el Gateway) puede falsificar cabeceras y obtener acceso irrestricto.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Confianza implícita en la cabecera provista, vulnerable si el microservicio es accesible directamente
+app.get('/api/internal/service', (req, res) => {
+  const userRole = req.headers['x-user-role']; // Inyectado teóricamente solo por el Gateway
+  if (userRole === 'ADMIN') {
+    return res.json({ secret: 'internal-microservice-data' });
+  }
+  return res.status(403).send('Forbidden');
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación de firma mTLS o token HMAC compartido entre el Gateway y los microservicios
+import crypto from 'crypto';
+const verifyGatewaySignature = (req: any, res: any, next: any) => {
+  const gatewaySignature = req.headers['x-gateway-signature'];
+  const timestamp = req.headers['x-gateway-timestamp'];
+  const sharedSecret = process.env.GATEWAY_SHARED_SECRET;
+  if (!gatewaySignature || !timestamp || !sharedSecret) {
+    return res.status(401).json({ error: 'DirectAccessBlockedOnlyGatewayAllowed' });
+  }
+  // Prevenir ataques de repetición (Replay Attacks) verificando la vigencia del timestamp (máximo 5 segundos)
+  const timeDifference = Math.abs(Date.now() - parseInt(timestamp, 10));
+  if (timeDifference > 5000) {
+    return res.status(401).json({ error: 'SignatureExpired' });
+  }
+  // Verificar integridad de firma
+  const expectedSignature = crypto
+    .createHmac('sha256', sharedSecret)
+    .update(`${timestamp}:${req.originalUrl}`)
+    .digest('hex');
+  if (gatewaySignature !== expectedSignature) {
+    return res.status(401).json({ error: 'InvalidGatewaySignature' });
+  }
+  next();
+};
+app.get('/api/internal/service', verifyGatewaySignature, (req, res) => {
+  const userRole = req.headers['x-user-role'];
+  if (userRole !== 'ADMIN') {
+    return res.status(403).json({ error: 'InsufficientPrivileges' });
+  }
+  return res.json({ secret: 'internal-microservice-data' });
+});
+🛑 PA-07-04-1272 — Escalada de Privilegios por Mapeo Directo de Grupos LDAP/Active Directory sin Validación
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El mapeo de pertenencia de grupos obtenidos de directorios activos de forma directa a roles de la aplicación web (role = ldap_group_name) permite que modificaciones accidentales en los nombres de grupos de la red interna corporativa promuevan automáticamente a usuarios normales a roles críticos de desarrollo u operación de sistemas.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Concede permisos de administrador si el usuario pertenece a un grupo LDAP con palabra clave
+app.post('/api/auth/ldap-sync', (req, res) => {
+  const ldapGroups = req.user.ldapGroups; // Ej. ["CN=All-Users", "CN=Admin-Specialists"]
+  // Si el nombre del grupo LDAP incluye "Admin", le asigna rol ADMINISTRATOR en la app
+  const isAdmin = ldapGroups.some((group: string) => group.includes('Admin'));
+  const role = isAdmin ? 'ADMIN' : 'USER';
+  return res.json({ role });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Definición de una tabla de mapeo estricta y explícita para traducir de LDAP a roles locales
+const LDAP_ROLE_MAPPING: Record<string, string> = {
+  'CN=App-SuperAdmins,OU=SecurityGroups,DC=enterprise,DC=com': 'ADMIN',
+  'CN=Finance-Managers,OU=SecurityGroups,DC=enterprise,DC=com': 'FINANCIAL_MANAGER'
+};
+app.post('/api/auth/ldap-sync', (req, res) => {
+  const ldapGroups = req.user.ldapGroups || [];
+  let resolvedRole = 'USER'; // Rol por defecto (mínimo privilegio)
+  // Recorrer los grupos del usuario y comprobar equivalencias exactas
+  for (const group of ldapGroups) {
+    if (LDAP_ROLE_MAPPING[group]) {
+      resolvedRole = LDAP_ROLE_MAPPING[group];
+      break; // Detener en el rol más restrictivo o mapeado previamente
+    }
+  }
+  return res.json({ role: resolvedRole });
+});
+🛑 PA-07-04-1273 — Bypass de MFA en Sesiones de Soporte Técnico (Modo Impersonate Inseguro)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Las herramientas internas de soporte técnico que permiten la suplantación de cuenta (impersonation o modo "Iniciar sesión como este cliente") a menudo omiten exigir la validación de contraseñas, tokens de segundo factor o autorizaciones cruzadas, de modo que un agente de mesa de ayuda puede saltarse el MFA de ejecutivos de la organización para exfiltrar información.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Permite simular una sesión de cualquier usuario simplemente suministrando el targetUserId
+app.post('/api/support/impersonate', ensureSupportAgent, async (req, res) => {
+  const { targetUserId } = req.body;
+  // Genera un token de acceso del cliente objetivo directamente omitiendo auditoría o re-autenticación
+  const token = generateAccessTokenForUser(targetUserId);
+  return res.json({ sessionToken: token });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Generación de sesiones de suplantación auditadas, de corta duración, con firma del operador y consentimiento
+app.post('/api/support/impersonate', ensureSupportAgent, async (req, res) => {
+  const { targetUserId, ticketReference } = req.body;
+  const operatorId = req.user.id;
+  // 1. Comprobar que existe un ticket formal de soporte abierto y asignado al agente
+  const isTicketValid = await validateActiveSupportTicket(operatorId, targetUserId, ticketReference);
+  if (!isTicketValid) {
+    return res.status(403).json({ error: 'RequiresActiveSupportTicketAndAuthorization' });
+  }
+  // 2. Comprobar consentimiento del usuario (el usuario debe haber habilitado la casilla de soporte en su panel)
+  const userConsent = await prisma.userConsent.findFirst({
+    where: { userId: targetUserId, supportAccessGranted: true, supportAccessExpiresAt: { gt: new Date() } }
+  });
+  if (!userConsent) {
+    return res.status(403).json({ error: 'UserImpersonationConsentMissingOrExpired' });
+  }
+  // 3. Generar token de corta duración con metadatos del operador para trazabilidad forense
+  const sessionToken = jwt.sign(
+    { 
+      id: targetUserId,
+      role: 'USER',
+      impersonatedBy: operatorId, // Firma obligatoria del operador en el JWT
+      ticketId: ticketReference 
+    }, 
+    process.env.JWT_STRONG_SECRET_KEY as string, 
+    { expiresIn: '15m' } // Vigencia corta estricta
+  );
+  // 4. Registrar de forma inmutable en el log de auditoría
+  await logAuditAction('USER_IMPERSONATION_STARTED', { operatorId, targetUserId, ticketReference });
+  return res.json({ sessionToken });
+});
+🛑 PA-07-04-1274 — Fuga de Privilegios por Exposición de Enlaces Públicos de Edición con Token Permanente
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La generación de enlaces públicos para colaboración que otorgan permisos permanentes de edición o lectura mediante el almacenamiento de un único token estático predecible o de tiempo de vida infinito en la base de datos expone la confidencialidad de la información si el enlace es interceptado por un tercero o indexado por motores de búsqueda.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Genera un enlace público con permisos completos de forma persistente y sin fecha de validez
+app.get('/api/documents/:id/share-link', ensureAuthenticated, async (req, res) => {
+  const doc = await prisma.document.findUnique({ where: { id: req.params.id } });
+  // El token estático expone permisos de edición indefinidos
+  const shareLink = `https://app.enterprise.com/public/doc?token=${doc.permanentShareToken}`;
+  return res.json({ shareLink });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Enlaces de colaboración dinámicos con alcance de permisos restringidos (ReadOnly), claves aleatorias y expiración
+import crypto from 'crypto';
+app.post('/api/documents/:id/share-link', ensureAuthenticated, async (req, res) => {
+  const docId = req.params.id;
+  const userId = req.user.id;
+  const { accessLevel, durationDays } = req.body; // P. ej. 'READ_ONLY', 7 días
+  // Confirmar propiedad del documento
+  const document = await prisma.document.findFirst({ where: { id: docId, ownerId: userId } });
+  if (!document) {
+    return res.status(404).json({ error: 'DocumentNotFound' });
+  }
+  // Restringir el nivel de acceso en enlaces públicos para evitar inyecciones destructivas
+  const finalAccess = accessLevel === 'READ_ONLY' ? 'READ_ONLY' : 'READ_ONLY'; // Forzar Read-Only en enlaces abiertos
+  // Generación de token criptográfico de alta entropía
+  const shareToken = crypto.randomBytes(32).toString('hex');
+  const expirationDate = new Date();
+  expirationDate.setDate(expirationDate.getDate() + (durationDays || 1));
+  await prisma.documentShare.create({
+    data: {
+      documentId: docId,
+      token: shareToken,
+      accessLevel: finalAccess,
+      expiresAt: expirationDate
+    }
+  });
+  const secureShareLink = `https://app.enterprise.com/public/shared-doc/${shareToken}`;
+  return res.json({ secureShareLink, expiresAt: expirationDate });
+});
+🛑 PA-07-04-1275 — Uso de Roles por Defecto Permisivos (Comodines de Permisos *) en PBAC
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Los sistemas de Control de Acceso Basado en Permisos (PBAC) que procesan permisos basados en cadenas con comodines (ej. billing:* o *) sufren escalación de privilegios cuando el validador no delimita correctamente los ámbitos o interpreta la ausencia de un permiso específico como una autorización implícita por defecto.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Evaluación deficiente de comodines que permite acceso irrestricto si la cadena de permiso coincide parcialmente
+const checkPermission = (userPermissions: string[], required: string): boolean => {
+  return userPermissions.some(perm => {
+    if (perm.endsWith('*')) {
+      // Si el permiso del usuario es "billing*", coincidirá con "billing_settings_delete"
+      const scope = perm.replace('*', '');
+      return required.startsWith(scope);
+    }
+    return perm === required;
+  });
+};
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Motor de evaluación estricto de permisos con análisis sintáctico por segmentos delimitados
+const checkPermissionSecure = (userPermissions: string[], required: string): boolean => {
+  const requiredParts = required.split(':'); // Ej. ['billing', 'settings', 'delete']
+  return userPermissions.some(perm => {
+    const permParts = perm.split(':'); // Ej. ['billing', '*']
+    // Validar concordancia de longitud de segmentos para evitar coincidencias parciales accidentales
+    for (let i = 0; i < permParts.length; i++) {
+      if (permParts[i] === '*') {
+        return true; // El comodín explícito de segmento concede acceso a todos los sub-permisos
+      }
+      if (permParts[i] !== requiredParts[i]) {
+        return false;
+      }
+    }
+    return permParts.length === requiredParts.length;
+  });
+};
+// Ejemplo de uso seguro
+// checkPermissionSecure(['billing:*'], 'billing:settings:delete') => true
+// checkPermissionSecure(['billing'], 'billing:settings:delete') => false
+🛑 PA-07-04-1276 — Vulnerabilidad de CSRF con Pérdida de Estado en Flujos de Consentimiento OAuth 2.0 (Falta del Parámetro 'state')
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La falta de generación, almacenamiento y posterior validación del parámetro de seguridad aleatorio state en el flujo de autorización de OAuth 2.0 permite a atacantes explotar vulnerabilidades de fijación del código de autorización, forzando a la víctima a asociar su cuenta corporativa legítima a la identidad externa del atacante.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Inicio de flujo de autenticación de terceros sin proveer el parámetro 'state' criptográfico
+app.get('/api/auth/google', (req, res) => {
+  const googleAuthUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${process.env.GOOGLE_CLIENT_ID}&redirect_uri=https://app.enterprise.com/auth/google/callback&response_type=code&scope=email`;
+  // Se inicia la redirección sin generar un secreto anti-CSRF para el flujo
+  return res.redirect(googleAuthUrl);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Creación y verificación estricta de un token 'state' anti-CSRF temporal en cookie HttpOnly
+import crypto from 'crypto';
+app.get('/api/auth/google', (req, res) => {
+  // Generar un token aleatorio con entropía de 256 bits para el parámetro state
+  const stateToken = crypto.randomBytes(32).toString('hex');
+  // Almacenar temporalmente en las cookies del cliente con banderas de seguridad robustas
+  res.cookie('oauth_state', stateToken, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'lax',
+    maxAge: 300000 // Expira en 5 minutos
+  });
+  const googleAuthUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${process.env.GOOGLE_CLIENT_ID}&redirect_uri=https://app.enterprise.com/auth/google/callback&response_type=code&scope=email&state=${stateToken}`;
+  return res.redirect(googleAuthUrl);
+});
+// Endpoint de recepción del callback de autenticación
+app.get('/api/auth/google/callback', (req, res) => {
+  const { code, state } = req.query;
+  const savedState = req.cookies['oauth_state'];
+  // Validar coincidencia exacta del state guardado en cookie contra el devuelto por el servidor de identidad
+  if (!state || !savedState || state !== savedState) {
+    return res.status(403).json({ error: 'CrossSiteRequestForgeryOrOAuthSessionInterrupted' });
+  }
+  // Limpiar la cookie de estado para evitar ataques de replay de consentimiento
+  res.clearCookie('oauth_state');
+  // Proceder con el intercambio seguro de código por token
+  return res.json({ success: true, authorizationCode: code });
+});
+🛑 PA-07-04-1277 — Bypass de Autorización por Contaminación de Parámetros HTTP (HPP) en Validaciones de Roles
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La contaminación de parámetros HTTP (HTTP Parameter Pollution - HPP) ocurre cuando un framework web (como Express) procesa parámetros duplicados en la URL transformándolos en arreglos en lugar de cadenas independientes. Si el validador de roles analiza la propiedad esperando un valor singular pero el backend la concatena como arreglo, se pueden inyectar roles adicionales no autorizados.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Procesa parámetros de query sin validar la tipología de entrada frente a ataques HPP
+app.get('/api/documents', (req, res) => {
+  const requestedRole = req.query.role; // Entrada: ?role=USER&role=ADMIN (Express genera un arreglo)
+  // Si requestedRole es un arreglo: requestedRole.toString() retorna "USER,ADMIN"
+  if (requestedRole && requestedRole.toString().includes('ADMIN')) {
+    // Permitir recursos de administrador debido a la coincidencia con el método toString() del arreglo
+    return res.json({ sensitiveData: 'admin-level-documents' });
+  }
+  return res.json({ sensitiveData: 'regular-documents' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Forzado y tipado estricto de los parámetros HTTP usando validadores de esquemas o tipificación asertiva
+app.get('/api/documents', (req, res) => {
+  const rawRole = req.query.role;
+  // Comprobar estrictamente que el parámetro es una cadena única y no un arreglo o una estructura inyectada
+  if (typeof rawRole !== 'string') {
+    return res.status(400).json({ error: 'InvalidParameterFormatExpectedStringOnly' });
+  }
+  // Mapear estrictamente los roles válidos
+  const allowedRoles = ['USER', 'AUDITOR', 'ADMIN'];
+  if (!allowedRoles.includes(rawRole)) {
+    return res.status(400).json({ error: 'UnsupportedRoleSupplied' });
+  }
+  if (rawRole === 'ADMIN') {
+    if (!req.user || req.user.role !== 'ADMIN') {
+      return res.status(403).json({ error: 'AccessDeniedInsufficientPrivileges' });
+    }
+    return res.json({ sensitiveData: 'admin-level-documents' });
+  }
+  return res.json({ sensitiveData: 'regular-documents' });
+});
+🛑 PA-07-04-1278 — Inyección de Atributos Organizacionales en Cargas Masivas de Archivos CSV/XML
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Los analizadores de datos encargados de procesar importaciones masivas (por ejemplo, cargas de facturación o listas de empleados) a menudo omiten verificar que el identificador de organización o inquilino (tenant_id / organization_id) especificado dentro del contenido del archivo CSV o XML pertenece al mismo usuario que ejecuta la acción, facilitando la inserción de registros en base de datos de terceros.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Confía plenamente en los IDs de inquilinos definidos línea por línea en el archivo CSV subido
+import csvParser from 'csv-parser';
+import fs from 'fs';
+app.post('/api/billing/import', ensureAuthenticated, (req, res) => {
+  fs.createReadStream(req.file.path)
+    .pipe(csvParser())
+    .on('data', async (row) => {
+      // Inserta directamente el registro usando el organization_id del propio archivo (inyectable)
+      await prisma.billingItem.create({
+        data: {
+          description: row.description,
+          amount: parseFloat(row.amount),
+          organizationId: parseInt(row.organization_id, 10) // Fuga de control de acceso multitenant
+        }
+      });
+    });
+  return res.json({ success: true });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Anulación y sobrescritura de atributos organizacionales en base a la sesión inmutable del usuario
+import csvParser from 'csv-parser';
+import fs from 'fs';
+app.post('/api/billing/import', ensureAuthenticated, async (req, res) => {
+  const userOrgId = req.user.organizationId; // Atributo seguro tomado directamente del JWT verificado
+  const filePath = req.file.path;
+  const recordsToInsert: any[] = [];
+  // Leer y acumular registros sanitizados en memoria para su inserción atómica segura
+  fs.createReadStream(filePath)
+    .pipe(csvParser())
+    .on('data', (row) => {
+      recordsToInsert.push({
+        description: row.description,
+        amount: parseFloat(row.amount),
+        organizationId: userOrgId // Forzar explícitamente el tenant de sesión, descartando cualquier valor inyectado
+      });
+    })
+    .on('end', async () => {
+      // Inserción por lotes segura
+      await prisma.billingItem.createMany({
+        data: recordsToInsert
+      });
+      // Limpiar archivo temporal de forma segura de disco
+      fs.unlinkSync(filePath);
+      return res.json({ success: true, count: recordsToInsert.length });
+    });
+});
+🛑 PA-07-04-1279 — Falta de Sincronización y Validación de Suspensión en Conexiones WebSockets Activas
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Establecer un túnel dúplex mediante protocolos WebSocket o Server-Sent Events (SSE) autenticando únicamente al momento del apretón de manos inicial (Handshake) permite que, tras la suspensión del usuario o un cambio drástico en sus privilegios de acceso, la conexión bidireccional permanezca abierta indefinidamente, continuando la exfiltración o inyección de eventos en tiempo real.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Conexión WS persistente que no realiza validaciones periódicas de estado de cuenta
+import { WebSocketServer } from 'ws';
+const wss = new WebSocketServer({ port: 8080 });
+wss.on('connection', (ws, req) => {
+  const token = req.url ? new URL(req.url, 'http://localhost').searchParams.get('token') : null;
+  const user = verifyToken(token); // Solo se evalúa al establecer la conexión inicial
+  ws.on('message', async (message) => {
+    // Procesa comandos y envía actualizaciones en tiempo real sin comprobar si el usuario fue suspendido posteriormente
+    ws.send(JSON.stringify({ data: 'real-time-sensitive-stream' }));
+  });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación periódica del token y estado de privilegios del usuario en el socket
+import { WebSocketServer } from 'ws';
+import { redisClient } from '../../config/redis';
+const wss = new WebSocketServer({ port: 8080 });
+wss.on('connection', (ws, req) => {
+  const token = req.url ? new URL(req.url, 'http://localhost').searchParams.get('token') : null;
+  let user = verifyToken(token);
+  if (!user) {
+    ws.close(4001, 'UnauthorizedInitialHandshake');
+    return;
+  }
+  // Intervalo de latido y validación periódica activa de estado de cuenta cada 30 segundos
+  const stateCheckInterval = setInterval(async () => {
+    // 1. Validar si el token fue revocado en la lista de denegación central en Redis
+    const isRevoked = await redisClient.get(`token_blocklist:${token}`);
+    // 2. Comprobar si la cuenta de usuario fue bloqueada o modificada en BD
+    const dbUser = await prisma.user.findUnique({ where: { id: user.id } });
+    if (isRevoked || !dbUser || dbUser.isSuspended) {
+      ws.send(JSON.stringify({ error: 'SessionRevokedOrAccountSuspendedClosingConnection' }));
+      ws.close(4002, 'AuthorizationStatusChanged');
+      clearInterval(stateCheckInterval);
+    }
+  }, 30000);
+  ws.on('message', async (message) => {
+    // Lógica segura de procesamiento de mensajes en tiempo real
+  });
+  ws.on('close', () => {
+    clearInterval(stateCheckInterval);
+  });
+});
+🛑 PA-07-04-1280 — Bypass de Control de Acceso por "Method Spoofing" en Controladores REST
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Muchos frameworks web admiten cabeceras para sobrescribir métodos HTTP, como X-HTTP-Method-Override, con el fin de emular verbos REST en entornos restringidos. Si las reglas de seguridad basadas en roles analizan los privilegios del cliente basándose únicamente en el método nativo (ej. GET), pero el motor de la aplicación web procesa el comando aplicando el método sobrescrito (DELETE), un atacante puede ejecutar operaciones destructivas sin los permisos requeridos.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: El filtro de control de acceso de roles asume que GET es inofensivo y no valida privilegios de escritura,
+// pero permite la sobrescritura de método a través de cabeceras de control HTTP
+app.use((req, res, next) => {
+  if (req.method === 'GET') {
+    return next(); // Los usuarios normales pueden pasar todas las consultas GET
+  }
+  // Reglas de restricción para DELETE/PUT/POST
+  ensureAdminRole(req, res, next);
+});
+// El ruteador procesa la acción destructiva si X-HTTP-Method-Override tiene valor 'DELETE'
+app.get('/api/users/delete', (req, res) => {
+  // Acción de borrado ejecutada debido al método Spoofing permitido por middleware laxo
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Deshabilitar la sobrescritura de verbos HTTP o sanitizar las cabeceras de sobreescritura antes del enrutamiento
+import express from 'express';
+const app = express();
+// Middleware centralizado para anular cabeceras de sobrescritura de métodos HTTP no deseadas
+app.use((req, res, next) => {
+  const overrides = [
+    'x-http-method-override',
+    'x-http-method',
+    'x-method-override'
+  ];
+  // Descartar cabeceras sospechosas para forzar que el backend procese únicamente los verbos nativos de conexión
+  for (const header of overrides) {
+    if (req.headers[header]) {
+      delete req.headers[header];
+    }
+  }
+  next();
+});
+// Validación de control de acceso basada en endpoints explícitos, no simplemente analizando verbos de forma genérica
+app.delete('/api/users/:id', ensureAdminRole, async (req, res) => {
+  // Borrado de recurso protegido de manera segura
+  await prisma.user.delete({ where: { id: req.params.id } });
+  return res.json({ success: true });
+});

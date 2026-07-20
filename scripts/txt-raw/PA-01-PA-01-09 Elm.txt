@@ -1,0 +1,679 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 1: COMPLEJIDAD ALGORÍTMICA Y ANÁLISIS DE FLUJO DE CONTROL
+Subdominio 1.9: Desbordamiento de Pilas de Recursión, Inversión de Dependencias en Flujos Lógicos y Control de Grafos Circulares (Puntos 161 a 180)
+Contexto y Detalle Técnico General del Subdominio
+Este subdominio se enfoca en la estabilidad estructural de los runtimes ante algoritmos que procesan estructuras jerárquicas complejas o grafos de dependencias. El análisis se centra en erradicar fallas fatales de agotamiento de la pila física de llamadas (Call Stack Exhaustion o StackOverflowError) reemplazando la recursión lineal por la optimización de recursión de cola (Tail-Call Optimization - TCO) o mediante la vectorización iterativa basada en montículos lógicos (Heap-allocated Stacks). Asimismo, se audita la presencia de referencias circulares no controladas y acoplamientos rígidos en el flujo de control que violan el principio de inversión de dependencias. Al no parametrizar o interrumpir de forma determinista la resolución de grafos de llamadas, un sistema de alta concurrencia puede quedar atrapado en bucles infinitos de consumo de CPU o colapsar abruptamente, impidiendo que los mecanismos de resiliencia del software intercepten la anomalía.
+PA-01-03-161: Agotamiento de la Pila de Llamadas por Recursión Lineal en Estructuras de Árbol Profundas
+Severidad: Alta
+Mapeo CWE: CWE-674 (Uncontrolled Recursion)
+Métricas Operacionales: Caída inmediata del hilo de ejecución por StackOverflowError al procesar nodos jerárquicos que excedan el límite físico de marcos de la pila de la JVM/V8 (típicamente entre 10,000 y 15,000 frames).
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+public class CategoryTreeProcessor {
+    public int calculateTotalStockVulnerable(Node node) {
+        // MAL: Recursión lineal pura. Cada llamada secundaria duplica el marco en la pila de ejecución,
+        // acumulando variables locales por cada nivel de profundidad de forma insegura.
+        int total = node.stock;
+        for (Node child : node.children) {
+            total += calculateTotalStockVulnerable(child);
+        }
+        return total;
+    }
+}
+class Node { int stock; java.util.List<Node> children; }
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+import java.util.Deque;
+import java.util.ArrayDeque;
+public class CategoryTreeProcessor {
+    public int calculateTotalStockOptimized(Node root) {
+        if (root == null) return 0;
+        int totalStock = 0;
+        // BIEN: Transformación a un enfoque iterativo utilizando una estructura Stack (Deque) 
+        // alojada en el Heap de memoria, eliminando el riesgo de desbordar la pila física del hilo.
+        Deque<Node> stack = new ArrayDeque<>();
+        stack.push(root);
+        while (!stack.isEmpty()) {
+            Node current = stack.pop();
+            totalStock += current.stock;
+            if (current.children != null) {
+                for (Node child : current.children) {
+                    if (child != null) stack.push(child);
+                }
+            }
+        }
+        return totalStock;
+    }
+}
+PA-01-03-162: Ausencia de Tail-Call Optimization (TCO) en Runtimes Sin Soporte Nativo
+Severidad: Media
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Consumo lineal creciente de memoria de la pila (O(N)) en entornos como Node.js/Python que carecen de optimizaciones obligatorias de descompresión de marcos de cola.
+Código Vulnerable (Python)
+Python
+# MAL: Python no implementa Tail-Call Optimization. Aunque la llamada recursiva esté al final,
+# acumula marcos en la pila y colapsará al superar el límite de sys.getrecursionlimit().
+def sum_series_vulnerable(n, accumulator=0):
+    if n == 0:
+        return accumulator
+    return sum_series_vulnerable(n - 1, accumulator + n)
+Código Optimizado (Python)
+Python
+# BIEN: Reescritura mediante un bucle iterativo 'while' plano de complejidad espacial O(1).
+# Garantiza que el uso de memoria permanezca constante independientemente de la escala del input.
+def sum_series_optimized(n):
+    accumulator = 0
+    while n > 0:
+        accumulator += n
+        n -= 1
+    return accumulator
+PA-01-03-163: Ciclos Circulares Infinitos en la Resolución Dinámica de Grafos de Dependencia
+Severidad: Crítica
+Mapeo CWE: CWE-835 (Loop with Unreachable Exit Condition)
+Métricas Operacionales: Bloqueo permanente del hilo de CPU al 100% debido a la falta de marcas de visitado en la evaluación de dependencias cruzadas (ej. módulos A -> B -> A).
+Código Vulnerable (TypeScript)
+TypeScript
+interface Component { id: string; dependencies: Component[]; }
+// MAL: Si existen dependencias circulares en el grafo, la función entra en un bucle infinito
+// de llamadas recursivas hasta colapsar el motor V8 de forma abrupta.
+function resolveExecutionOrderVulnerable(comp: Component): void {
+    console.log(`Procesando: ${comp.id}`);
+    comp.dependencies.forEach(dep => resolveExecutionOrderVulnerable(dep));
+}
+Código Optimizado (TypeScript)
+TypeScript
+interface Component { id: string; dependencies: Component[]; }
+// BIEN: Implementación de un algoritmo de detección de ciclos utilizando un conjunto (Set) 
+// de rastreo de nodos visitados en la rama actual (Rastreo de Grafo Dirigido Acíclico).
+function resolveExecutionOrderOptimized(
+    comp: Component, 
+    visited: Set<string> = new Set(), 
+    resolved: Set<string> = new Set()
+): void {
+    if (visited.has(comp.id)) {
+        throw new Error(`CRÍTICO: Dependencia circular detectada en el componente [${comp.id}]. Deteniendo flujo.`);
+    }
+    if (!resolved.has(comp.id)) {
+        visited.add(comp.id);
+        if (Array.isArray(comp.dependencies)) {
+            for (const dep of comp.dependencies) {
+                resolveExecutionOrderOptimized(dep, visited, resolved);
+            }
+        }
+        visited.delete(comp.id);
+        resolved.add(comp.id);
+        console.log(`Componente verificado con éxito: ${comp.id}`);
+    }
+}
+PA-01-03-164: Fugas de Memoria por Serialización de Grafos de Objetos Bidireccionales
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Falla por falta de memoria (OOM) o excepciones por recursión cíclica al intentar convertir a texto JSON estructuras de datos con relaciones bidireccionales rígidas de persistencia (ORM).
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: El intento de serializar objetos con referencias circulares explícitas (parent-child)
+// provoca un fallo nativo inmediato por recursión de formato de JSON.stringify.
+function serializeNetworkGraphVulnerable() {
+    const parent = { id: "P-101", children: [] };
+    const child = { id: "C-202", parentRef: parent };
+    parent.children.push(child);
+    return JSON.stringify(parent); 
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Uso de funciones de reemplazo (replacer) con un set de exclusión dinámica
+// o rompiendo manualmente el enlace bidireccional pesado antes del volcado del payload.
+function serializeNetworkGraphOptimized() {
+    const parent = { id: "P-101", children: [] };
+    const child = { id: "C-202", parentRef: parent };
+    parent.children.push(child);
+    const seen = new WeakSet();
+    return JSON.stringify(parent, (key, value) => {
+        if (typeof value === "object" && value !== null) {
+            if (seen.has(value)) {
+                // BIEN: Omitir la referencia circular devolviendo un token o ID plano resumido
+                return value.id ? value.id : "[CircularReference]";
+            }
+            seen.add(value);
+        }
+        return value;
+    });
+}
+PA-01-03-165: Violación de la Inversión de Dependencias en Fábricas Dinámicas de Flujo de Control
+Severidad: Media
+Mapeo CWE: CWE-1122 (Excessive Complexity)
+Métricas Operacionales: Imposibilidad de mockear canales de comunicación en pruebas automatizadas y acoplamiento severo que obliga a re-compilar el núcleo ante cambios periféricos.
+Código Vulnerable (C#)
+C#
+public class OrderProcessorVulnerable {
+    // MAL: La clase de alto nivel instancia directamente clases de infraestructura física (SqlLogger),
+    // controlando rígidamente el flujo y bloqueando la extensibilidad de la arquitectura del software.
+    private SqlLogger _logger = new SqlLogger();
+    public void Process(string orderId) {
+        _logger.WriteLog($"Procesando orden {orderId}");
+        // Ejecución...
+    }
+}
+public class SqlLogger { public void WriteLog(string msg) {} }
+Código Optimizado (C#)
+C#
+// BIEN: Abstracción mediante un contrato explícito (Interfaz) siguiendo SOLID
+public interface ILoggerService {
+    void WriteLog(string msg);
+}
+public class OrderProcessorOptimized {
+    private readonly ILoggerService _logger;
+    // BIEN: Inversión de control vía Constructor Injection. La clase depende exclusivamente
+    // de una abstracción pura de alto nivel, permitiendo intercambiar el motor de logs sin alterar el código.
+    public OrderProcessorOptimized(ILoggerService logger) {
+        _logger = logger ?? throw new ArgumentNullException(nameof(logger));
+    }
+    public void Process(string orderId) {
+        _logger.WriteLog($"Procesando orden sanitizada: {orderId}");
+    }
+}
+PA-01-03-166: Desbordamiento del Call Stack en Deserializadores de Payloads Anidados No Homologados
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Bloqueo de hilos de fondo por denegación de servicio (DoS) al recibir archivos estructurados (XML, JSON) con niveles de anidación artificialmente profundos.
+Código Vulnerable (Go)
+Go
+package main
+import "encoding/json"
+type RecursivePayload struct {
+Data string            `json:"data"`
+Next *RecursivePayload `json:"next"`
+}
+// MAL: El parseo por defecto procesará recursivamente la estructura de punteros. 
+// Un JSON malicioso con 50,000 objetos anidados agotará la memoria de la pila del Goroutine.
+func ParsePayloadVulnerable(rawData []byte) (*RecursivePayload, error) {
+var payload RecursivePayload
+err := json.Unmarshal(rawData, &payload)
+return &payload, err
+}
+Código Optimizado (Go)
+Go
+package main
+import (
+"bytes"
+"encoding/json"
+"fmt"
+)
+// BIEN: Implementación de una cláusula de control que valida de forma predictiva 
+// la profundidad del texto del payload mediante un decoder por tokens antes de alocar estructuras de datos.
+func ParsePayloadOptimized(rawData []byte) error {
+decoder := json.NewDecoder(bytes.NewReader(rawData))
+depth := 0
+const maxDepth = 100 // Límite estricto de seguridad arquitectónica
+for {
+t, err := decoder.Token()
+if err != nil {
+break
+}
+switch delim := t.(type) {
+case json.Delim:
+if delim == '{' || delim == '[' {
+depth++
+if depth > maxDepth {
+return fmt.Errorf("crítico: exceso de anidación detectado en el payload")
+}
+} else if delim == '}' || delim == ']' {
+depth--
+}
+}
+}
+return nil
+}
+PA-01-03-167: Pérdida de Control de Excepciones por Trampas de Captura en Funciones Mutuamente Recursivas
+Severidad: Alta
+Mapeo CWE: CWE-248 (Uncaught Exception)
+Métricas Operacionales: Ocultamiento estructural de errores lógicos o fallos de hardware intermedios al rebotar indefinidamente el control entre dos subrutinas asíncronas.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: El rebote mutuo de funciones asíncronas sin control de profundidad ni banderas 
+// rompe la traza del depurador y enmascara problemas reales del canal de persistencia.
+async function stepAVulnerable(ctx) {
+    if (ctx.isValid) return stepBVulnerable(ctx);
+}
+async function stepBVulnerable(ctx) {
+    return stepAVulnerable(ctx); 
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Introducción de un contador jerárquico inyectado para limitar de forma determinista 
+// la cantidad de rebotes operacionales posibles entre contextos cooperativos.
+const MAX_MUTUAL_STEPS = 5;
+async function stepAOptimized(ctx, depth = 0) {
+    if (depth > MAX_MUTUAL_STEPS) {
+        throw new RangeError("Límite de orquestación cruzada excedido: posible bucle cíclico");
+    }
+    if (ctx.isValid) {
+        return stepBOptimized(ctx, depth + 1);
+    }
+}
+async function stepBOptimized(ctx, depth) {
+    return stepAOptimized(ctx, depth);
+}
+PA-01-03-168: Bloqueos de Recursos Críticos por Falta de Desenrollado Seguro en Retornos Recursivos
+Severidad: Alta
+Mapeo CWE: CWE-675 (Duplicate Release of Resource)
+Métricas Operacionales: Retención indefinida de conexiones a bases de datos o candados de mutación excluyente (Mutex) si un paso interno recursivo lanza una excepción imprevista.
+Código Vulnerable (C++)
+C++
+#include <mutex>
+std::mutex resourceMutex;
+// MAL: Si se genera una falla intermedia en una iteración profunda, el flujo se interrumpe
+// y la instrucción de desbloqueo (resourceMutex.unlock) al final de la función jamás se ejecuta.
+void processNodeVulnerable(int depth) {
+    resourceMutex.lock();
+    if (depth > 100) {
+        throw std::runtime_error("Fallo estructural");
+    }
+    if (depth > 0) {
+        processNodeVulnerable(depth - 1);
+    }
+    resourceMutex.unlock();
+}
+Código Optimizado (C++)
+C++
+#include <mutex>
+#include <stdexcept>
+std::mutex resourceMutex;
+void processNodeOptimized(int depth) {
+    // BIEN: Uso del patrón RAII (std::lock_guard). Garantiza el desbloqueo automático
+    // del Mutex al salir del ámbito de la función por desestatificación (Stack Unwinding),
+    // previniendo de forma absoluta bloqueos permanentes ante excepciones.
+    std::lock_guard<std::mutex> lock(resourceMutex);
+    if (depth > 100) {
+        throw std::runtime_error("Fallo estructural controlado");
+    }
+    if (depth > 0) {
+        processNodeOptimized(depth - 1);
+    }
+}
+PA-01-03-169: Ruptura de Grafos de Objetos por Clonación Profunda (Deep Copy) de Referencias Circulares
+Severidad: Media
+Mapeo CWE: CWE-755 (Improper Handling of Exceptional Conditions)
+Métricas Operacionales: Abortos imprevistos de peticiones API por fallas internas en librerías de clonación rudimentarias al encontrarse con ciclos infinitos de punteros en memoria.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El uso de clonadores planos recursivos o trucos como JSON.parse(JSON.stringify)
+// arroja errores fatales de ejecución si la entidad de negocio posee punteros cíclicos.
+function duplicateRegistryVulnerable(obj: any): any {
+    return JSON.parse(JSON.stringify(obj));
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Uso de utilidades con mapas de memoria para rastrear y preservar la identidad física 
+// de los objetos ya clonados, soportando grafos de control arbitrariamente complejos.
+function duplicateRegistryOptimized(obj: any, cache = new Map()): any {
+    if (obj === null || typeof obj !== "object") {
+        return obj;
+    }
+    if (cache.has(obj)) {
+        return cache.get(obj); // BIEN: Retorna la instancia ya clonada para romper el ciclo
+    }
+    const copy = Array.isArray(obj) ? [] : Object.create(Object.getPrototypeOf(obj));
+    cache.set(obj, copy);
+    for (const key of Object.keys(obj)) {
+        copy[key] = duplicateRegistryOptimized(obj[key], cache);
+    }
+    return copy;
+}
+PA-01-03-170: Pérdida de Eficiencia Computacional por Evaluación Redundante de Subproblemas (No-Memoización)
+Severidad: Media
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Degradación de la complejidad temporal de O(N) a exponencial O(2N) por calcular repetidamente las mismas ramas de control lógico en algoritmos recursivos divididos.
+Código Vulnerable (Python)
+Python
+# MAL: Algoritmo de cálculo de secuencias/módulos con superposición de subproblemas.
+# Genera un árbol de llamadas idénticas redundante que devora ciclos de CPU.
+def calculateMetricsValueVulnerable(n):
+    if n <= 1:
+        return n
+    return calculateMetricsValueVulnerable(n - 1) + calculateMetricsValueVulnerable(n - 2)
+Código Optimizado (Python)
+Python
+# BIEN: Aplicación del patrón de programación dinámica mediante almacenamiento en caché local
+# (Memoization) o transformación iterativa directa, reduciendo drásticamente la complejidad a O(N).
+from functools import lru_cache
+@lru_cache(maxsize=128)
+def calculateMetricsValueOptimized(n):
+    if n <= 1:
+        return n
+    return calculateMetricsValueOptimized(n - 1) + calculateMetricsValueOptimized(n - 2)
+PA-01-03-171: Acoplamiento Rígido por Instanciación In-line en Enrutadores Lógicos de Backend
+Severidad: Media
+Mapeo CWE: CWE-1122 (Excessive Complexity)
+Métricas Operacionales: Imposibilidad de aislar capas durante mantenimientos calientes en arquitecturas distribuidas debido a la creación explícita de dependencias locales no abstractas.
+Código Vulnerable (JavaScript)
+JavaScript
+const PaymentProcessor = require("./PaymentProcessor");
+// MAL: El controlador web acopla de forma inflexible su ciclo de vida al requerir 
+// e instanciar directamente el módulo físico, impidiendo la inyección de stubs en testing.
+class OrderController {
+    async handleCreate(req, res) {
+        const processor = new PaymentProcessor(); 
+        await processor.charge(req.body.amount);
+        res.status(200).send("OK");
+    }
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Desacoplamiento estructural. El controlador recibe el motor de pagos ya inicializado
+// por el contenedor de inversión de control (IoC Container) global del framework.
+class OrderController {
+    constructor(paymentProcessor) {
+        this.paymentProcessor = paymentProcessor;
+    }
+    async handleCreate(req, res) {
+        if (!this.paymentProcessor) {
+            return res.status(500).send("Servicio de transacciones no disponible");
+        }
+        await this.paymentProcessor.charge(req.body.amount);
+        res.status(200).send("Transacción procesada correctamente");
+    }
+}
+PA-01-03-172: Desbordamiento de Memoria del Pila por Retención de Variables en Closures Recursivos
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Retención prolongada de grandes arrays u objetos de contexto en memoria intermedia de clausuras asíncronas que se llaman recursivamente en bucles infinitos.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: La función interna retiene acceso al buffer gigante del ámbito padre por clausura (closure).
+// Como la llamada recursiva no libera el ámbito previo, la memoria del Heap se satura rápidamente.
+function processLargeStreamVulnerable(rawData: Buffer) {
+    const hugeContextBuffer = rawData; 
+    function runNextChunk(index: number): void {
+        if (index >= hugeContextBuffer.length) return;
+        // Operaciones analíticas...
+        runNextChunk(index + 1);
+    }
+    runNextChunk(0);
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Romper la dependencia léxica aplanando la función o extrayendo el buffer grande 
+// como un parámetro por valor indexado puro, permitiendo que el recolector de basura actúe libremente.
+function runNextChunkOptimized(index: number, bufferRef: Buffer): void {
+    // Enfoque puramente plano iterativo para evitar acumulación de scopes lógicos anidados
+    while (index < bufferRef.length) {
+        // Procesar bufferRef[index] de forma segura sin capturas léxicas colaterales
+        index++;
+    }
+}
+function processLargeStreamOptimized(rawData: Buffer) {
+    if (!rawData || rawData.length === 0) return;
+    runNextChunkOptimized(0, rawData);
+}
+PA-01-03-173: Incompatibilidad de Tipos por Desviación Lógica en Clases Base Heredadas Dinámicamente
+Severidad: Baja
+Mapeo CWE: CWE-697 (Incorrect Comparison)
+Métricas Operacionales: Errores sutiles de conversión en tiempo de ejecución al violar el Principio de Sustitución de Liskov, forzando comportamientos anómalos en los métodos extendidos.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+class BasicRectangle {
+    protected int width, height;
+    public void setWidth(int w) { this.width = w; }
+    public void setHeight(int h) { this.height = h; }
+    public int getArea() { return this.width * this.height; }
+}
+// MAL: Square altera radicalmente las reglas lógicas de la clase base. 
+// Si un método del sistema asume un comportamiento general de Rectangle, fallará matemáticamente.
+class SquareVulnerable extends BasicRectangle {
+    @Override
+    public void setWidth(int w) { this.width = w; this.height = w; }
+    @Override
+    public void setHeight(int h) { this.width = h; this.height = h; }
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+// BIEN: Abstraer mediante una interfaz común basada únicamente en firmas inmutables de salida, 
+// forzando a que cada estructura defina sus invariantes internos sin romper contratos base.
+interface Shape {
+    int getArea();
+}
+class Rectangle implements Shape {
+    private final int width, height;
+    public Rectangle(int width, int height) { this.width = width; this.height = height; }
+    @Override public int getArea() { return width * height; }
+}
+class Square implements Shape {
+    private final int side;
+    public Square(int side) { this.side = side; }
+    @Override public int getArea() { return side * side; }
+}
+PA-01-03-174: Abuso de Recursión en Operaciones I/O de Red Con Concurrencia Descontrolada
+Severidad: Crítica
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Saturación inmediata de la tabla de descriptores de archivos del sistema operativo por disparar miles de llamadas de red paralelas simultáneas sin control de concurrencia.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: Lanzar consultas HTTP recursivas paralelas sin un limitador o cola de descarga.
+// Provoca fallos por Socket Exhaustion y eleva de forma crítica la latencia del clúster.
+async function fetchBatchDataVulnerable(urls) {
+    if (urls.length === 0) return [];
+    const currentUrl = urls.pop();
+    // Dispara la llamada en paralelo sin esperar a que el pool central dosifique las conexiones
+    const rest = fetchBatchDataVulnerable(urls); 
+    const data = await fetch(currentUrl);
+    return [data, ...await rest];
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Uso de un enfoque iterativo estructurado segmentado en lotes (Batches) 
+// con control explícito de promesas concurrentes mediante Promise.all y límites físicos.
+async function fetchBatchDataOptimized(urls, batchSize = 5) {
+    const results = [];
+    // Clonar el array de entrada para evitar mutaciones laterales destructivas
+    const queue = [...urls]; 
+    while (queue.length > 0) {
+        const batch = queue.splice(0, batchSize);
+        const batchPromises = batch.map(url => fetch(url).catch(err => ({ error: err.message })));
+        const batchResults = await Promise.all(batchPromises);
+        results.push(...batchResults);
+    }
+    return results;
+}
+PA-01-03-175: Dependencias Cíclicas en Inyectores de Dependencias sin Mecanismos de Lazy Loading
+Severidad: Alta
+Mapeo CWE: CWE-835 (Loop with Unreachable Exit Condition)
+Métricas Operacionales: Incapacidad de arrancar o inicializar contenedores de aplicaciones web (Spring, NestJS, .NET Core) lanzando excepciones críticas de inicialización circular en frío.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: Dos servicios dependientes mutuamente en sus constructores bloquean de forma lineal
+// la capacidad de resolución estática de dependencias del inyector del framework.
+class ServiceA {
+    constructor(private serviceB: ServiceB) {}
+}
+class ServiceB {
+    constructor(private serviceA: ServiceA) {}
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Uso de proxies dinámicos, inyección basada en propiedades tardías o decoradores 
+// explícitos de resolución perezosa (Lazy Loading / forwardRef) proporcionados por el core.
+class ServiceA {
+    private serviceBInstance?: ServiceB;
+    // El inyector resuelve el objeto de forma tardía bajo demanda en lugar de requerirlo en el constructor
+    setServiceB(serviceB: ServiceB) {
+        this.serviceBInstance = serviceB;
+    }
+}
+class ServiceB {
+    constructor(private serviceA: ServiceA) {}
+}
+PA-01-03-176: Mutación de Estado Global en Funciones Recursivas Multi-hilo (Race Conditions en Stacks)
+Severidad: Crítica
+Mapeo CWE: CWE-362 (Concurrent Execution using Shared Resource with Improper Synchronization)
+Métricas Operacionales: Corrupción de datos y discrepancias de cálculo en variables compartidas al ser accedidas por hilos concurrentes que ejecutan ramificaciones recursivas asíncronas.
+Código Vulnerable (Python)
+Python
+shared_counter = 0
+# MAL: Modificar una variable mutable global compartida dentro de pasos de ramificación recursivos 
+# concurrentes sin usar primitivas de exclusión mutua genera condiciones de carrera severas.
+def count_nodes_vulnerable(node):
+    global shared_counter
+    if node is None: return
+    shared_counter += 1
+    count_nodes_vulnerable(node.left)
+    count_nodes_vulnerable(node.right)
+Código Optimizado (Python)
+Python
+# BIEN: Eliminar el uso de variables globales compartidas. El conteo se propaga y consolida 
+# a través del retorno inmutable de la pila de llamadas de forma funcional, aislada y segura.
+def count_nodes_optimized(node):
+    if node is None:
+        return 0
+    # Cada sub-rama calcula su alcance local de forma pura y aislada sin efectos de borde colaterales
+    return 1 + count_nodes_optimized(node.left) + count_nodes_optimized(node.right)
+PA-01-03-177: Descontrol de Flujo por Captura Genérica de Erreurs de Runtimes en Motores de Reglas Cíclicos
+Severidad: Alta
+Mapeo CWE: CWE-391 (Unchecked Error Condition)
+Métricas Operacionales: Consumo infinito de CPU y enmascaramiento de fallos fatales de hardware al interceptar un StackOverflowError e intentar reintentar la operación de forma persistente.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+public class RuleEngineVulnerable {
+    public void executeChainVulnerable() {
+        try {
+            triggerRecursiveRule();
+        } catch (Throwable t) {
+            // MAL: Capturar 'Throwable' intercepta desbordamientos físicos de la JVM (StackOverflowError).
+            // Intentar reintentar la lógica inmediatamente condena al hilo a un bucle destructivo.
+            executeChainVulnerable(); 
+        }
+    }
+    private void triggerRecursiveRule() { triggerRecursiveRule(); }
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+public class RuleEngineOptimized {
+    private int recursionGuardCounter = 0;
+    private static final int MAX_SAFE_DEPTH = 50;
+    public void executeChainOptimized() {
+        // BIEN: Cláusula de guarda determinista explícita basada en contadores lógicos independientes,
+        // interceptando de forma preventiva antes de depender del colapso físico de la pila del sistema.
+        if (recursionGuardCounter > MAX_SAFE_DEPTH) {
+            throw new IllegalStateException("Cancelación preventiva: profundidad máxima permitida alcanzada.");
+        }
+        try {
+            recursionGuardCounter++;
+            triggerControlledRule();
+        } finally {
+            // Asegurar la limpieza y restauración del contador al desestatificar los marcos
+            recursionGuardCounter--;
+        }
+    }
+    private void triggerControlledRule() {}
+}
+PA-01-03-178: Fugas de Descriptores de Ficheros en Recorridos de Directorio Recursivos
+Severidad: Alta
+Mapeo CWE: CWE-775 (Missing Release of File Descriptor after Effective Lifetime)
+Métricas Operacionales: Caída de servidores de almacenamiento por agotamiento de descriptores de archivos (Too many open files) al omitir la liberación inmediata en sub-ramas recursivas de escaneo.
+Código Vulnerable (Go)
+Go
+package main
+import "os"
+// MAL: Abrir subdirectorios recursivamente delegando el cierre al defer interno de la función.
+// Si el árbol es profundo, miles de descriptores permanecerán abiertos simultáneamente en la pila.
+func ScanDirectoryVulnerable(path string) {
+dir, err := os.Open(path)
+if err != nil { return }
+defer dir.Close() // Error: El defer solo se ejecuta al salir por completo de la función, no por ciclo
+files, _ := dir.Readdir(-1)
+for _, file := range files {
+if file.IsDir() { ScanDirectoryVulnerable(path + "/" + file.Name()) }
+}
+}
+Código Optimizado (Go)
+Go
+package main
+import "os"
+// BIEN: Control estricto del ciclo de vida del recurso utilizando funciones anónimas aisladas 
+// para forzar el cierre inmediato del descriptor en cada nivel de recorrido de forma atómica.
+func ScanDirectoryOptimized(path string) {
+files, err := readDirContents(path)
+if err != nil { return }
+for _, file := range files {
+if file.IsDir() {
+ScanDirectoryOptimized(path + "/" + file.Name())
+}
+}
+}
+func readDirContents(path string) ([]os.FileInfo, error) {
+dir, err := os.Open(path)
+if err != nil { return nil, err }
+defer dir.Close() // BIEN: Se libera de forma inmediata al finalizar esta sub-rutina de lectura
+return dir.Readdir(-1)
+}
+PA-01-03-179: Incompatibilidad Arquitectónica por Acoplamiento de Controladores API a Modelos Concretos de ORM
+Severidad: Media
+Mapeo CWE: CWE-1122 (Excessive Complexity)
+Métricas Operacionales: Multiplicación del impacto técnico de refactorización al cambiar esquemas de persistencia física, obligando a reescribir por completo la capa de lógica de transporte HTTP.
+Código Vulnerable (TypeScript/Sequelize)
+TypeScript
+import { UserSequelizeModel } from "./UserSequelizeModel";
+// MAL: El controlador web depende explícitamente de los métodos crudos estáticos de Sequelize,
+// violando la separación de responsabilidades y la inversión de dependencias arquitectónica.
+export class UserControllerVulnerable {
+    async getUser(req: any, res: any) {
+        const user = await UserSequelizeModel.findByPk(req.params.id);
+        res.json(user);
+    }
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Definición de un contrato de persistencia inmutable independiente del framework ORM elegido
+interface IUserRepository {
+    findById(id: string): Promise<any>;
+}
+export class UserControllerOptimized {
+    // El controlador consume una abstracción. El motor (Sequelize, Prisma, etc.) se inyecta por fuera
+    constructor(private userRepository: IUserRepository) {}
+    async getUser(req: any, res: any) {
+        try {
+            const user = await this.userRepository.findById(req.params.id);
+            if (!user) return res.status(404).json({ error: "Usuario no localizado" });
+            res.json(user);
+        } catch (error) {
+            res.status(500).json({ error: "Fallo operativo interno" });
+        }
+    }
+}
+PA-01-03-180: Desbordamiento del Búfer de Pila por Alocación Estática Dinámica (alloca) en C/C++
+Severidad: Alta
+Mapeo CWE: CWE-121 (Stack-based Buffer Overflow)
+Métricas Operacionales: Corrupción física del espacio de memoria del proceso y vulnerabilidades críticas de ejecución de código arbitrario al alocar memoria en la pila basándose en inputs dinámicos del usuario.
+Código Vulnerable (C++)
+C++
+#include <cstdlib>
+// MAL: El uso de 'alloca' reserva memoria dinámicamente directamente dentro del marco de la pila.
+// Si un atacante altera 'inputSize' pasando un valor masivo, corromperá instantáneamente los punteros del Stack.
+void processRawBufferVulnerable(size_t inputSize) {
+    char* dynamicStackBuffer = (char*)alloca(inputSize);
+    // Operaciones en memoria...
+}
+Código Optimizado (C++)
+C++
+#include <vector>
+#include <stdexcept>
+void processRawBufferOptimized(size_t inputSize) {
+    const size_t MAX_SAFE_STACK_ALLOC = 4096; // 4KB Límite preventivo estructural
+    if (inputSize <= MAX_SAFE_STACK_ALLOC) {
+        // BIEN: Alocación segura y predecible en pila de tamaño fijo acotado
+        char fixedStackBuffer[MAX_SAFE_STACK_ALLOC];
+        // Procesar de forma segura...
+    } else {
+        // BIEN: Si el tamaño requerido es grande o indeterminado, se desvía obligatoriamente 
+        // la alocación hacia el Heap mediante contenedores estándar seguros (std::vector).
+        std::vector<char> heapBuffer(inputSize);
+        // Procesar de forma segura en el Heap liberando la pila de llamadas...
+    }
+}
+Quedo a la espera de sus indicaciones para continuar de manera idéntica y con la misma correlatividad estricta con el desarrollo del Subdominio 1.10 (Puntos 181 al 200) para completar de forma robusta las 20 secciones regulatorias requeridas.

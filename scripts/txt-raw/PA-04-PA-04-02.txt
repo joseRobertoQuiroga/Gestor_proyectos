@@ -1,0 +1,868 @@
+﻿Subdominio 4.2: Deserialización Insegura, Manejo de Objetos y Formatos de Intercambio de Datos (PA-04-02-621 a 640)
+Continuamos con el diseño detallado de las especificaciones técnicas del Subdominio 4.2, aplicando el estándar de calidad de producción extrema (RULE-0001). Este bloque aborda de forma exhaustiva los fallos críticos de deserialización de objetos, inyecciones en parsers XML, vulnerabilidades de formato JSON y polimorfismo inseguro en múltiples plataformas de desarrollo.
+PA-04-02-621: Deserialización Insegura de Objetos mediante Librerías Dinámicas (Node.js node-serialize / funcserialize)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Reducción del riesgo de ejecución remota de código (RCE) a nivel de sistema operativo al 0% eliminando la instanciación e invocación automática de funciones auto-ejecutables (IIFE) en payloads serializados.
+1. Contexto y Detalle Técnico
+En entornos de Node.js, librerías como node-serialize o serialize-javascript permiten serializar y deserializar objetos complejos, incluyendo funciones JavaScript. Si un atacante puede controlar el string JSON que es procesado por funciones de deserialización inseguras (como unserialize()), puede explotar la conversión de funciones anónimas y el uso de expresiones de función inmediatamente invocadas (IIFE).
+Al inyectar la sintaxis _$$ND_FUNC$$_ seguida del cuerpo de una función y los paréntesis de ejecución (), la función se ejecuta de manera síncrona en el hilo principal de Node.js durante el proceso de parsing del objeto, otorgando RCE inmediato.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir terminantemente el uso de la librería node-serialize para el procesamiento de datos provenientes de clientes.
+[ ] Asegurar que las estructuras de transporte de datos utilicen formatos planos como JSON.parse() nativo de JavaScript, que no admite la instanciación de funciones ejecutables.
+[ ] Implementar validación de esquemas (como Zod o Ajv) inmediatamente después de deserializar cualquier string para garantizar la pureza de las propiedades del objeto.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar llamadas a la función .unserialize( importada desde módulos sospechosos (node-serialize).
+Regex Fallback: /unserialize\(\s*[^)]*?req\.(?:body|query|cookies|headers)/gi
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js)
+TypeScript
+// MAL: Deserialización directa de cookies de sesión usando 'node-serialize'.
+// Un atacante puede enviar un payload con: {"rce":"_$$ND_FUNC$$_function(){require('child_process').exec('id',...)}()"}
+import serialize from 'node-serialize';
+import { Request, Response } from 'express';
+function handleSessionInsecure(req: Request, res: Response) {
+    if (req.cookies.profile) {
+        // Deserialización vulnerable a RCE
+        const userProfile = serialize.unserialize(req.cookies.profile); 
+        res.send(`Welcome back ${userProfile.username}`);
+    } else {
+        res.send('No profile cookie');
+    }
+}
+Código Optimizado (Node.js)
+TypeScript
+// BIEN: Uso exclusivo de JSON parse nativo y validación de tipos estricta con Zod.
+// Se erradica por completo la deserialización de funciones u objetos complejos.
+import { Request, Response } from 'express';
+import { z } from 'zod';
+const ProfileSchema = z.object({
+    username: z.string().min(1).max(50),
+    preferences: z.object({
+        theme: z.enum(['light', 'dark'])
+    })
+});
+function handleSessionSecure(req: Request, res: Response) {
+    if (!req.cookies.profile) {
+        return res.status(400).send('Missing session');
+    }
+    try {
+        // 1. Parsing estricto con JSON nativo (inmune a ejecución de funciones)
+        const parsedData = JSON.parse(req.cookies.profile);
+        // 2. Validación de esquema
+        const profile = ProfileSchema.parse(parsedData);
+        res.send(`Welcome back ${profile.username}`);
+    } catch (err) {
+        res.status(400).send('Invalid session profile structure');
+    }
+}
+PA-04-02-622: Exposición de Entidades Externas XML (XXE Injection) mediante Parsers XML Inseguros (Java DocumentBuilderFactory)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Bloqueo absoluto de ataques de exfiltración de archivos locales del servidor (/etc/passwd, variables de entorno) y peticiones falsificadas del lado del servidor (SSRF) a través de resoluciones de entidades XML.
+1. Contexto y Detalle Técnico
+Las aplicaciones que parsean documentos XML creados por usuarios son vulnerables a ataques XXE si el motor de parsing XML está configurado de forma insegura (con la resolución de entidades externas habilitada). Un atacante puede definir una entidad externa en la sección DOCTYPE del documento XML utilizando un identificador de sistema (SYSTEM) con protocolos como file:// o http://.
+Cuando el parser de Java procesa el XML para construir el árbol de nodos, intenta resolver e integrar de forma síncrona el contenido del recurso local o remoto en la salida, filtrando archivos internos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Desactivar explícitamente el procesamiento de esquemas externos y definiciones de tipo de documento (DOCTYPE / DTD) en todos los parsers XML de la aplicación.
+[ ] Configurar las directivas de seguridad en DocumentBuilderFactory, XMLInputFactory y SAXParserFactory de Java antes de ejecutar el análisis de cadenas de datos.
+[ ] Configurar el motor de procesamiento XML para usar la propiedad de Feature Segura (FEATURE_SECURE_PROCESSING).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar la creación de instancias de DocumentBuilderFactory en el código de backend y verificar que se ejecuten llamadas explícitas a .setFeature() para inhabilitar DTDs de forma contigua.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java)
+Java
+// MAL: El parser se inicializa con su configuración por defecto.
+// Es vulnerable a la inyección de entidades externas (XXE) y ataques de denegación de servicio (Billion Laughs).
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.DocumentBuilder;
+import org.w3c.dom.Document;
+import java.io.InputStream;
+public class XMLParserInsecure {
+    public Document parseXML(InputStream input) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        DocumentBuilder db = dbf.newDocumentBuilder();
+        return db.parse(input); // Vulnerable a XXE
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Deshabilitar explícitamente las directivas DTD ("disallow-doctype-decl")
+// y la inclusión de entidades externas generales y de parámetro.
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.DocumentBuilder;
+import org.w3c.dom.Document;
+import java.io.InputStream;
+public class XMLParserSecure {
+    public Document parseXMLSecure(InputStream input) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        // Configuración de mitigación extrema para prevenir XXE de raíz:
+        String FEATURE = "http://apache.org/xml/features/disallow-doctype-decl";
+        dbf.setFeature(FEATURE, true);
+        // Deshabilitar la resolución de entidades externas si el DTD no puede desactivarse por completo
+        dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+        dbf.setXIncludeAware(false);
+        dbf.setExpandEntityReferences(false);
+        DocumentBuilder db = dbf.newDocumentBuilder();
+        return db.parse(input);
+    }
+}
+PA-04-02-623: Deserialización Insegura en Python mediante el uso de pickle y marshal
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Reducción a cero de la exposición a RCE en flujos de datos asíncronos y colas de tareas (como Celery) forzando el uso de serialización criptográfica o JSON plano.
+1. Contexto y Detalle Técnico
+El módulo pickle de Python está diseñado para persistir objetos complejos mediante serialización binaria. El motor de reconstrucción de pickle procesa de forma nativa la llamada del método mágico __reduce__ contenido en los objetos deserializados.
+Si un usuario malicioso puede inyectar un flujo de bytes serializado, el cargador pickle.loads() reconstruirá la clase y ejecutará la tupla de comandos devuelta por __reduce__ inmediatamente después de la carga. Dado que este proceso tiene acceso a las librerías del sistema, el atacante puede invocar comandos utilizando os.system o subprocess.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Erradicar el uso de pickle.loads(), pickle.load(), marshal y shelve sobre cualquier canal que reciba datos externos de clientes o sistemas no autenticados.
+[ ] Utilizar formatos seguros y sin estado como json o msgpack para la comunicación entre microservicios.
+[ ] En caso de requerir el uso de pickle de forma interna, firmar criptográficamente el payload utilizando HMAC con una clave secreta fuerte almacenada en el gestor de secretos antes de guardarlo o enviarlo, y validar la firma antes de la deserialización.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la importación del módulo pickle o marshal y rastrear el uso de las funciones .loads() o .load().
+Regex Fallback: /(?:import\s+pickle|from\s+pickle\s+import\s+loads|pickle\.loads\s*\()/g
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python)
+Python
+# MAL: Carga de un stream pickle binario directamente de una petición HTTP.
+# Un atacante puede enviar un binario diseñado con la clase __reduce__ para ejecutar código.
+import pickle
+from flask import Flask, request
+app = Flask(__name__)
+@app.route('/session', methods=['POST'])
+def load_session():
+    # El usuario controla el payload binario crudo
+    session_data = request.data 
+    user_object = pickle.loads(session_data) # Vulnerable a RCE inmediato
+    return f"Loaded: {user_object.username}"
+Código Optimizado (Python)
+Python
+# BIEN: Sustitución de pickle por deserialización JSON segura respaldada por validación Pydantic.
+import json
+from flask import Flask, request, jsonify
+from pydantic import BaseModel, ValidationError
+app = Flask(__name__)
+# Definición del esquema seguro utilizando Pydantic
+class UserSession(BaseModel):
+    username: str
+    is_admin: bool
+@app.route('/session', methods=['POST'])
+def load_session_secure():
+    try:
+        # 1. Cargar string JSON usando el deserializador estructurado y seguro de python
+        raw_json = request.get_json(force=True)
+        # 2. Validar tipos de datos y mapear al esquema estricto
+        session = UserSession(**raw_json)
+        return jsonify({"status": "success", "user": session.username})
+    except (ValidationError, TypeError):
+        return jsonify({"status": "error", "message": "Malformed schema"}), 400
+PA-04-02-624: Deserialización Insegura en .NET utilizando Librerías Polimórficas (Newtonsoft.Json TypeNameHandling)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Bloqueo de técnicas de ejecución remota de código en .NET Framework y .NET Core al restringir la inicialización automática de tipos arbitrarios del sistema durante la reconstrucción de objetos.
+1. Contexto y Detalle Técnico
+En aplicaciones de C# / .NET, la librería Newtonsoft.Json (Json.NET) permite serializar y deserializar propiedades de interfaces o clases abstractas utilizando la opción TypeNameHandling.All (o combinaciones polimórficas equivalentes). Esto hace que la librería incluya una propiedad especial $type en el JSON para identificar la clase concreta que debe instanciarse.
+Si la deserialización se aplica a una entrada no controlada del cliente, un atacante puede inyectar tipos específicos disponibles en el sistema (conocidos como Gadget Chains, como System.Windows.Data.ObjectDataProvider o System.Configuration.Install.AssemblyInstaller) que realizan llamadas destructivas o ejecutan comandos en sus constructores, getters o métodos de inicialización.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar configurar TypeNameHandling con valores distintos de TypeNameHandling.None en las opciones de serialización de Newtonsoft.Json globales o locales.
+[ ] Si es imperativo deserializar tipos polimórficos, implementar un SerializationBinder personalizado (lista blanca) que restrinja estrictamente qué clases e hilos de ejecución de la aplicación se permiten deserializar.
+[ ] Preferir el uso de la librería de serialización por defecto en .NET Core System.Text.Json, la cual no implementa de forma nativa resolución polimórfica destructiva basada en metadatos del JSON.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la configuración de TypeNameHandling inicializada con valores riesgosos (All, Auto, Objects) dentro de las definiciones de JsonSerializerSettings.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (C# / Newtonsoft.Json)
+C#
+// MAL: La configuración del deserializador permite resolver tipos basados en la propiedad $type del JSON.
+// Payload malicioso: {"$type":"System.Windows.Data.ObjectDataProvider, PresentationFramework...", "MethodName":"Start", ...}
+using Newtonsoft.Json;
+public class SessionHandler
+{
+    public object ProcessUserData(string jsonPayload)
+    {
+        var settings = new JsonSerializerSettings
+        {
+            // Vulnerabilidad crítica: Permite instanciar cualquier tipo del CLR
+            TypeNameHandling = TypeNameHandling.All 
+        };
+        return JsonConvert.DeserializeObject(jsonPayload, settings);
+    }
+}
+Código Optimizado (C# / Newtonsoft.Json con Binder de Lista Blanca)
+C#
+using Newtonsoft.Json;
+using Newtonsoft.Json.Serialization;
+using System;
+using System.Collections.Generic;
+// Definición de un Binder personalizado seguro para restringir tipos
+public class SafeSerializationBinder : ISerializationBinder
+{
+    private static readonly HashSet<string> AllowedTypes = new HashSet<string>
+    {
+        "YourApp.Models.UserProfile",
+        "YourApp.Models.Preferences"
+    };
+    public Type BindToType(string assemblyName, string typeName)
+    {
+        if (AllowedTypes.Contains(typeName))
+        {
+            return Type.GetType($"{typeName}, {assemblyName}");
+        }
+        throw new UnauthorizedAccessException($"Block deserialization of unsafe type: {typeName}");
+    }
+    public void BindToName(Type serializedType, out string assemblyName, out string typeName)
+    {
+        assemblyName = serializedType.Assembly.FullName;
+        typeName = serializedType.FullName;
+    }
+}
+public class SessionHandlerSecure
+{
+    public object ProcessUserDataSecure(string jsonPayload)
+    {
+        var settings = new JsonSerializerSettings
+        {
+            TypeNameHandling = TypeNameHandling.Objects, // Solo si es estrictamente necesario
+            SerializationBinder = new SafeSerializationBinder() // Limitación estricta por lista blanca
+        };
+        try
+        {
+            return JsonConvert.DeserializeObject<YourApp.Models.UserProfile>(jsonPayload, settings);
+        }
+        catch (JsonSerializationException)
+        {
+            return null;
+        }
+    }
+}
+PA-04-02-625: Deserialización de Objetos Java Insegura mediante ObjectInputStream
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Bloqueo de ataques RCE mediante el uso de cadenas de gadgets tradicionales (Commons Collections, Spring, Jackson) limitando los flujos de entrada en interfaces de comunicación nativas de Java RMI o sockets.
+1. Contexto y Detalle Técnico
+La deserialización nativa de Java utiliza la clase ObjectInputStream y su método .readObject() para reconstruir objetos que implementan la interfaz Serializable. Durante este proceso, se ejecuta de manera implícita el método readObject personalizado que el objeto pueda tener definido.
+Si los flujos de bytes proceden del cliente, un atacante puede explotar librerías de terceros presentes en el classpath de la aplicación para configurar cadenas de gadgets que ejecuten comandos en el servidor al momento de deserializar, incluso antes de que se haga un casting del objeto.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir la llamada a ObjectInputStream.readObject() en cualquier servicio expuesto de forma directa o indirecta a la red.
+[ ] Implementar mecanismos de deserialización segura de Java utilizando filtros de deserialización nativos (introducidos en Java 9 y portados a Java 8: ObjectInputFilter) para evaluar la clase antes de cargarla en memoria.
+[ ] Migrar la persistencia y comunicación de objetos a formatos estructurados estándar como JSON o Protocol Buffers (protobuf).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la inicialización de ObjectInputStream y llamadas subsecuentes a .readObject().
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java)
+Java
+// MAL: El flujo de entrada se lee directamente desde un socket TCP de red.
+// Un payload malicioso que use Commons Collections RCE puede comprometer el sistema de inmediato.
+import java.io.InputStream;
+import java.io.ObjectInputStream;
+public class ConnectionHandler {
+    public Object processClientConnection(InputStream networkStream) throws Exception {
+        ObjectInputStream ois = new ObjectInputStream(networkStream);
+        return ois.readObject(); // Deserialización insegura
+    }
+}
+Código Optimizado (Java con ObjectInputFilter - Java 9+)
+Java
+// BIEN: Uso de filtros de deserialización (ObjectInputFilter) para validar de forma estricta 
+// que únicamente se deserialicen clases explícitamente autorizadas en el sistema.
+import java.io.InputStream;
+import java.io.ObjectInputStream;
+import java.io.ObjectInputFilter;
+import java.io.Serializable;
+public class ConnectionHandlerSecure {
+    public static class AllowedDataModel implements Serializable {
+        private static final long serialVersionUID = 1L;
+        public String username;
+    }
+    public Object processClientConnectionSecure(InputStream networkStream) throws Exception {
+        ObjectInputStream ois = new ObjectInputStream(networkStream);
+        // 1. Configurar un filtro de deserialización estricto (Lista Blanca)
+        ObjectInputFilter filter = ObjectInputFilter.Config.createFilter(
+            AllowedDataModel.class.getName() + ";!*" // Permite AllowedDataModel, bloquea todo lo demás
+        );
+        ois.setObjectInputFilter(filter);
+        // 2. Ejecutar la deserialización de forma segura
+        return ois.readObject();
+    }
+}
+PA-04-02-626: Inyección de YAML (YAML Deserialization RCE) mediante Carga Insegura en Python (PyYAML con unsafe_load)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Mitigación completa de ataques de inyección de código mediante el forzado de parsers seguros no polimórficos de YAML.
+1. Contexto y Detalle Técnico
+La librería PyYAML en Python se utiliza ampliamente para leer archivos de configuración y datos estructurados. Históricamente, las funciones yaml.load() (en versiones anteriores a la 5.1) y la función explícita yaml.unsafe_load() deserializan etiquetas personalizadas como !!python/object/apply, las cuales permiten instanciar cualquier objeto de Python disponible en el entorno y llamar a sus constructores.
+Si un atacante envía un fragmento de texto YAML con la etiqueta !!python/object/apply:subprocess.Popen, la librería instanciará la llamada de sistema con los argumentos proporcionados y ejecutará el proceso de manera automática durante el parsing de la configuración.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No utilizar jamás yaml.unsafe_load() ni yaml.load() sin especificar un cargador de tipo seguro (Loader=yaml.SafeLoader).
+[ ] Utilizar la función de conveniencia de alta seguridad yaml.safe_load() para garantizar que solo se procesen tipos de datos primitivos comunes (strings, enteros, diccionarios, arrays).
+[ ] Bloquear el uso de la sintaxis !! en flujos YAML entrantes si se sospecha de manipulación externa.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar llamadas a yaml.load que no especifiquen el parámetro Loader=... o llamadas explícitas a yaml.unsafe_load().
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / PyYAML)
+Python
+# MAL: Uso de yaml.load sin Loader restrictivo o el uso de unsafe_load.
+# Payload malicioso: !!python/object/apply:subprocess.Popen [["whoami"]]
+import yaml
+def parse_config_insecure(yaml_string: str):
+    return yaml.load(yaml_string) # Deserialización vulnerable a RCE
+Código Optimizado (Python / PyYAML)
+Python
+# BIEN: Uso exclusivo de la función safe_load() que restringe los tipos instanciados a primitivos.
+import yaml
+def parse_config_secure(yaml_string: str):
+    try:
+        # safe_load previene por completo el análisis y resolución de constructores complejos
+        return yaml.safe_load(yaml_string)
+    except yaml.YAMLError as e:
+        raise ValueError("Invalid YAML syntax structure")
+PA-04-02-627: Inyección en Expresiones de Plantillas JSON (JSON Path Injection) en Sistemas de Indexación
+Severidad: ALTA (High)
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in Data Query Language)
+Métricas Operacionales: Garantizar la confidencialidad lógica en consultas directas a motores de almacenamiento documental.
+1. Contexto y Detalle Técnico
+Las consultas estructuradas de tipo JSONPath actúan de forma similar a XPath pero sobre estructuras JSON. Si la aplicación permite que un usuario compile consultas JSONPath directamente (por ejemplo, construyendo dinámicamente un string de consulta como $.store.book[?(@.author == '${input}')]), un atacante puede explotar la concatenación de variables.
+Al inyectar caracteres de control lógico como ) o &&, el atacante puede romper la expresión para forzar la consulta a evaluar condiciones que extraigan registros fuera de su alcance, o incluso ejecutar expresiones del motor JavaScript que causen denegación de servicio (DoS) por bucles infinitos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No construir expresiones JSONPath dinámicas mediante concatenación o interpolación de variables controladas por el cliente.
+[ ] Emplear implementaciones que permitan el filtrado de objetos en memoria de forma programática mediante código seguro e indexaciones basadas en arrays de referencias exactas.
+[ ] Validar que los caracteres de entrada estén limitados a formatos alfanuméricos planos antes de su evaluación.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar la construcción de strings que contengan el carácter $ y el token JSONPath que involucren variables dinámicas de usuario.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js)
+TypeScript
+// MAL: Se concatenan inputs de usuario directamente en la expresión de JSONPath.
+// Un atacante puede enviar un payload para eludir filtros lógicos.
+import jp from 'jsonpath';
+function findBooksInsecure(authorName: string, storeData: any) {
+    const query = `$.store.book[?(@.author == '${authorName}')]`;
+    return jp.query(storeData, query);
+}
+Código Optimizado (Node.js)
+TypeScript
+// BIEN: Filtrado robusto utilizando JavaScript nativo en memoria de forma segura,
+// aislando la consulta estructurada del motor de resolución sintáctica de JSONPath.
+import jp from 'jsonpath';
+function findBooksSecure(authorName: string, storeData: any) {
+    // 1. Ejecutar una consulta JSONPath estática sin inyecciones dinámicas
+    const allBooks = jp.query(storeData, '$.store.book[*]');
+    // 2. Aplicar un filtrado secuencial estructurado y tipado en el código de backend
+    return allBooks.filter((book: any) => {
+        return typeof book === 'object' && book !== null && book.author === authorName;
+    });
+}
+PA-04-02-628: Inundación de Entidades XML (XML Entity Expansion / Billion Laughs Attack)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-776 (Improper Restriction of Entity Declaration)
+Métricas Operacionales: Mitigación del 100% de vectores de denegación de servicio (DoS) basados en el agotamiento extremo de CPU y desbordamientos de memoria (Out-of-Memory) en servidores de procesamiento XML.
+1. Contexto y Detalle Técnico
+El ataque Billion Laughs (o expansión recursiva de entidades XML) se dirige contra parsers XML que procesan definiciones de tipo de documento (DTDs) con entidades internas anidadas de forma iterativa. Un atacante puede definir una entidad base de longitud reducida (ej. lol) y declarar subsecuentemente nuevas entidades donde cada una hace referencia múltiple a la anterior de forma exponencial.
+Cuando el parser intenta resolver las referencias, se genera una expansión en memoria que crece de forma geométrica (por ejemplo, expandiendo unos pocos cientos de bytes en gigabytes de datos reales), agotando los recursos de CPU e hilo del servidor y provocando un cuelgue inmediato.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que el parsing XML de la aplicación tenga una restricción estricta en el número máximo de límites de expansión de entidades (Entity Expansion Limit) o deshabilitar por completo las directivas XML DOCTYPE.
+[ ] Configurar las políticas de uso de memoria de los parsers de XML de la plataforma a través de directivas explícitas de seguridad (como XMLConstants.FEATURE_SECURE_PROCESSING).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Analizar configuraciones XML de Java, C#, PHP o Python donde se habiliten DTDs pero no se defina un límite estricto de tamaño o profundidad de parsing de nodos XML.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (PHP)
+PHP
+// MAL: El parser de XML lee cadenas directas de usuarios sin protecciones contra DTDs.
+// Un payload con entidades anidadas de forma recursiva causará un DoS instantáneo.
+function parseXMLInsecure($xmlString) {
+    $dom = new DOMDocument();
+    // No se aplican restricciones contra expansión recursiva de entidades
+    $dom->loadXML($xmlString); 
+    return $dom;
+}
+Código Optimizado (PHP)
+PHP
+// BIEN: Deshabilitar la resolución de entidades y el cargador de entidades externas (libxml)
+// previniendo de forma absoluta la inyección recursiva de DTDs.
+function parseXMLSecure($xmlString) {
+    // 1. Configurar libxml para no procesar entidades externas ni expansiones recursivas
+    libxml_use_internal_errors(true);
+    $dom = new DOMDocument();
+    // El flag LIBXML_NONET previene el acceso de red externo y reduce el procesamiento DTD
+    $options = LIBXML_NONET | LIBXML_NOENT | LIBXML_DTDLOAD;
+    // Desactivar de forma global la carga de entidades externas en libxml
+    if (function_exists('libxml_disable_entity_loader')) {
+        @libxml_disable_entity_loader(true);
+    }
+    $success = $dom->loadXML($xmlString, $options);
+    if (!$success) {
+        throw new Exception("Parsing failed or malicious XML content detected");
+    }
+    return $dom;
+}
+PA-04-02-629: Envenenamiento de Prototipos JavaScript (Prototype Pollution) mediante Deserialización JSON de Propiedades Especiales (__proto__, constructor)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-1321 (Improperly Controlled Modification of Object Prototype Attributes)
+Métricas Operacionales: Reducción del riesgo de elusión de autenticación en backend y de denegación de servicio por caída de ejecución del hilo principal de NodeJS.
+1. Contexto y Detalle Técnico
+Las aplicaciones de Node.js que deserializan payloads JSON complejos y aplican funciones de combinación recursiva (deep merge o extend) sobre objetos de configuración pueden ser propensas al envenenamiento de prototipos (Prototype Pollution).
+Si un atacante inyecta propiedades especiales en el JSON como "__proto__" o "constructor.prototype", y la lógica del backend fusiona de forma insegura estos atributos sin un filtrado adecuado, el atacante puede alterar las propiedades del objeto base global Object.prototype.
+Como consecuencia, cualquier nuevo objeto instanciado en el entorno de ejecución de Node.js heredará propiedades inyectadas, lo que permite eludir esquemas de validación de roles de administrador o inyectar variables que provoquen caídas y ejecución de código.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Bloquear explícitamente propiedades clave de alteración de prototipos como __proto__, constructor y prototype en funciones de copia u objetos de entrada.
+[ ] Crear objetos que actúen como mapas hash limpios utilizando la sintaxis Object.create(null) para anular la herencia de prototipos.
+[ ] Utilizar librerías de utilidad de fusión seguras y actualizadas (ej. versiones seguras de lodash o implementar validación estricta del esquema de entrada).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la presencia de algoritmos recursivos de fusión de objetos (funciones merge, extend, clone) construidos localmente en la aplicación que carezcan de validación e invalidación de claves críticas.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js)
+TypeScript
+// MAL: Función de combinación recursiva casera que no filtra propiedades de prototipo.
+// Un payload con: {"__proto__": {"isAdmin": true}} modificará todos los objetos del sistema.
+function mergeObjectsInsecure(target: any, source: any) {
+    for (let key in source) {
+        if (source.hasOwnProperty(key)) {
+            if (typeof target[key] === 'object' && typeof source[key] === 'object') {
+                mergeObjectsInsecure(target[key], source[key]);
+            } else {
+                target[key] = source[key]; // Sobrescribe propiedades arbitrarias
+            }
+        }
+    }
+    return target;
+}
+Código Optimizado (Node.js)
+TypeScript
+// BIEN: Función de combinación robusta con filtrado explícito de claves restringidas 
+// y el uso opcional de congelamiento de prototipos (Object.freeze).
+function mergeObjectsSecure(target: any, source: any) {
+    // Congela el prototipo base para prevenir cualquier modificación en tiempo de ejecución
+    Object.freeze(Object.prototype);
+    for (let key in source) {
+        if (source.hasOwnProperty(key)) {
+            // Mitigación: Validar y descartar de forma proactiva claves de contaminación
+            if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+                continue; 
+            }
+            if (typeof target[key] === 'object' && typeof source[key] === 'object') {
+                mergeObjectsSecure(target[key], source[key]);
+            } else {
+                target[key] = source[key];
+            }
+        }
+    }
+    return target;
+}
+PA-04-02-630: Deserialización de Objetos en PHP mediante unserialize() (PHP Object Injection)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Prevención absoluta de secuestro del motor de ejecución de PHP en servidores de producción y la instanciación maliciosa de cargadores de clases.
+1. Contexto y Detalle Técnico
+PHP Object Injection es una vulnerabilidad que ocurre cuando la aplicación procesa entradas del usuario a través de la función nativa unserialize(). PHP deserializa la representación de objetos persistentes y, al hacerlo, ejecuta automáticamente métodos mágicos definidos en las clases del sistema (tales como __wakeup(), __destruct(), __toString()).
+Si existen clases específicas de terceras librerías (conocidas como pop chains) registradas en el entorno que interactúan con el sistema de archivos o ejecutan comandos, el atacante puede explotar estos destructores y gestores mágicos para ejecutar código remoto o borrar archivos del servidor.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Eliminar de forma terminante el uso de la función unserialize() sobre datos provenientes de peticiones de clientes ($_GET, $_POST, $_COOKIE).
+[ ] Sustituir la serialización nativa de PHP por serializadores planos como json_encode() y json_decode().
+[ ] Si es absolutamente indispensable deserializar datos de PHP estructurados, utilizar las opciones seguras de deserialización restringida de PHP 7+ que inhabilitan la instanciación de clases (['allowed_classes' => false]).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar llamadas a la función unserialize de PHP sobre variables dinámicas.
+Regex Fallback: /unserialize\(\s*[^)]*?\$(?:_GET|_POST|_COOKIE|_REQUEST)/gi
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (PHP)
+PHP
+// MAL: Deserialización directa de cookies de sesión sin control de clases.
+// Un atacante puede enviar un objeto serializado diseñado para explotar Pop Chains.
+if (isset($_COOKIE['user_session'])) {
+    $data = unserialize($_COOKIE['user_session']); // Vulnerable a PHP Object Injection
+    echo "Welcome, " . htmlspecialchars($data['name']);
+}
+Código Optimizado (PHP)
+PHP
+// BIEN: Opción A - Reemplazar unserialize por json_decode (Seguridad recomendada).
+if (isset($_COOKIE['user_session'])) {
+    $jsonString = $_COOKIE['user_session'];
+    $data = json_decode($jsonString, true); // Retorna solo arrays y tipos primitivos
+    if ($data !== null && isset($data['name'])) {
+        echo "Welcome, " . htmlspecialchars($data['name']);
+    }
+}
+// BIEN: Opción B - Si es obligatorio unserialize, deshabilitar de forma absoluta todas las clases.
+if (isset($_COOKIE['user_session_raw'])) {
+    // Restringe la deserialización para que no instancie ningún objeto, forzando tipos simples
+    $data = unserialize($_COOKIE['user_session_raw'], ['allowed_classes' => false]);
+    if (is_array($data) && isset($data['name'])) {
+         echo "Welcome, " . htmlspecialchars($data['name']);
+    }
+}
+PA-04-02-631: Inyección de Esquema y Vulnerabilidades de Tipo en Serializadores de Mensajería Binaria (ej. Apache Thrift / Avro)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Garantizar la integridad de los mensajes distribuidos de baja latencia reduciendo el riesgo de parsing asíncrono corrupto de microservicios.
+1. Contexto y Detalle Técnico
+Los protocolos de serialización de mensajería binaria, como Apache Thrift o Apache Avro, permiten la comunicación ultrarrápida entre microservicios utilizando esquemas fijos de datos. Si un atacante consigue inyectar bytes arbitrarios o distorsionar los metadatos de los esquemas adjuntos en los encabezados del mensaje binario, el parser de la cola de mensajería puede intentar decodificar tipos de datos incompatibles o provocar desbordamientos de enteros en la asignación de buffers de memoria de la máquina virtual (JVM o CLR), desencadenando denegación de servicio (DoS) o ejecución de código.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Exigir firmas criptográficas y validaciones HMAC en los límites de red de los brokers de mensajería (Kafka, RabbitMQ) antes del procesamiento de serialización binaria.
+[ ] Mantener actualizados de forma continua los generadores de código de compilación de esquemas (como thrift compiler o avro-tools) para mitigar vulnerabilidades conocidas de parsing de buffers.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Java / Apache Thrift)
+Java
+// BIEN: Envoltura de deserialización con validación criptográfica de firma HMAC 
+// y control estricto del tamaño de asignación de buffers de memoria.
+import org.apache.thrift.TDeserializer;
+import org.apache.thrift.protocol.TBinaryProtocol;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import java.security.MessageDigest;
+public class SecureThriftDeserializer {
+    private static final String HMAC_ALGO = "HmacSHA256";
+    private final byte[] hmacKey;
+    public SecureThriftDeserializer(byte[] hmacKey) {
+        this.hmacKey = hmacKey;
+    }
+    public void deserializeSecure(byte[] incomingPayload, byte[] incomingSignature, MyGeneratedThriftClass target) throws Exception {
+        // 1. Validar firma del payload antes de procesar deserialización
+        Mac mac = Mac.getInstance(HMAC_ALGO);
+        SecretKeySpec keySpec = new SecretKeySpec(hmacKey, HMAC_ALGO);
+        mac.init(keySpec);
+        byte[] computedSignature = mac.doFinal(incomingPayload);
+        if (!MessageDigest.isEqual(incomingSignature, computedSignature)) {
+            throw new SecurityException("Tampered payload signature detected. Discarding message.");
+        }
+        // 2. Ejecutar deserialización mediante el protocolo estricto una vez validado
+        TDeserializer deserializer = new TDeserializer(new TBinaryProtocol.Factory());
+        deserializer.deserialize(target, incomingPayload);
+    }
+}
+PA-04-02-632: Exfiltración de Memoria y Ataques de DoS en Parsers de Formato JSON (Crashed Parsers via BigInt / Depth)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Mitigación de la fatiga del recolector de basura (Garbage Collector) y caídas repentinas de servicios backend por parsing recursivo.
+1. Contexto y Detalle Técnico
+Los motores de análisis JSON por defecto (como JSON.parse de JavaScript o ciertos parsers nativos en Go) no imponen de forma nativa límites de profundidad de anidamiento de objetos ni tamaños máximos para números extremadamente grandes (BigInt).
+Un atacante puede enviar un JSON de tamaño reducido pero con una profundidad de anidamiento de corchetes inmensa (ej. [[[[...]]]] con miles de niveles). El parser, al intentar resolver de forma recursiva cada nivel, puede agotar la pila de llamadas (Stack Overflow) o consumir la memoria heap disponible en un solo hilo, congelando o apagando el proceso de la aplicación.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar validación del límite de tamaño máximo del payload HTTP a nivel de gateway o middleware web (por ejemplo, limitando cuerpos JSON a 1MB o tamaños acordes al negocio).
+[ ] Utilizar analizadores JSON optimizados para streaming que apliquen límites de profundidad de anidamiento estructurado (como el límite recomendado de 50 a 100 niveles máximos).
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js con Middleware Express Seguro)
+TypeScript
+// BIEN: Configuración de límites de tamaño y middleware personalizado de análisis
+// de profundidad estructural antes del procesamiento nativo de JSON.parse.
+import express, { Request, Response, NextFunction } from 'express';
+const app = express();
+// 1. Limitar el tamaño máximo de la petición JSON del cliente
+app.use(express.json({ limit: '50kb' })); 
+// 2. Middleware para validar de forma secuencial la profundidad máxima del JSON
+function checkJsonDepth(req: Request, res: Response, next: NextFunction) {
+    const rawBody = JSON.stringify(req.body);
+    let depth = 0;
+    let maxDepth = 0;
+    for (let char of rawBody) {
+        if (char === '{' || char === '[') {
+            depth++;
+            if (depth > 20) { // Límite estricto de seguridad de 20 niveles
+                return res.status(400).json({ error: 'Exceeded maximum allowable JSON depth nesting' });
+            }
+        } else if (char === '}' || char === ']') {
+            depth--;
+        }
+    }
+    next();
+}
+app.post('/api/data', checkJsonDepth, (req: Request, res: Response) => {
+    res.json({ status: "processed" });
+});
+PA-04-02-633: Ataques de Deserialización Insegura en Go utilizando encoding/gob
+Severidad: ALTA (High)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Garantizar la integridad de los canales de comunicación de red entre servicios internos programados en Go.
+1. Contexto y Detalle Técnico
+El paquete nativo encoding/gob de Go se utiliza para el intercambio eficiente de estructuras de datos binarias. Aunque Go es un lenguaje compilado y con seguridad de tipos de memoria, gob puede deserializar interfaces dinámicas.
+Si el esquema de la interfaz del lado receptor permite instanciar punteros o referencias complejas que se asocian a estructuras con métodos destructivos definidos para implementar interfaces estándar de biblioteca, un atacante que manipule el stream binario gob puede explotar la resolución polimórfica para alterar el flujo del sistema.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No exponer decodificadores gob.Decoder directamente a entradas crudas de usuarios de internet.
+[ ] Garantizar el uso estricto de tipos de datos de estructuras estáticas bien definidas en lugar de interfaces genéricas interface{} o any al momento de decodificar datos binarios.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go)
+Go
+// BIEN: Decodificación utilizando una estructura estática estrictamente tipada
+// e invalidación explícita de campos que puedan contener interfaces genéricas.
+package main
+import (
+"encoding/gob"
+"errors"
+"io"
+)
+type SecureSession struct {
+UserID   string
+IsActive bool
+}
+func DecodeSessionSecure(r io.Reader) (*SecureSession, error) {
+// Se declara una variable con tipo de datos estático, sin interfaces genéricas
+var session SecureSession
+decoder := gob.NewDecoder(r)
+err := decoder.Decode(&session)
+if err != nil {
+return nil, errors.New("malformed binary stream data")
+}
+// Validación lógica de negocio post-deserialización
+if len(session.UserID) == 0 {
+return nil, errors.New("empty user identifier")
+}
+return &session, nil
+}
+PA-04-02-634: Inyección de XML mediante Parsers de Estructura Dinámica en Ruby (ActiveSupport XML Deserialization)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Eliminación absoluta de la ejecución remota de código en ecosistemas Ruby y Ruby on Rails asociados a componentes de persistencia.
+1. Contexto y Detalle Técnico
+En ecosistemas de Ruby (particularmente asociados a Rails), la extensión ActiveSupport::XmlMini permitía mapear elementos XML directamente a tipos nativos de Ruby utilizando atributos como type="symbol" o type="yaml".
+Si la aplicación web procesa payloads XML controlados por el usuario utilizando esta opción, el parser delegará la interpretación de dichos nodos al motor YAML u otras utilidades polimórficas del lenguaje Ruby, facilitando ataques de instanciación remota de gadgets que culminan en RCE.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Deshabilitar y purgar los parsers de XML de ActiveSupport basados en mapeos dinámicos de tipo (type="yaml" o type="symbol").
+[ ] Utilizar parsers alternativos de estructura de árbol estática y de alto rendimiento como Nokogiri configurado de forma segura, garantizando que no procese de forma implícita metadatos dinámicos.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Ruby / Rails)
+Ruby
+# BIEN: Deshabilitación de conversiones dinámicas inseguras en las directivas globales 
+# de configuración del framework Rails y el uso de análisis estático estructurado con Nokogiri.
+require 'nokogiri'
+# 1. Configuración de seguridad global para Rails
+ActiveSupport::XmlMini.backend = 'Nokogiri'
+# Desactivar de forma absoluta conversiones automáticas destructivas de metadatos XML
+ActiveSupport.parse_json_times_as_whitespaces = false if defined?(ActiveSupport)
+# 2. Análisis estático y seguro utilizando Nokogiri de manera explícita
+def parse_xml_secure(xml_data)
+  # Nokogiri deshabilita por defecto el procesamiento de DTDs de red externas
+  doc = Nokogiri::XML(xml_data) do |config|
+    config.options = Nokogiri::XML::ParseOptions::STRICT | Nokogiri::XML::ParseOptions::NONET
+  end
+  # Extraer datos mapeando elementos uno a uno de forma explícita en código, sin tipado dinámico
+  user_node = doc.at_xpath('//user')
+  return nil unless user_node
+  {
+    username: user_node.at_xpath('name')&.text,
+    email: user_node.at_xpath('email')&.text
+  }
+end
+PA-04-02-635: Deserialización Insegura de Estructuras Complejas en PHP usando la librería Phar (Phar Deserialization / Phar Metadata Exploit)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Bloqueo de ataques de PHP Object Injection indirectos inducidos mediante la interacción con el sistema de archivos del servidor.
+1. Contexto y Detalle Técnico
+El protocolo phar:// de PHP permite acceder a archivos de empaquetados PHP comprimidos. Una vulnerabilidad severa de diseño en el motor de PHP provoca que cuando se realizan operaciones del sistema de archivos (como file_exists(), is_dir() o fopen()) sobre una ruta que comience con el wrapper phar://, PHP deserialice automáticamente los metadatos almacenados dentro del encabezado del archivo Phar.
+Si un atacante puede cargar un archivo malicioso (por ejemplo, una imagen JPG falsa que contiene metadatos Phar corruptos en su interior) y posteriormente logra forzar a la aplicación a interactuar con esa ruta local mediante funciones de verificación de archivos manipulables por el cliente, se ejecutará un ataque de inyección de objetos PHP que puede resultar en ejecución remota de código (RCE).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Sanitizar y validar estrictamente cualquier ruta de archivos provista por el cliente antes de procesarla en operaciones del sistema de archivos (file_exists, file_get_contents, etc.).
+[ ] Bloquear y denegar el procesamiento de rutas que comiencen con el wrapper de protocolo phar://.
+[ ] Deshabilitar de ser posible el wrapper de phar en la configuración general de ejecución de PHP (php.ini).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (PHP)
+PHP
+// MAL: El usuario controla la ruta del archivo. Si se pasa "phar://uploads/payload.jpg",
+// la función de verificación de archivos desencadenará la deserialización implícita de sus metadatos.
+$userFile = $_GET['file_path'];
+if (file_exists($userFile)) { // Deserialización vulnerable en wrapper phar://
+    echo "File found.";
+}
+Código Optimizado (PHP)
+PHP
+// BIEN: Validación de la ruta descartando protocolos alternativos y limitando 
+// la interacción al sistema de directorios locales con rutas de archivo limpias.
+$userFile = $_GET['file_path'];
+// 1. Validar que la ruta sea estrictamente un nombre de archivo alfanumérico básico
+// sin prefijos de protocolo de wrappers.
+if (!preg_match('/^[a-zA-Z0-9_\-\.]+$/', $userFile)) {
+    die("Invalid characters in file path.");
+}
+// 2. Resolver la ruta absoluta bajo una raíz de almacenamiento fija y segura
+$storageDir = '/var/www/uploads/';
+$realPath = realpath($storageDir . $userFile);
+// 3. Verificar que el archivo real exista y esté dentro de la raíz segura
+if ($realPath === false || strpos($realPath, $storageDir) !== 0) {
+    die("Unauthorized file access attempt.");
+}
+// 4. Ejecutar la interacción del sistema de archivos de manera segura
+if (file_exists($realPath)) {
+    echo "File found securely.";
+}
+PA-04-02-636: Inyección de Esquema y Deserialización Insegura en Parsers Protocol Buffers (protobuf)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Garantizar la integridad de las comunicaciones gRPC distribuidas de alta frecuencia en la nube corporativa.
+1. Contexto y Detalle Técnico
+Protocol Buffers (protobuf) es un mecanismo de serialización estructurado y eficiente de Google. Protobuf de forma nativa evita vulnerabilidades polimórficas al obligar a declarar un esquema estático. Sin embargo, si la aplicación utiliza parsers genéricos del sistema o implementaciones que permiten campos del tipo Any (google.protobuf.Any), el runtime debe instanciar clases dinámicamente según la URL de tipo indicada en el mensaje.
+Si el entorno no valida estrictamente esta URL de tipo (type_url), un atacante puede forzar la carga de esquemas y tipos de objetos inesperados que causen errores de casteo destructivos o fugas de asignación de memoria.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Validar y mapear de forma explícita el contenido de las variables de tipo google.protobuf.Any contra un catálogo estático de tipos esperados por la lógica de negocio antes de ejecutar la conversión final.
+[ ] Evitar el uso de utilidades experimentales de deserialización de JSON a protobuf que no implementen límites estrictos en el tamaño de arrays o repetición recursiva de campos.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (C++ / Protobuf con validación Any)
+C++
+// BIEN: Validación estricta del tipo contenido en la envoltura Any 
+// antes de procesar el desempaquetado de la estructura de datos.
+#include <google/protobuf/any.pb.h>
+#include "my_schemas.pb.h"
+void ProcessIncomingMessage(const google::protobuf::Any& any_msg) {
+    // 1. Validar estrictamente la URL de tipo autorizada antes de desempaquetar
+    if (any_msg.Is<my::schemas::SecureSession>()) {
+        my::schemas::SecureSession session;
+        if (any_msg.UnpackTo(&session)) {
+            // Procesamiento seguro
+        }
+    } else {
+        throw std::runtime_error("Block unexpected or malicious protobuf Type URL.");
+    }
+}
+PA-04-02-637: Secuestro de Instanciación de Clases mediante Inyección JSON-LD (JSON Linked Data Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-943 / CWE-502
+Métricas Operacionales: Prevención de ataques de elusión de políticas de origen y suplantación de identidad corporativa en la capa semántica de datos.
+1. Contexto y Detalle Técnico
+JSON-LD es un formato que permite estructurar y entrelazar datos semánticos en la web. La especificación permite utilizar el contexto (@context) para definir las propiedades del objeto referenciando recursos externos mediante URIs HTTP.
+Si el backend procesa JSON-LD de forma dinámica descargando y resolviendo de forma automática los recursos indicados en @context (mediante parsers semánticos o frameworks RDF de Java o Python), un atacante puede forzar al servidor a realizar peticiones HTTP hacia recursos maliciosos bajo su control (SSRF) o forzar la inyección de metadatos no autenticados en el motor del grafo semántico de la aplicación.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Deshabilitar por defecto la resolución automática de contextos de red externos (@context remotos) en los procesadores y compiladores JSON-LD.
+[ ] Utilizar un caché local persistente que contenga únicamente los esquemas estáticos permitidos de forma que el parser nunca inicie consultas DNS externas ante peticiones entrantes.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / PyLD con Document Loader Seguro)
+Python
+# BIEN: Configuración de un cargador de documentos personalizado para PyLD 
+# que bloquea de forma explícita la resolución de contextos HTTP remotos no autorizados.
+from pyld import jsonld
+# Diccionario de contextos de confianza almacenados localmente en caché
+TRUSTED_CONTEXTS = {
+    'https://schema.org': {
+        '@context': {
+            'name': 'https://schema.org/name',
+            'email': 'https://schema.org/email'
+        }
+    }
+}
+def secure_document_loader(url, options):
+    if url in TRUSTED_CONTEXTS:
+        return {
+            'contextUrl': None,
+            'documentUrl': url,
+            'document': TRUSTED_CONTEXTS[url]
+        }
+    # Denegar cualquier petición de red saliente iniciada por el parser semántico (Anti-SSRF)
+    raise ValueError(f"Block unauthorized external context URL resolution: {url}")
+def parse_jsonld_secure(jsonld_data):
+    # Forzar al parser de PyLD a utilizar el cargador seguro con aislamiento de red
+    options = {'documentLoader': secure_document_loader}
+    expanded = jsonld.expand(jsonld_data, options)
+    return expanded
+PA-04-02-638: Polimorfismo Inseguro en el Procesamiento de Datos JSON con Python pydantic y orjson
+Severidad: ALTA (High)
+Mapeo CWE: CWE-502 / CWE-943
+Métricas Operacionales: Reducción de tiempos de latencia y eliminación de fallos lógicos debido a la coerción de tipos o inyección de objetos en serializadores optimizados de alta velocidad.
+1. Contexto y Detalle Técnico
+La librería orjson es un motor de serialización y deserialización JSON extremadamente veloz escrito en Rust para Python, mientras que pydantic ofrece validación de esquemas basada en anotaciones de tipos de Python.
+Si las estructuras de datos de pydantic utilizan de manera inapropiada campos dinámicos (como Union[Dict, object]) y se delega el parsing a inicializaciones dinámicas de clases mediante la invocación de llamadas recursivas de diccionarios que contengan punteros del sistema, se puede evadir la validación estricta y permitir la inserción de objetos no controlados.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que todos los campos del modelo de Pydantic utilicen tipos de datos específicos, anulando de forma absoluta el uso de tipos de unión excesivamente permisivos como Any, dict o object genéricos si representan datos provenientes de la red.
+[ ] Utilizar de forma proactiva la propiedad extra = 'forbid' en la configuración de los modelos de Pydantic para invalidar cualquier atributo entrante que no esté explícitamente declarado en el esquema base.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / Pydantic V2)
+Python
+# BIEN: Declaración de un modelo estricto de Pydantic V2 con prohibición explícita 
+# de campos adicionales no declarados y forzado de tipado primitivo al deserializar.
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+class SecureUserPayload(BaseModel):
+    # Se restringe la estructura descartando atributos dinámicos arbitrarios
+    model_config = ConfigDict(
+        extra='forbid', // Rechaza de forma inmediata payloads con propiedades adicionales
+        frozen=True     // El modelo se inicializa de forma inmutable
+    )
+    user_id: int = Field(..., gt=0)
+    display_name: str = Field(..., min_length=2, max_length=100)
+    email: str
+def handle_user_input(raw_json_bytes: bytes):
+    try:
+        # Se deserializa de forma segura y se valida contra el esquema restrictivo
+        import orjson
+        parsed_dict = orjson.loads(raw_json_bytes)
+        # Pydantic valida y convierte el diccionario a la estructura de clase tipada de forma estática
+        validated_model = SecureUserPayload.model_validate(parsed_dict)
+        return validated_model
+    except (orjson.JSONDecodeError, ValidationError) as e:
+        raise ValueError("Invalid serialization schema structure or type mismatch")
+PA-04-02-639: Inyección en Motor de Deserialización de Objetos Java Jackson (Polymorphic Deserialization RCE)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Eliminación de los vectores de evasión de seguridad en microservicios Java Spring Boot mediante el endurecimiento de la configuración de deserialización de Jackson.
+1. Contexto y Detalle Técnico
+Jackson es una de las librerías de serialización JSON más populares del ecosistema Java. La habilitación del método enableDefaultTyping() de Jackson activa la deserialización polimórfica de manera global. Esto permite que el archivo JSON defina los tipos concretos de objetos a ser creados mediante propiedades de clase estructuradas.
+Al igual que en .NET, un atacante puede incluir referencias a clases maliciosas del classpath (ej. gadgets de JNDI como com.sun.rowset.JdbcRowSetImpl) para forzar la ejecución de consultas remotas o inyecciones que culminen en RCE.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir terminantemente el uso de enableDefaultTyping() global en el objeto ObjectMapper de Jackson sin un restrictor de tipos (Validator).
+[ ] Utilizar la clase BasicPolymorphicTypeValidator disponible en Jackson 2.10+ para restringir de forma estricta los subtipos admitidos a una lista blanca explícita de paquetes de confianza.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar llamadas al método enableDefaultTyping( en la configuración del ObjectMapper de Jackson.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java / Jackson)
+Java
+// MAL: Configuración permisiva del ObjectMapper que habilita la resolución polimórfica sin lista blanca.
+// Permite que un atacante inyecte clases del sistema como JdbcRowSetImpl para forzar RCE.
+import com.fasterxml.jackson.databind.ObjectMapper;
+public class JacksonConfigInsecure {
+    public ObjectMapper getMapper() {
+        ObjectMapper mapper = new ObjectMapper();
+        // Vulnerabilidad crítica
+        mapper.enableDefaultTyping(); 
+        return mapper;
+    }
+}
+Código Optimizado (Java / Jackson 2.10+)
+Java
+// BIEN: Configuración robusta utilizando BasicPolymorphicTypeValidator para asegurar 
+// que únicamente se resuelvan tipos que pertenezcan a la jerarquía autorizada de la aplicación.
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.jsontype.BasicPolymorphicTypeValidator;
+import com.fasterxml.jackson.databind.jsontype.PolymorphicTypeValidator;
+public class JacksonConfigSecure {
+    public ObjectMapper getMapperSecure() {
+        ObjectMapper mapper = new ObjectMapper();
+        // 1. Crear un validador de tipos polimórficos estricto
+        PolymorphicTypeValidator validator = BasicPolymorphicTypeValidator.builder()
+            .allowIfBaseType("com.myapp.dto.") // Permitir solo subtipos definidos en este paquete base
+            .allowIfSubType("com.myapp.dto.")
+            .build();
+        // 2. Asociar el validador estricto al mapper
+        mapper.activateDefaultTyping(
+            validator, 
+            ObjectMapper.DefaultTyping.NON_FINAL
+        );
+        return mapper;
+    }
+}
+PA-04-02-640: Deserialización de Objetos e Instanciación Insegura en PHP mediante PHP Archive (PHAR) usando Motores Web (Bypass de Control de Archivos de Configuración)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Garantizar la integridad absoluta del sistema de persistencia y la estructura física de servidores que ejecutan aplicaciones monolíticas distribuidas en la nube.
+1. Contexto y Detalle Técnico
+Las implementaciones PHP que procesan archivos comprimidos mediante clases integradas del lenguaje como PharData o métodos de serialización de metadatos de configuración pueden verse expuestas a la ejecución involuntaria de código si la lógica de procesamiento no valida previamente la firma del empaquetado comprimido.
+La inserción de cabeceras binarias corruptas altera el puntero del analizador sintáctico del motor del servidor web, induciendo caídas de ejecución y la instanciación forzosa de clases que interactúan con descriptores de persistencia.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Deshabilitar por completo la opción de ejecución y escritura de archivos Phar configurando de forma estricta phar.readonly = On en la configuración general php.ini.
+[ ] Validar la firma digital de los archivos de extensión .phar o similares utilizando certificados criptográficos antes de permitir operaciones de extracción o lectura de metadatos.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (PHP)
+PHP
+// BIEN: Función de análisis seguro para empaquetados PharData que exige firma digital
+// estricta del fabricante y valida el origen criptográfico antes de interactuar con el recurso.
+function processPharArchiveSecure(string $filePath): void {
+    if (!file_exists($filePath)) {
+        throw new InvalidArgumentException("Archive file target not found.");
+    }
+    try {
+        // 1. Inicializar la clase de manejo de archivo asegurándose de que phar.readonly esté activado en php.ini
+        $phar = new Phar($filePath);
+        // 2. Verificar criptográficamente la firma del archivo (ej. SHA-256 o SHA-512)
+        $signature = $phar->getSignature();
+        if ($signature['hash_type'] !== 'SHA-256' && $signature['hash_type'] !== 'SHA-512') {
+            throw new SecurityException("Block processing of non-cryptographically signed archive.");
+        }
+        // 3. Evitar operaciones iterativas complejas que resuelvan metadatos dinámicos
+        // Procesamiento seguro una vez superadas las fases criptográficas.
+    } catch (UnexpectedValueException $e) {
+        throw new SecurityException("Archive execution error, potential signature corruption.");
+    }
+}

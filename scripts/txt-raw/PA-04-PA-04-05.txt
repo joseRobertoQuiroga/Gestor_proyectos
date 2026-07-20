@@ -1,0 +1,513 @@
+﻿ubdominio 4.5: Criptografía, Protección de Datos y Gestión de Secretos (PA-04-05-681 a 700)
+Este subdominio define las especificaciones de diseño, desarrollo y control de calidad obligatorias para la implementación de mecanismos criptográficos robustos, la protección de información sensible en tránsito y reposo, y el manejo seguro de secretos dentro del ciclo de vida de la aplicación, bajo el estándar de producción extrema (RULE-0001).
+PA-04-05-681: Uso de Algoritmos de Hash Débiles o Inadecuados para Contraseñas (Weak Password Hashing)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-916 (Use of Password Hash with Insufficient Computational Effort)
+Métricas Operacionales: Garantizar que el 100% de las contraseñas de los usuarios estén almacenadas mediante funciones hash criptográficas resistentes a ataques de fuerza bruta y hardware especializado (ASICs/GPUs).
+1. Contexto y Detalle Técnico
+El uso de algoritmos rápidos (como MD5, SHA-1, SHA-256 o SHA-512) para el hash de contraseñas es severamente inseguro debido a la facilidad con la que pueden ser vulnerados mediante ataques de diccionario de alta velocidad basados en GPU. Se exige el uso de algoritmos con factor de coste de memoria, tiempo y paralelismo ajustable, tales como Argon2id (perfil preferido por el estándar OWASP) o, en su defecto, bcrypt o PBKDF2 con configuraciones de seguridad extremas.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir el almacenamiento de contraseñas usando MD5, SHA-1, SHA-256 o SHA-512 sin factor de estiramiento de clave.
+[ ] Forzar el uso de Argon2id configurado con parámetros seguros mínimos (m=65536 KB, t=3 iteraciones, p=4 de paralelismo) o bcrypt con un factor de coste mínimo de 12.
+[ ] Generar un salt criptográficamente seguro de manera única por cada contraseña antes de aplicar el hash.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / hashlib)
+Python
+# MAL: Uso de SHA-256 plano para contraseñas. 
+# Expuesto a ataques de fuerza bruta ultra veloces.
+import hashlib
+def hash_password_insecure(password: str) -> str:
+    return hashlib.sha256(password.encode()).hexdigest()
+Código Optimizado (Python / argon2-cffi)
+Python
+# BIEN: Uso de Argon2id con parámetros recomendados por OWASP
+from argon2 import PasswordHasher
+# Configuración con parámetros robustos de coste de CPU, memoria y paralelismo
+ph = PasswordHasher(
+    time_cost=3,      # Número de pasadas (t)
+    memory_cost=65536, # Memoria asignada en KB (m)
+    parallelism=4      # Hilos concurrentes del proceso (p)
+)
+def hash_password_secure(password: str) -> str:
+    # Argon2 genera automáticamente un salt único de alta entropía por cada contraseña
+    return ph.hash(password)
+def verify_password_secure(hash_value: str, password: str) -> bool:
+    try:
+        return ph.verify(hash_value, password)
+    except Exception:
+        return False
+PA-04-05-682: Hardcoding de Credenciales y Claves Criptográficas en el Código Fuente (Hardcoded Secrets)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-798 (Use of Hardcoded Credentials)
+Métricas Operacionales: Reducción a 0% de secretos, tokens o claves criptográficas almacenados en texto plano dentro del repositorio de código.
+1. Contexto y Detalle Técnico
+Almacenar credenciales de bases de datos, llaves de APIs o certificados SSL directamente en el código fuente o archivos de configuración estáticos expone críticamente al sistema a intrusiones si el código se filtra o es accedido por personal no autorizado. Los secretos deben extraerse dinámicamente en tiempo de ejecución desde variables de entorno seguras o desde un gestor de secretos (Secret Manager).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar herramientas de análisis estático en los pipelines de CI/CD (como Gitleaks, GitGuardian o TruffleHog) para evitar la subida de secretos al control de versiones.
+[ ] Cargar configuraciones sensibles en memoria usando variables de entorno cargadas en entornos aislados de contenedores.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js)
+TypeScript
+// MAL: Datos de conexión e API keys directamente escritos en el código
+const dbConfig = {
+    host: "production-db.internal",
+    user: "admin_user",
+    password: "SuperSecretPassword2026!"
+};
+const apiKey = "sk_live_51Msz8B...";
+Código Optimizado (Node.js con inyección de variables de entorno)
+TypeScript
+// BIEN: Extracción dinámica de variables de entorno cargadas de forma segura por el runtime
+import dotenv from 'dotenv';
+dotenv.config();
+// Se valida que las variables críticas existan en el entorno al inicializar la aplicación
+const dbPassword = process.env.DB_PASSWORD;
+const stripeKey = process.env.STRIPE_API_KEY;
+if (!dbPassword || !stripeKey) {
+    throw new Error("Fallo Crítico: Variables de entorno de seguridad ausentes.");
+}
+const secureDbConfig = {
+    host: process.env.DB_HOST || "localhost",
+    user: process.env.DB_USER || "app_user",
+    password: dbPassword
+};
+PA-04-05-683: Uso de Criptografía Simétrica Insegura / Cifrado de Flujo Débil (Weak Cryptographic Encryption)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-327 (Use of a Broken or Risky Cryptographic Algorithm)
+Métricas Operacionales: Exclusión total de algoritmos obsoletos (como DES, 3DES, RC4) y modos de cifrado vulnerables (como AES-ECB) de todos los flujos lógicos.
+1. Contexto y Detalle Técnico
+El cifrado en modo ECB (Electronic Codebook) es intrínsecamente inseguro porque encripta bloques idénticos de datos en bloques idénticos de texto cifrado, lo que preserva patrones del texto original (fuga de información). De igual manera, algoritmos como RC4 o DES están rotos. Se debe forzar el uso de AES-GCM (Galois/Counter Mode) por proporcionar confidencialidad e integridad autenticada (AEAD).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que el cifrado simétrico utilice AES con longitud de clave de al menos 256 bits en modo GCM.
+[ ] Generar un Vector de Inicialización (IV) criptográficamente fuerte de forma única por cada operación de cifrado y nunca reutilizarlo bajo la misma clave.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Go / AES-ECB)
+Go
+// MAL: Uso de AES en modo ECB o reutilización de IVs fijos. No garantiza confidencialidad real.
+package main
+import "crypto/aes"
+func encryptECB(key []byte, plaintext []byte) []byte {
+cipher, _ := aes.NewCipher(key)
+ciphertext := make([]byte, len(plaintext))
+cipher.Encrypt(ciphertext, plaintext) // AES plano procesa por bloques sin aleatoriedad
+return ciphertext
+}
+Código Optimizado (Go / AES-GCM)
+Go
+// BIEN: Uso de AES-256-GCM con Vector de Inicialización aleatorio de un solo uso (nonce)
+package main
+import (
+"crypto/aes"
+"crypto/cipher"
+"crypto/rand"
+"errors"
+"io"
+)
+func EncryptGCM(key []byte, plaintext []byte) ([]byte, error) {
+block, err := aes.NewCipher(key)
+if err != nil {
+return nil, err
+}
+// Crear el cifrador de modo GCM
+aesgcm, err := cipher.NewGCM(block)
+if err != nil {
+return nil, err
+}
+// Generar un nonce (IV) seguro de 12 bytes
+nonce := make([]byte, aesgcm.NonceSize())
+if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+return nil, err
+}
+// El resultado del cifrado se antepone con el nonce para facilitar el descifrado seguro
+ciphertext := aesgcm.Seal(nonce, nonce, plaintext, nil)
+return ciphertext, nil
+}
+PA-04-05-684: Generación de Números Pseudoaleatorios Inseguros (Insecure PRNG)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-338 (Use of Cryptographically Weak Pseudo-Random Number Generator)
+Métricas Operacionales: Garantizar que el 100% de los tokens de sesión, códigos de restablecimiento y secretos temporales se generen con entropía criptográfica del sistema.
+1. Contexto y Detalle Técnico
+El uso de funciones matemáticas de generación aleatoria estándar (como Math.random() en JavaScript, java.util.Random en Java o random en Python) utiliza fórmulas matemáticas deterministas basadas en semillas predecibles. Un atacante capaz de observar un conjunto de salidas puede predecir las futuras llaves generadas. Se exige el uso exclusivo de módulos generadores criptográficamente seguros (CSPRNG) que interactúen con la entropía del sistema operativo.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No utilizar generadores pseudoaleatorios estándar del lenguaje para la creación de tokens, UUIDs de seguridad, hashes o llaves simétricas.
+[ ] Forzar el uso del módulo crypto de Node.js, secrets en Python o java.security.SecureRandom en Java.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: Math.random() no provee aleatoriedad segura. 
+// Un atacante puede adivinar tokens de recuperación generados de esta forma.
+const insecureToken = Math.random().toString(36).substring(2, 15);
+Código Optimizado (JavaScript / CSPRNG)
+JavaScript
+// BIEN: Uso del módulo crypto nativo para generar aleatoriedad fuerte por hardware/OS
+import { randomBytes } from 'crypto';
+export function generateSecureToken(length: number = 32): string {
+    // Generación de bytes criptográficamente fuertes e independientes de semillas predecibles
+    return randomBytes(length).toString('hex');
+}
+PA-04-05-685: Almacenamiento de Información Sensible en Logs del Servidor (Sensitive Data Logging)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-532 (Insertion of Sensitive Information into Log File)
+Métricas Operacionales: Garantizar la ausencia de datos sensibles como contraseñas, PINs, tarjetas bancarias o tokens JWT en los servidores de logs centralizados.
+1. Contexto y Detalle Técnico
+Almacenar involuntariamente información que comprometa la identidad o finanzas de los usuarios en trazas de logs expone los datos a todos los analistas y sistemas que consumen o ingieren dichos archivos. Se debe implementar sanitización activa a nivel de logger o middleware para enmascarar o purgar propiedades identificadas como sensibles.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Diseñar filtros e interceptores en la capa de logs de la aplicación para redactar campos críticos (tales como password, cvv, credit_card_number, token).
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Winston Masking)
+TypeScript
+import winston from 'winston';
+const SENSITIVE_FIELDS = ['password', 'token', 'cvv', 'cardNumber'];
+// BIEN: Formateador personalizado para enmascarar parámetros del JSON de logs de forma proactiva
+const maskFormat = winston.format((info) => {
+    const maskValues = (obj: any): any => {
+        if (!obj || typeof obj !== 'object') return obj;
+        for (const key in obj) {
+            if (SENSITIVE_FIELDS.includes(key)) {
+                obj[key] = '[REDACTED_SECURE_DATA]';
+            } else if (typeof obj[key] === 'object') {
+                obj[key] = maskValues(obj[key]);
+            }
+        }
+        return obj;
+    };
+    return maskValues(info);
+});
+const logger = winston.createLogger({
+    format: winston.format.combine(
+        maskFormat(),
+        winston.format.json()
+    ),
+    transports: [new winston.transports.Console()]
+});
+PA-04-05-686: Falta de Rotación de Secretos y Caducidad de Credenciales de Servicios (Hard Secrets Expiry)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-798 (Use of Hardcoded Credentials)
+Métricas Operacionales: Garantizar que todas las claves de integración con terceros y tokens de servicios expiren o se roten de forma automatizada cada 90 días o menos.
+1. Contexto y Detalle Técnico
+El uso persistente e inalterado de llaves criptográficas incrementa drásticamente la probabilidad de compromiso por fuga pasiva. Las arquitecturas modernas deben emplear mecanismos de rotación automatizada conectando la aplicación con APIs dinámicas de proveedores de identidades o Secret Managers (como HashiCorp Vault, AWS Secrets Manager o Azure Key Vault) con renovación de leases a corto plazo.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar el aprovisionamiento dinámico de credenciales temporales o rotadas de forma automatizada.
+[ ] No persistir llaves de largo plazo en archivos de entorno locales de producción.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / AWS Secrets Manager)
+Python
+# BIEN: Consulta activa del secreto a un gestor central en runtime en lugar de usar variables estáticas persistentes.
+# Esto permite la rotación asíncrona del secreto sin apagar o reconstruir la aplicación.
+import boto3
+import json
+from botocore.exceptions import ClientError
+def get_dynamic_secret(secret_name: str) -> dict:
+    session = boto3.session.Session()
+    client = session.client(service_name='secretsmanager')
+    try:
+        get_secret_value_response = client.get_secret_value(SecretId=secret_name)
+        # Retorna el secreto mapeado más reciente
+        return json.loads(get_secret_value_response['SecretString'])
+    except ClientError as e:
+        raise RuntimeError("No fue posible recuperar el secreto activo.") from e
+PA-04-05-687: Uso Inseguro de Criptografía de Clave Pública / Tamaños de Llave Insuficientes (Weak Key Length)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-326 (Inadequate Encryption Strength)
+Métricas Operacionales: Garantizar que toda firma o cifrado asimétrico en producción use tamaños de llave que impidan la factorización computacional rápida.
+1. Contexto y Detalle Técnico
+El uso de claves asimétricas RSA de tamaños inferiores a 2048 bits (como 1024 bits) ya no se considera seguro debido a las capacidades actuales de cómputo. El estándar industrial exige llaves RSA de al menos 3072 o 4048 bits, o preferiblemente algoritmos basados en curvas elípticas (como ECDSA o Ed25519 con curvas secp256r1 o Curve25519 respectivamente).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Forzar un tamaño de llave RSA mínimo de 3072 bits en la generación de claves para cifrados y firmas digitales de JWT o payloads.
+[ ] Transicionar a algoritmos de curvas elípticas (ECC) para mejorar el rendimiento y la seguridad del cifrado asimétrico.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / Cryptography RSA Generation)
+Python
+# BIEN: Generación de llaves RSA con longitud de bits segura (>= 3072 bits)
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization
+def generate_secure_rsa_keys():
+    private_key = rsa.generate_private_key(
+        public_exponent=65537,
+        key_size=3072 # Tamaño mínimo recomendado para resistencia de cómputo de largo plazo
+    )
+    return private_key
+PA-04-05-688: Fuga de Datos por Cifrado de Longitud Constante sin Relleno Seguro (Cipher Padding Oracle Attacks)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-326 (Inadequate Encryption Strength)
+Métricas Operacionales: Eliminación absoluta del uso de cifrados de bloque bajo esquemas vulnerables de padding tipo PKCS#7 sin firma.
+1. Contexto y Detalle Técnico
+Los cifrados de bloque tradicionales (como AES en modo CBC) requieren que los mensajes tengan un tamaño múltiplo del bloque. Para lograr esto se añade relleno (padding). Si la aplicación devuelve errores detallados que indican fallos de descifrado debidos al padding ("Padding Error"), un atacante puede explotar un ataque de oráculo de relleno (Padding Oracle Attack) para descifrar el texto cifrado sin conocer la llave secreta, bloque por bloque.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No utilizar AES-CBC a menos que esté estrictamente firmado con HMAC (Encrypt-then-MAC).
+[ ] Emplear modos AEAD (AES-GCM o ChaCha20-Poly1305) que combinan cifrado y firma de integridad en el mismo paso nativo, evitando el análisis de oráculos de relleno.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / ChaCha20-Poly1305 AEAD)
+TypeScript
+import { createCipheriv, createDecipheriv, randomBytes } from 'crypto';
+// BIEN: El cifrado ChaCha20-Poly1305 es de tipo AEAD y no utiliza rellenos propensos a ataques de oráculo
+export function encryptChaCha(plaintext: Buffer, key: Buffer): { ciphertext: Buffer, nonce: Buffer, tag: Buffer } {
+    const nonce = randomBytes(12); // Nonce único de un solo uso
+    const cipher = createCipheriv('chacha20-poly1305', key, nonce, { authTagLength: 16 });
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const tag = cipher.getAuthTag(); // Firma de integridad que protege de oráculos de descifrado
+    return { ciphertext, nonce, tag };
+}
+PA-04-05-689: Exposición de Claves Criptográficas en Archivos Temporales / Swap Space (In-Memory Leakage)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-316 (Cleartext Storage of Sensitive Information in Memory)
+Métricas Operacionales: Minimización del tiempo de retención de secretos crudos en memoria virtual volatilizable del servidor.
+1. Contexto y Detalle Técnico
+Los objetos de cadenas de texto estándar (como String en Java, .NET o JavaScript) son inmutables en memoria y no pueden borrarse de forma explícita por el desarrollador, dependiendo del recolector de basura (Garbage Collector). Si la memoria de la aplicación se escribe en el espacio de intercambio (Swap) de un disco duro debido a un volcado de memoria, las contraseñas e identificadores de seguridad pueden ser extraídos en texto plano por un atacante local.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar matrices de caracteres mutables (char[] o byte[]) para contener secretos y sobreescribirlos de manera destructiva con ceros inmediatamente después de su uso criptográfico.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Java / Borrado explícito de arrays)
+Java
+// BIEN: Almacenamiento mutable que permite la destrucción y limpieza explícita de memoria inmediata
+import java.util.Arrays;
+public class MemoryClearance {
+    public void processCredentials(char[] password) {
+        try {
+            // Realizar procesos criptográficos lógicos con la contraseña
+            authenticateWithHardware(password);
+        } finally {
+            // Borrado físico de la estructura de datos en memoria para mitigar dumpings de heap
+            Arrays.fill(password, '0');
+        }
+    }
+    private void authenticateWithHardware(char[] password) {
+        // ...
+    }
+}
+PA-04-05-690: Falta de Validación y Vinculación de Certificados SSL/TLS (Insufficient Certificate Validation / MitM)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-295 (Improper Certificate Validation)
+Métricas Operacionales: Garantizar que todas las llamadas salientes HTTP a APIs externas comprueben la autenticidad, confianza y vigencia del certificado del servidor remoto.
+1. Contexto y Detalle Técnico
+El uso de configuraciones que ignoran errores de certificados SSL/TLS (como habilitar opciones que omiten el descarte de nombres de host incorrectos o entidades emisoras no confiables) desactiva la protección de cifrado en tránsito, facilitando ataques de intermediario (Man-in-the-Middle) donde un atacante intercepta o altera los payloads corporativos transmitidos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que el parámetro rejectUnauthorized o equivalente en clientes HTTP de producción esté siempre configurado en true.
+[ ] Prohibir la desactivación deliberada de las validaciones de nombres de host TLS.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / Axios)
+TypeScript
+// MAL: Desactivar explícitamente las protecciones SSL permite la captura y lectura de datos
+import axios from 'axios';
+import https from 'https';
+const insecureAgent = new https.Agent({  
+  rejectUnauthorized: false // Permite MitM al aceptar certificados auto-firmados
+});
+axios.get('https://api.partner.com/data', { httpsAgent: insecureAgent });
+Código Optimizado (Node.js / Axios)
+TypeScript
+// BIEN: Forzar la verificación estricta de la firma y validez de la cadena de confianza TLS
+import axios from 'axios';
+import https from 'https';
+const secureAgent = new https.Agent({  
+  rejectUnauthorized: true, // Validación obligatoria contra autoridades de certificación (CAs) raíz
+  minVersion: 'TLSv1.3'     // Forzar TLSv1.3 para descartar vulnerabilidades de protocolos antiguos
+});
+axios.get('https://api.partner.com/data', { httpsAgent: secureAgent });
+PA-04-05-691: Uso de Criptografía de Curva Elíptica Vulnerable (Weak Elliptic Curves)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-327 (Use of a Broken or Risky Cryptographic Algorithm)
+Métricas Operacionales: Impedir el uso de curvas no estándar o con vulnerabilidades estructurales conocidas.
+1. Contexto y Detalle Técnico
+La criptografía de curva elíptica ofrece excelente seguridad con tamaños de clave reducidos. No obstante, curvas elípticas como las propuestas por ciertos estándares antiguos, o variantes con constantes arbitrarias inexplicadas, son sospechosas de poseer debilidades explotables o puertas traseras lógicas. Se debe estandarizar el uso de curvas ampliamente analizadas y robustas de nivel industrial, tales como secp256r1 (P-256) o Curve25519.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Usar estrictamente las curvas secp256r1 (NIST P-256) o Curve25519 en configuraciones de TLS, SSH y firmas de la aplicación.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go / Curve25519)
+Go
+package main
+import (
+"crypto/ed25519"
+"crypto/rand"
+)
+// BIEN: Generación segura de par de claves para firma digital usando la curva Ed25519
+func GenerateEd25519KeyPair() (ed25519.PublicKey, ed25519.PrivateKey, error) {
+pub, priv, err := ed25519.GenerateKey(rand.Reader)
+if err != nil {
+return nil, nil, err
+}
+return pub, priv, nil
+}
+PA-04-05-692: Reutilización Insegura de Semillas y Nonces en Algoritmos Criptográficos (Nonce Reuse)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-323 (Reusing a Nonce, Key, or Initialization Vector)
+Métricas Operacionales: Prevención de ataques de decodificación analítica por reutilización de estados criptográficos.
+1. Contexto y Detalle Técnico
+Algoritmos de cifrado simétrico modernos y de cifrado autenticado como AES-GCM o ChaCha20-Poly1305 pierden de forma catastrófica su capacidad de ocultamiento e integridad si se utiliza el mismo número de un solo uso (nonce) con la misma clave en múltiples mensajes. Si esto ocurre, un atacante pasivo puede reconstruir el flujo completo de texto cifrado para descifrar otros payloads de la red.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que el nonce/IV de cada llamada de cifrado se genere exclusivamente mediante un CSPRNG y nunca se use una secuencia fija de contadores expuesta.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / PyCryptodome AES-GCM)
+Python
+# BIEN: El módulo genera automáticamente un nonce fuerte y aleatorio por llamada de cifrado si no se provee uno fijo
+from Cryptodome.Cipher import AES
+def encrypt_aes_gcm_safe(key: bytes, plaintext: bytes) -> tuple[bytes, bytes, bytes]:
+    # El propio constructor de PyCryptodome autogenera el nonce seguro y único de 16 bytes por defecto
+    cipher = AES.new(key, AES.MODE_GCM)
+    ciphertext, tag = cipher.encrypt_and_digest(plaintext)
+    return ciphertext, cipher.nonce, tag
+PA-04-05-693: Exposición de Datos Sensibles por Falta de Enmascaramiento de Datos en Reposo (Data Masking)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-312 (Cleartext Storage of Sensitive Information)
+Métricas Operacionales: Reducción de la visualización de datos confidenciales por parte de operadores internos y personal administrativo.
+1. Contexto y Detalle Técnico
+El almacenamiento persistente de datos altamente sensibles (como números de tarjetas bancarias, números de seguridad social o teléfonos de contacto) debe ser legible en su totalidad únicamente para procesos operativos autorizados que requieran esa información de manera indispensable. Para el resto de vistas del sistema o integraciones externas, el dato debe enmascararse en la base de datos o en la capa de persistencia de salida.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar funciones de enmascaramiento lógico en los modelos que devuelvan formatos seguros (ej. ************1234).
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Clase de utilidad estricta para enmascarar datos estructurados antes de mostrarlos o persistirlos sin cifrado
+export class DataMasker {
+    public static maskCreditCard(cardNumber: string): string {
+        const cleanNumber = cardNumber.replace(/\D/g, '');
+        if (cleanNumber.length < 4) return '****';
+        // Conservar únicamente los últimos 4 dígitos visibles
+        const lastFour = cleanNumber.slice(-4);
+        return '************' + lastFour;
+    }
+}
+PA-04-05-694: Ataque de Temporización en Validaciones Criptográficas (Timing Attacks)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-208 (Screening Level Information Leak Through Timing Difference)
+Métricas Operacionales: Garantizar que la comparación de hashes, firmas de seguridad y tokens se realice en tiempo constante.
+1. Contexto y Detalle Técnico
+Al comparar strings o tokens sensibles de forma estándar (como un operador ===), las funciones regresan tan pronto como detectan un carácter que no coincide. Esto genera sutiles diferencias de velocidad (milisegundos) que permiten a un atacante inferir qué caracteres son correctos y cuáles no, deduciendo firmas criptográficas o llaves de API carácter por carácter.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Forzar el uso de comparaciones con tiempo constante (Double-HMAC o comparación bit a bit estricta) para toda validación de tokens o firmas.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js)
+TypeScript
+// MAL: El operador de igualdad estándar interrumpe el bucle de inmediato al primer byte diferente.
+// Expone el sistema a ataques de cronometrado o temporización de precisión.
+const isMatch = (tokenA === tokenB);
+Código Optimizado (Node.js / crypto)
+TypeScript
+// BIEN: Uso de timingSafeEqual nativo de crypto para realizar comparaciones de tiempo constante
+import { timingSafeEqual } from 'crypto';
+export function compareTokensSecurely(tokenA: string, tokenB: string): boolean {
+    const bufA = Buffer.from(tokenA, 'utf-8');
+    const bufB = Buffer.from(tokenB, 'utf-8');
+    // Se exige que ambas cadenas tengan la misma longitud antes de la comparación segura
+    if (bufA.length !== bufB.length) {
+        return false;
+    }
+    // Compara todos los bytes de forma exhaustiva independientemente de dónde ocurra la primera diferencia
+    return timingSafeEqual(bufA, bufB);
+}
+PA-04-05-695: Uso de Modos de Cifrado sin Autenticación para Datos Persistentes (Cifrado Simétrico No Autenticado)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-353 (Missing Message Authentication Code)
+Métricas Operacionales: Asegurar que los datos cifrados en bases de datos no puedan ser manipulados o modificados de forma silenciosa por terceros con acceso físico a la base de datos.
+1. Contexto y Detalle Técnico
+Cifrar información únicamente con modos como AES-CBC o AES-CTR asegura la confidencialidad pero no la integridad. Un atacante con la capacidad de modificar los bits del texto cifrado en la base de datos puede alterar la información de forma calculada, provocando que al descifrarse se ejecuten acciones no deseadas o inyecciones de datos en el backend sin levantar alarmas de descifrado.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Requerir que todo esquema de cifrado implementado use de forma exclusiva algoritmos del tipo AEAD (Authenticated Encryption with Associated Data).
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go / ChaCha20-Poly1305)
+Go
+// BIEN: Uso de un cifrador autenticado que valida la firma de integridad del payload antes de procesar el descifrado
+package main
+import (
+"golang.org/x/crypto/chacha20poly1305"
+"errors"
+)
+func DecryptPayloadAuthenticated(key []byte, ciphertext []byte, nonce []byte) ([]byte, error) {
+aead, err := chacha20poly1305.New(key)
+if err != nil {
+return nil, err
+}
+// Decrypt verifica automáticamente la integridad de los datos de forma síncrona con Poly1305
+plaintext, err := aead.Open(nil, nonce, ciphertext, nil)
+if err != nil {
+// Si los datos fueron modificados, el descifrado falla inmediatamente sin retornar datos corruptos
+return nil, errors.New("falla de integridad: texto cifrado manipulado")
+}
+return plaintext, nil
+}
+PA-04-05-696: Falta de Configuración de Cabeceras de Seguridad TLS en el Transporte de Datos (HSTS)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-523 (Unprotected Transport of System Credentials)
+Métricas Operacionales: Garantizar que los navegadores web establezcan conexiones cifradas TLS de manera estricta y sin reenvíos a HTTP.
+1. Contexto y Detalle Técnico
+Si una aplicación web no envía la cabecera Strict-Transport-Security (HSTS), los navegadores pueden continuar enviando solicitudes iniciales de red mediante el protocolo inseguro HTTP plano, exponiendo la sesión y las cookies del usuario a ataques de secuestro antes de redireccionar a HTTPS.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Forzar el envío del header HSTS con un periodo de duración robusto (max-age de al menos un año) y la opción includeSubDomains.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Nginx Server Block)
+Nginx
+# BIEN: Forzar a nivel de servidor web el uso mandatorio y exclusivo de HTTPS para el dominio y subdominios
+server {
+    listen 443 ssl http2;
+    server_name app.mycorp.com;
+    # HSTS previene la degradación de conexiones a HTTP (SSL Stripping)
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains; preload" always;
+}
+PA-04-05-697: Exposición Insegura de Secretos de la Aplicación en Variables del Sistema (Runtime Secrets Leakage)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-538 (Insertion of Sensitive Information into External File)
+Métricas Operacionales: Evitar la fuga de secretos del entorno a través de trazas de errores o dashboards de depuración.
+1. Contexto y Detalle Técnico
+Aunque almacenar secretos en variables de entorno es mejor que hardcodearlos, las variables de entorno (process.env o os.environ) a menudo se exponen de forma involuntaria mediante páginas de diagnóstico de errores (como Django Debug Page o PHPinfo) o se heredan de manera descontrolada por subprocesos hijos no privilegiados.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Deshabilitar de forma absoluta toda pantalla o terminal de depuración en entornos productivos.
+[ ] Limitar el paso de variables de entorno heredadas a subprocesos secundarios del sistema operativo.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go)
+Go
+package main
+import (
+"os"
+"os/exec"
+)
+func ExecuteSubprocessSecure() {
+cmd := exec.Command("tar", "-czf", "backup.tar.gz", "/data")
+// BIEN: No heredar las variables de entorno del proceso padre (que contienen claves de BD)
+// Se asocia únicamente un entorno limpio y restringido de variables para el proceso secundario
+cmd.Env = []string{"PATH=/usr/bin:/bin"} 
+cmd.Run()
+}
+PA-04-05-698: Uso de Protocolos de Cifrado TLS Obsoletos o Desactualizados (Weak TLS Versions)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-327 (Use of a Broken or Risky Cryptographic Algorithm)
+Métricas Operacionales: Cierre de conexiones TLS de versiones obsoletas como SSLv2, SSLv3, TLS 1.0 y TLS 1.1.
+1. Contexto y Detalle Técnico
+Las versiones de protocolos TLS inferiores a la versión 1.2 poseen vulnerabilidades conocidas ante múltiples ataques criptográficos históricos (como BEAST, POODLE, CRIME). Los estándares contemporáneos exigen limitar las negociaciones a conexiones basadas de forma estricta en TLS 1.2 y TLS 1.3.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar los balanceadores de carga y proxies inversos de manera que rechacen conexiones SSL y TLS por debajo de la versión 1.2 de forma mandatoria.
+3. Plantilla de Mitigación y Corrección
+Configuración de Mitigación (Nginx)
+Nginx
+# BIEN: Limitación estricta de la suite de protocolos y cifrados autorizados para la negociación TLS
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_prefer_server_ciphers on;
+# Excluir de forma absoluta suites de cifrado débiles como RC4, 3DES o nulas (NULL)
+ssl_ciphers 'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305';
+PA-04-05-699: Almacenamiento Inseguro de Claves Privadas de Infraestructura de Clave Pública (Weak Private Key Storage)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-320 (Problem with Cryptographic Key Use)
+Métricas Operacionales: Garantizar que las claves privadas usadas para firmar o cifrar no se almacenen de forma desprotegida en directorios web o servidores sin control de accesos de sistema.
+1. Contexto y Detalle Técnico
+Almacenar archivos .pem o .key con privilegios de lectura abiertos para cualquier usuario del sistema operativo facilita el robo de identidad por parte de procesos o atacantes con accesos de baja categoría. Los archivos de llaves deben estar estrictamente cifrados en reposo o protegidos por listas de control de acceso de bajo nivel (POSIX permissions).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que todos los archivos de claves privadas en servidores Linux tengan configurados permisos restrictivos estrictos (chmod 600 o chmod 400).
+3. Plantilla de Mitigación y Corrección
+Comando de Mitigación (Linux Bash)
+Bash
+# BIEN: Configurar la lectura del archivo de llaves privadas única y exclusivamente para el propietario (Root/Admin)
+chmod 600 /etc/ssl/private/corporate_app.key
+PA-04-05-700: Almacenamiento Inseguro de Backups Criptográficos / Fugas de Depósitos de Respaldos (Unencrypted Backups)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-311 (Missing Encryption of Sensitive Data)
+Métricas Operacionales: Asegurar que el 100% de las copias de seguridad de la base de datos de producción se realicen con cifrado nativo simétrico fuerte antes de su almacenamiento en repositorios de almacenamiento históricos.
+1. Contexto y Detalle Técnico
+Incluso si la aplicación cifra en tiempo real y protege sus conexiones de red, la exfiltración de copias de seguridad sin cifrar de las bases de datos permite a los atacantes eludir todas las defensas y reconstruir el estado íntegro de la aplicación de manera pasiva. Los dumps o backups deben ser cifrados en el momento de su compilación utilizando llaves no accesibles en los mismos servidores de persistencia.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Forzar el cifrado de todas las bases de datos a nivel de motor de almacenamiento (Transparent Data Encryption - TDE).
+[ ] Aplicar compresión y cifrado fuerte simétrico (como AES-256) sobre cada archivo generado en los scripts automatizados de backups de los servidores de persistencia.
+3. Plantilla de Mitigación y Corrección
+Comando de Respaldo Seguro (PostgreSQL + OpenSSL Encryption)
+Bash
+# BIEN: Creación de un respaldo de base de datos cifrado simétricamente con AES-256-CBC en una sola línea de ejecución.
+# La clave de cifrado de backup se debe gestionar de forma separada del servidor de la base de datos.
+pg_dump -U production_db_user mycorp_prod_db | openssl enc -aes-256-cbc -salt -pbkdf2 -out /var/backups/db_backup_$(date +%F).sql.enc -pass file:/etc/keys/backup_encryption.key

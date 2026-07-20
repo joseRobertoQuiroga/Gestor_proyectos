@@ -1,0 +1,539 @@
+﻿Código Optimizado (TypeScript)
+TypeScript
+function matchLogsToUsersOptimized(users: User[], logs: Log[]): any[] {
+    // Reducción a búsqueda en Hash Table O(1)
+    const userMap = new Map<string, string>(users.map(u => [u.id, u.name]));
+    const result: any[] = [];
+    for (let i = 0; i < logs.length; i++) {
+        const log = logs[i];
+        const userName = userMap.get(log.userId);
+        if (userName) {
+            result.push({
+                userId: log.userId,
+                action: log.action,
+                userName: userName
+            });
+        }
+    }
+    return result;
+}
+PA-01-01-002: Problema de Consultas SQL/ORM N+1 dentro de Bucles Iterativos
+Severidad: Crítica
+Mapeo CWE: CWE-400 / CWE-1053
+Métricas Operacionales: Saturación del pool de conexiones del DBMS. Latencia de red exponencial.
+Código Vulnerable (Python / SQLAlchemy)
+Python
+def get_user_orders_vulnerable(session):
+    users = session.query(User).all()
+    data = []
+    for user in users:
+        # Genera una consulta SQL individual por cada iteración (N consultas extra)
+        orders = session.query(Order).filter(Order.user_id == user.id).all()
+        data.append({"user": user.name, "orders_count": len(orders)})
+    return data
+Código Optimizado (Python / SQLAlchemy)
+Python
+from sqlalchemy.orm import joinedload
+def get_user_orders_optimized(session):
+    # Eager loading mediante JOIN indexado en una sola transacción SQL
+    users = session.query(User).options(joinedload(User.orders)).all()
+    return [{"user": user.name, "orders_count": len(user.orders)} for user in users]
+PA-01-01-003: Concatenación de Strings Masivos en Bucles Ineficientes
+Severidad: Media
+Mapeo CWE: CWE-400 (Resource Exhaustion)
+Métricas Operacionales: Re-alocación constante de memoria en el Heap. Fragmentación de memoria.
+Código Vulnerable (Go)
+Go
+func GenerateCSVVulnerable(records []string) string {
+    var result string
+    for _, record := range records {
+        // Genera un nuevo string en memoria y copia todo el contenido anterior en cada iteración: O(N^2)
+        result += record + "\\n"
+    }
+    return result
+}
+Código Optimizado (Go)
+Go
+import "strings"
+func GenerateCSVOptimized(records []string) string {
+    // Uso de strings.Builder con pre-alocación estática para evitar re-alocaciones en el Heap
+    var builder strings.Builder
+    totalSize := 0
+    for _, r := range records {
+        totalSize += len(r) + 1
+    }
+    builder.Grow(totalSize)
+    for _, record := range records {
+        builder.WriteString(record)
+        builder.WriteByte('\\n')
+    }
+    return builder.String()
+}
+PA-01-01-004: Deduplicación de Colecciones mediante Doble Bucle Implícito (indexOf)
+Severidad: Baja-Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Degradación de rendimiento en pipelines de sincronización de datos batch.
+Código Vulnerable (JavaScript)
+JavaScript
+function uniqueElementsVulnerable(arr) {
+    const unique = [];
+    for (let i = 0; i < arr.length; i++) {
+        // arr.indexOf recorre secuencialmente la lista en cada iteración: O(N^2)
+        if (unique.indexOf(arr[i]) === -1) {
+            unique.push(arr[i]);
+        }
+    }
+    return unique;
+}
+Código Optimizado (JavaScript)
+JavaScript
+function uniqueElementsOptimized(arr) {
+    // Estructura Set basada en Hash con costo temporal O(N) lineal
+    return Array.from(new Set(arr));
+}
+PA-01-01-005: Intersección Iterativa Lineal de Conjuntos de Datos Grandes
+Severidad: Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Picos de uso de CPU en endpoints de analítica.
+Código Vulnerable (Python)
+Python
+def intersect_lists_vulnerable(list_a, list_b):
+    # El operador 'in' sobre una lista realiza un escaneo lineal O(M)
+    return [item for item in list_a if item in list_b] # O(N * M)
+Código Optimizado (Python)
+Python
+def intersect_lists_optimized(list_a, list_b):
+    # La conversión a set permite búsquedas O(1) promedio
+    set_b = set(list_b)
+    return [item for item in list_a if item in set_b] # O(N + M)
+PA-01-01-006: Agrupamiento de Datos (Clustering) sin Indexación Previa por Clave
+Severidad: Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Bloqueo del Event Loop en entornos Single-Threaded como Node.js.
+Código Vulnerable (TypeScript)
+TypeScript
+interface Item { category: string; value: number; }
+function groupByCategoryVulnerable(items: Item[]): Record<string, Item[]> {
+    const groups: Record<string, Item[]> = {};
+    items.forEach(item => {
+        // Verificación de llaves lineal o re-escrituras ineficientes
+        if (!Object.keys(groups).includes(item.category)) { // O(K) donde K es número de categorías
+            groups[item.category] = [];
+        }
+        groups[item.category].push(item);
+    });
+    return groups;
+}
+Código Optimizado (TypeScript)
+TypeScript
+function groupByCategoryOptimized(items: Item[]): Record<string, Item[]> {
+    const groups: Record<string, Item[]> = {};
+    for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        // Acceso directo O(1) por propiedad hash del objeto
+        if (groups[item.category] === undefined) {
+            groups[item.category] = [];
+        }
+        groups[item.category].push(item);
+    }
+    return groups;
+}
+PA-01-01-007: Procesamiento Matricial Tridimensional mediante Bucles for Crudos
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Mal uso del caché de la CPU (L1/L2 Cache Misses).
+Código Vulnerable (Python)
+Python
+def process_matrix_vulnerable(matrix_3d):
+    # Tres niveles de anidamiento sin optimizar: O(N * M * P)
+    for i in range(len(matrix_3d)):
+        for j in range(len(matrix_3d[i])):
+            for k in range(len(matrix_3d[i][j])):
+                matrix_3d[i][j][k] *= 1.15
+    return matrix_3d
+Código Optimizado (Python)
+Python
+import numpy as np
+def process_matrix_optimized(matrix_3d):
+    # Vectorización nativa en C mediante NumPy, aprovechando localidad de referencia
+    arr = np.array(matrix_3d)
+    arr *= 1.15
+    return arr.tolist()
+PA-01-01-008: Evaluación Iterativa Redundante de Distancias o Funciones de Costo
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Elevado consumo de vCPU. Lentitud en algoritmos geométricos o espaciales personalizados.
+Código Vulnerable (JavaScript)
+JavaScript
+function findClosestPointsVulnerable(points) {
+    const closest = [];
+    for (let i = 0; i < points.length; i++) {
+        for (let j = 0; j < points.length; j++) {
+            if (i === j) continue;
+            // Cálculo redundante para distancias simétricas (A a B y B a A se calculan dos veces)
+            const dist = Math.sqrt(Math.pow(points[i].x - points[j].x, 2) + Math.pow(points[i].y - points[j].y, 2));
+            if (dist < 5.0) closest.push([points[i], points[j]]);
+        }
+    }
+    return closest;
+}
+Código Optimizado (JavaScript)
+JavaScript
+function findClosestPointsOptimized(points) {
+    const closest = [];
+    const len = points.length;
+    // Optimización triangular: se reduce a la mitad el número de iteraciones (j = i + 1)
+    for (let i = 0; i < len; i++) {
+        const pI = points[i];
+        for (let j = i + 1; j < len; j++) {
+            const pJ = points[j];
+            const distSq = Math.pow(pI.x - pJ.x, 2) + Math.pow(pI.y - pJ.y, 2); // Evitar Math.sqrt costoso
+            if (distSq < 25.0) { // Comparar contra el cuadrado del umbral
+                closest.push([pI, pJ]);
+            }
+        }
+    }
+    return closest;
+}
+PA-01-01-009: Clonación Profunda de Objetos Grandes dentro de Streams de Datos
+Severidad: Alta
+Mapeo CWE: CWE-789 (Memory Allocation with Excessive Size Value)
+Métricas Operacionales: Recolección de basura (Garbage Collection) agresiva, deteniendo la ejecución del hilo principal (Stop-The-World).
+Código Vulnerable (TypeScript)
+TypeScript
+function processStreamVulnerable(payloads: any[]): any[] {
+    return payloads.map(payload => {
+        // Serialización/Deserialización JSON en cada iteración del stream
+        const copy = JSON.parse(JSON.stringify(payload)); 
+        copy.processedAt = new Date().toISOString();
+        return copy;
+    });
+}
+Código Optimizado (TypeScript)
+TypeScript
+function processStreamOptimized(payloads: any[]): any[] {
+    const len = payloads.length;
+    const result = new Array(len); // Pre-alocación del tamaño del arreglo
+    for (let i = 0; i < len; i++) {
+        const item = payloads[i];
+        // Clonación superficial controlada o estructurada si se conocen los campos
+        result[i] = {
+            id: item.id,
+            data: item.data, // Si los sub-objetos son inmutables o de solo lectura
+            processedAt: new Date().toISOString()
+        };
+    }
+    return result;
+}
+PA-01-01-010: Recálculo Iterativo Ineficiente de Tamaño en Arreglos Dinámicos
+Severidad: Baja-Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Costo de re-alocación interna y copiado de arrays en lenguajes compilados.
+Código Vulnerable (Go)
+Go
+func AppendDataVulnerable(source []int) []int {
+    var target []int
+    for _, val := range source {
+        if val % 2 == 0 {
+            // Provoca que Go expanda dinámicamente el slice en tiempo de ejecución de manera impredecible
+            target = append(target, val) 
+        }
+    }
+    return target
+}
+Código Optimizado (Go)
+Go
+func AppendDataOptimized(source []int) []int {
+    // Pre-alocación de capacidad máxima estimada para evitar re-alocaciones del array subyacente
+    target := make([]int, 0, len(source)) 
+    for i := 0; i < len(source); i++ {
+        if source[i] % 2 == 0 {
+            target = append(target, source[i])
+        }
+    }
+    return target
+}
+PA-01-01-011: Ordenamiento Repetitivo de Sub-arreglos dentro de Ciclos Maestros
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Degradación algorítmica exponencial a $O(N^2 \log N)$.
+Código Vulnerable (Python)
+Python
+def process_rankings_vulnerable(matrix_data):
+    results = []
+    for row in matrix_data:
+        # Ordenamiento total de la fila completa en cada ciclo para extraer solo el top 3
+        row.sort(reverse=True) # O(M log M)
+        results.append(row[:3])
+    return results
+Código Optimizado (Python)
+Python
+import heapq
+def process_rankings_optimized(matrix_data):
+    results = []
+    for row in matrix_data:
+        # Uso de Heaps (Min-Heap / Max-Heap) para extraer elementos top en complejidad O(M log K) donde K = 3
+        results.append(heapq.nlargest(3, row))
+    return results
+PA-01-01-012: Cruzamiento Cartesiano Directo para Validación Cruzada de Datos
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Congelamiento del servicio si las bases de datos superan unos pocos miles de filas.
+Código Vulnerable (TypeScript)
+TypeScript
+interface RecordData { hash: string; content: string; }
+function findDuplicatesCartesian(records: RecordData[]): string[][] {
+    const duplicates: string[][] = [];
+    // O(N^2) puro para buscar elementos coincidentes
+    for (let i = 0; i < records.length; i++) {
+        for (let j = 0; j < records.length; j++) {
+            if (i !== j && records[i].hash === records[j].hash) {
+                duplicates.push([records[i].content, records[j].content]);
+            }
+        }
+    }
+    return duplicates;
+}
+Código Optimizado (TypeScript)
+TypeScript
+function findDuplicatesHashed(records: RecordData[]): string[][] {
+    const groups = new Map<string, string[]>();
+    // Paso único de indexación O(N)
+    for (let i = 0; i < records.length; i++) {
+        const rec = records[i];
+        if (!groups.has(rec.hash)) {
+            groups.set(rec.hash, []);
+        }
+        groups.get(rec.hash)!.push(rec.content);
+    }
+    const duplicates: string[][] = [];
+    for (const [_, contentList] of groups) {
+        if (contentList.length > 1) {
+            duplicates.push(contentList);
+        }
+    }
+    return duplicates;
+}
+PA-01-01-013: Entrada/Salida (I/O) de Archivos de Manera Síncrona dentro de Bucles
+Severidad: Crítica
+Mapeo CWE: CWE-400 / CWE-655
+Métricas Operacionales: Cuello de botella severo de almacenamiento (Disk I/O Bound). Latencia crítica por operaciones de bloqueo del sistema de archivos.
+Código Vulnerable (JavaScript / Node.js)
+JavaScript
+const fs = require('fs');
+function writeLogsVulnerable(events) {
+    for (let i = 0; i < events.length; i++) {
+        // Bloquea el hilo de ejecución por cada evento de manera síncrona
+        fs.appendFileSync('events.log', JSON.stringify(events[i]) + '\\n');
+    }
+}
+Código Optimizado (JavaScript / Node.js)
+JavaScript
+const fs = require('fs');
+function writeLogsOptimized(events) {
+    // Agrupación en buffer de memoria y escritura en un único stream asíncrono continuo
+    const stream = fs.createWriteStream('events.log', { flags: 'a' });
+    let buffer = '';
+    for (let i = 0; i < events.length; i++) {
+        buffer += JSON.stringify(events[i]) + '\\n';
+        if (buffer.length > 64 * 1024) { // Escribir en bloques de 64KB
+            stream.write(buffer);
+            buffer = '';
+        }
+    }
+    if (buffer.length > 0) {
+        stream.write(buffer);
+    }
+    stream.end();
+}
+PA-01-01-014: Búsqueda Exhaustiva en Grafos/Árboles sin Estructuras de Nodos Visitados
+Severidad: Crítica
+Mapeo CWE: CWE-674 (Uncontrolled Recursion / Loop)
+Métricas Operacionales: Bucle infinito en grafos cíclicos o recursión infinita causando caída del servicio.
+Código Vulnerable (Python)
+Python
+def find_path_vulnerable(graph, start, end):
+    # Sin control de nodos visitados: vulnerable a ciclos e ineficiente
+    if start == end:
+        return [start]
+    for node in graph.get(start, []):
+        path = find_path_vulnerable(graph, node, end)
+        if path:
+            return [start] + path
+    return None
+Código Optimizado (Python)
+Python
+def find_path_optimized(graph, start, end, visited=None):
+    if visited is None:
+        visited = set()
+    if start == end:
+        return [start]
+    # Marcado O(1) de nodo visitado para romper bucles cíclicos
+    visited.add(start)
+    for node in graph.get(start, []):
+        if node not in visited:
+            path = find_path_optimized(graph, node, end, visited)
+            if path:
+                return [start] + path
+    return None
+PA-01-01-015: Modificaciones Repetitivas del DOM dentro de Iteradores Directos
+Severidad: Media (Impacto Frontend)
+Mapeo CWE: CWE-1053 (Performance Degradation)
+Métricas Operacionales: Caída de la tasa de refresco de la UI (Frame Drops), parpadeo y consumo excesivo de memoria en cliente.
+Código Vulnerable (JavaScript)
+JavaScript
+function renderListVulnerable(items) {
+    const container = document.getElementById('list-container');
+    items.forEach(item => {
+        const li = document.createElement('li');
+        li.textContent = item.name;
+        // Fuerza el recalculo del layout y repintado (Reflow/Repaint) en cada iteración
+        container.appendChild(li); 
+    });
+}
+Código Optimizado (JavaScript)
+JavaScript
+function renderListOptimized(items) {
+    const container = document.getElementById('list-container');
+    // Uso de DocumentFragment para realizar modificaciones fuera del árbol principal del DOM (In-Memory)
+    const fragment = document.createDocumentFragment();
+    for (let i = 0; i < items.length; i++) {
+        const li = document.createElement('li');
+        li.textContent = items[i].name;
+        fragment.appendChild(li);
+    }
+    // Un solo Reflow/Repaint al insertar el bloque completo
+    container.appendChild(fragment);
+}
+PA-01-01-016: Deserialización Repetitiva de Payloads Criptográficos o JWT en Lotes
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Saturación de recursos criptográficos de la CPU de manera asimétrica.
+Código Vulnerable (TypeScript)
+TypeScript
+import jwt from 'jsonwebtoken';
+function verifyTokensVulnerable(tokens: string[], secret: string): any[] {
+    const validPayloads: any[] = [];
+    tokens.forEach(token => {
+        try {
+            // Operación matemática asimétrica costosa ejecutada de manera repetitiva y secuencial
+            const decoded = jwt.verify(token, secret); 
+            validPayloads.push(decoded);
+        } catch (e) {}
+    });
+    return validPayloads;
+}
+Código Optimizado (TypeScript)
+TypeScript
+import jwt from 'jsonwebtoken';
+async function verifyTokensOptimized(tokens: string[], secret: string): Promise<any[]> {
+    // Uso de Promise.all para permitir el procesamiento paralelo a nivel de runtime o clusters internos
+    const promises = tokens.map(token => {
+        return new Promise((resolve) => {
+            jwt.verify(token, secret, (err, decoded) => {
+                if (err) resolve(null);
+                else resolve(decoded);
+            });
+        });
+    });
+    const results = await Promise.all(promises);
+    return results.filter(r => r !== null);
+}
+PA-01-01-017: Resolución Lineal de Listas de Control de Acceso (ACL) por Registro
+Severidad: Alta
+Mapeo CWE: CWE-400 / CWE-285
+Métricas Operacionales: Retardo exponencial en consultas de reportes masivos filtrados por permisos.
+Código Vulnerable (Python)
+Python
+def filter_allowed_records_vulnerable(records, user_permissions):
+    allowed = []
+    for record in records:
+        # Bucle interno implícito sobre la lista de permisos del usuario por cada registro: O(N * P)
+        if record.required_permission in user_permissions:
+            allowed.append(record)
+    return allowed
+Código Optimizado (Python)
+Python
+def filter_allowed_records_optimized(records, user_permissions):
+    # Indexación de permisos del usuario en un conjunto indexado por Hash O(1)
+    permission_set = set(user_permissions)
+    return [rec for rec in records if rec.required_permission in permission_set] # O(N) lineal
+PA-01-01-018: Invocaciones HTTP síncronas/secuenciales dentro de Estructuras Cíclicas
+Severidad: Crítica
+Mapeo CWE: CWE-400 / CWE-1073
+Métricas Operacionales: Bloqueo prolongado de conexiones HTTP locales, Timeout de pasarela, latencia extrema.
+Código Vulnerable (TypeScript / Axios)
+TypeScript
+import axios from 'axios';
+async function fetchDetailsVulnerable(ids: string[]): Promise<any[]> {
+    const details: any[] = [];
+    for (const id of ids) {
+        // Bloqueo secuencial (Cada petición espera a que la anterior termine por completo)
+        const res = await axios.get(`[https://api.external.com/items/$](https://api.external.com/items/$){id}`);
+        details.push(res.data);
+    }
+    return details;
+}
+Código Optimizado (TypeScript / Axios)
+TypeScript
+import axios from 'axios';
+async function fetchDetailsOptimized(ids: string[]): Promise<any[]> {
+    // Ejecución concurrente con control de concurrencia máxima por lotes (Evita el baneo de IPs o agotamiento de sockets)
+    const batchSize = 10;
+    const results: any[] = [];
+    for (let i = 0; i < ids.length; i += batchSize) {
+        const batch = ids.slice(i, i + batchSize);
+        const promises = batch.map(id => axios.get(`[https://api.external.com/items/$](https://api.external.com/items/$){id}`).then(r => r.data));
+        const batchResults = await Promise.all(promises);
+        results.push(...batchResults);
+    }
+    return results;
+}
+PA-01-01-019: Uso Ineficiente del Operador de Propagación (Spread Operator) en Bucles Acumuladores
+Severidad: Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Creación innecesaria de objetos en cada iteración y copiado de datos en memoria latente.
+Código Vulnerable (JavaScript)
+JavaScript
+function accumulateDataVulnerable(items) {
+    let dataset = {};
+    for (let i = 0; i < items.length; i++) {
+        // Copia por completo el objeto anterior y añade el nuevo campo: Operación O(N^2) en total de datos
+        dataset = { ...dataset, [items[i].id]: items[i].value }; 
+    }
+    return dataset;
+}
+Código Optimizado (JavaScript)
+JavaScript
+function accumulateDataOptimized(items) {
+    const dataset = {};
+    for (let i = 0; i < items.length; i++) {
+        // Mutación lineal directa controlada sobre un único objeto de destino O(1) por inserción
+        dataset[items[i].id] = items[i].value;
+    }
+    return dataset;
+}
+PA-01-01-020: Búsqueda de Subcadenas por Fuerza Bruta en Streams de Texto Masivos
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Consumo excesivo de ciclos de CPU en analizadores de logs o sistemas de parseo de archivos planos.
+Código Vulnerable (Python)
+Python
+def search_keyword_vulnerable(text_stream, keyword):
+    # El operador 'in' crudo en textos gigantescos ejecuta búsquedas secuenciales no optimizadas por estados
+    count = 0
+    for chunk in text_stream:
+        if keyword in chunk:
+            count += 1
+    return count
+Código Optimizado (Python)
+Python
+import re
+def search_keyword_optimized(text_stream, keyword):
+    # Compilación previa de un autómata de estados finitos (Regex Engine) optimizado en C para búsquedas
+    compiled_regex = re.compile(re.escape(keyword))
+    count = 0
+    for chunk in text_stream:
+        if compiled_regex.search(chunk):
+            count += 1
+    return count

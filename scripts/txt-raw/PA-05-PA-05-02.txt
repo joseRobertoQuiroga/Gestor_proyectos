@@ -1,0 +1,1050 @@
+﻿DOMINIO 5: ARQUITECTURA DE RED, COMUNICACIONES Y SERVICIOS DISTRIBUIDOS
+Subdominio 5.2: Server-Side Request Forgery (SSRF) y Seguridad en Canales de Comunicación entre Microservicios (Puntos 821 a 840)
+Contexto y Detalle Técnico General del Subdominio Este subdominio aborda el espectro de amenazas asociadas con la delegación de peticiones de red por parte del servidor y la confianza implícita dentro de entornos distribuidos. El foco de auditoría se sitúa en prevenir ataques de Falsificación de Peticiones del Lado del Servidor (SSRF) —los cuales comprometen interfaces administrativas locales, redes internas de la nube (como endpoints de metadatos IMDS) y microservicios privados— y en mitigar la ausencia de autenticación, autorización y cifrado en el tráfico horizontal (East-West). El aseguramiento de estos puntos exige la validación proactiva a nivel de socket de las direcciones IP resueltas (previniendo técnicas de bypass como DNS Rebinding y ofuscación de formatos), la restricción estricta de esquemas de protocolo (URI schemes), la implementación de esquemas de confianza cero (Zero Trust) mediante mTLS y la validación rigurosa del origen e identidad en los puntos de entrada y tránsito de datos.
+PA-05-02-821: SSRF Básico por Concatenación de URL provista por el Cliente
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Reducir a cero las llamadas de red externas basadas en URLs directas del cliente, validando de forma previa que el destino se encuentre dentro de un conjunto cerrado de dominios aprobados.
+Código Vulnerable (Python/Requests)
+Python
+# MAL: Se toma un parámetro de la petición del cliente y se realiza un GET sin validar.
+# Un atacante puede pasar ?url=http://127.0.0.1:8080/admin para acceder a servicios locales.
+from flask import Flask, request
+import requests
+app = Flask(__name__)
+@app.route('/fetch')
+def fetch_url():
+    target_url = request.args.get('url')
+    response = requests.get(target_url)  # SSRF Directo
+    return response.text, response.status_code
+Código Optimizado (Python/Requests)
+Python
+# BIEN: Validación rigurosa de esquema y resolución DNS de la IP para descartar rangos privados.
+from flask import Flask, request, abort
+from urllib.parse import urlparse
+import socket
+import ipaddress
+import requests
+app = Flask(__name__)
+ALLOWED_DOMAINS = {"trusted-api.com", "partner.company.com"}
+def is_safe_ip(ip_str):
+    try:
+        ip = ipaddress.ip_address(ip_str)
+        # Bloquear IPs de loopback, de enlace local, de multidifusión y privadas (RFC 1918)
+        return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast)
+    except ValueError:
+        return False
+@app.route('/fetch')
+def fetch_url():
+    target_url = request.args.get('url')
+    if not target_url:
+        abort(400, "Missing url parameter")
+    parsed_url = urlparse(target_url)
+    # 1. Validar estrictamente el esquema (solo HTTP o HTTPS)
+    if parsed_url.scheme not in ('http', 'https'):
+        abort(400, "Forbidden URL scheme")
+    # 2. Validar que el dominio pertenezca a la lista de confianza
+    if parsed_url.hostname not in ALLOWED_DOMAINS:
+        abort(400, "Target domain is not authorized")
+    # 3. Resolver la IP y validar que no pertenezca a la red privada interna (Previene Bypass por DNS)
+    try:
+        resolved_ip = socket.gethostbyname(parsed_url.hostname)
+        if not is_safe_ip(resolved_ip):
+            abort(400, "Unsafe IP address target detected")
+    except socket.gaierror:
+        abort(400, "Failed to resolve destination host")
+    # Realizar la petición utilizando la IP validada para evitar TOCTOU por cambios de DNS
+    secure_url = f"{parsed_url.scheme}://{resolved_ip}{parsed_url.path}"
+    if parsed_url.query:
+        secure_url += f"?{parsed_url.query}"
+    # Forzar la cabecera Host original para que el servidor remoto no rechace la solicitud
+    headers = {"Host": parsed_url.hostname}
+    response = requests.get(secure_url, headers=headers, timeout=5)
+    return response.text, response.status_code
+PA-05-02-822: SSRF de Metadatos de Instancia Cloud (AWS IMDSv1 vs IMDSv2)
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Deshabilitar IMDSv1 a nivel de infraestructura e impedir mediante middleware que el backend acepte peticiones dirigidas al segmento Link-Local IP 169.254.169.254.
+Código Vulnerable (TypeScript/Node.js)
+TypeScript
+// MAL: El microservicio expone un Proxy de descarga de imágenes que no bloquea IPs de la nube.
+// Un atacante puede recuperar las credenciales temporales del rol IAM de la instancia EC2.
+import express, { Request, Response } from 'express';
+import axios from 'axios';
+const app = express();
+app.get('/proxy-image', async (req: Request, res: Response) => {
+    const imageUrl = req.query.url as string;
+    try {
+        // Un atacante envía ?url=http://169.254.169.254/latest/meta-data/iam/security-credentials/
+        const response = await axios.get(imageUrl);
+        res.send(response.data);
+    } catch {
+        res.status(500).send("Error fetching resource");
+    }
+});
+Código Optimizado (TypeScript/Node.js)
+TypeScript
+// BIEN: Interceptar las solicitudes e inhabilitar peticiones a la IP del servicio de metadatos (AWS, Azure, GCP).
+import express, { Request, Response } from 'express';
+import axios from 'axios';
+import { URL } from 'url';
+import dns from 'dns';
+import { promisify } from 'util';
+const app = express();
+const resolveDns = promisify(dns.lookup);
+app.get('/proxy-image', async (req: Request, res: Response) => {
+    const imageUrl = req.query.url as string;
+    if (!imageUrl) {
+        return res.status(400).send("Missing parameter: url");
+    }
+    try {
+        const parsedUrl = new URL(imageUrl);
+        if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+            return res.status(400).send("Unsupported protocol");
+        }
+        // Bloquear directamente el acceso a la IP de enlace local de metadatos (IMDS)
+        if (parsedUrl.hostname === '169.254.169.254' || parsedUrl.hostname === 'metadata.google.internal') {
+            return res.status(403).send("Access to metadata service is strictly prohibited");
+        }
+        // Resolver el nombre de host y comprobar que no apunte a un loopback o IP de metadatos
+        const lookup = await resolveDns(parsedUrl.hostname);
+        if (lookup.address === '169.254.169.254' || lookup.address.startsWith('127.')) {
+            return res.status(403).send("Forbidden destination");
+        }
+        const response = await axios.get(imageUrl, { timeout: 4000 });
+        res.setHeader('Content-Type', response.headers['content-type'] || 'image/jpeg');
+        res.send(response.data);
+    } catch (error) {
+        res.status(400).send("Unauthorized host or network failure");
+    }
+});
+PA-05-02-823: SSRF Ciego (Blind SSRF) mediante DNS Out-of-Band
+Severidad: Alta
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Bloquear la salida de solicitudes salientes asíncronas no autorizadas a nivel de red (Firewall de salida / Egress Filtering) y prohibir la interacción con resolvedores externos.
+Código Vulnerable (Go)
+Go
+// MAL: El servidor procesa una petición en segundo plano para verificar la disponibilidad
+// de un webhook de cliente. El servidor realiza un GET asíncrono sin sanear el endpoint,
+// permitiendo al atacante escanear puertos internos mediante respuestas de tiempo o llamadas OOB.
+package main
+import (
+"net/http"
+)
+func handleWebhookCheck(w http.ResponseWriter, r *http.Request) {
+clientWebhook := r.URL.Query().Get("endpoint")
+go func() {
+// Ejecuta la petición ciegamente en background
+_, _ = http.Get(clientWebhook)
+}()
+w.WriteHeader(http.StatusAccepted)
+}
+Código Optimizado (Go)
+Go
+// BIEN: Forzar la resolución dentro de un cliente HTTP con red de transporte aislada, 
+// timeouts estrictos y prohibición explícita de enrutamientos privados.
+package main
+import (
+"context"
+"net"
+"net/http"
+"time"
+)
+// Crear un cliente HTTP endurecido para peticiones externas controladas
+var secureHTTPClient = &http.Client{
+Timeout: 3 * time.Second,
+Transport: &http.Transport{
+DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+host, port, err := net.SplitHostPort(addr)
+if err != nil {
+return nil, err
+}
+// Resolver la IP asociada
+ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+if err != nil {
+return nil, err
+}
+for _, ip := range ips {
+// Validar si la IP resultante es privada o de loopback
+if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+return nil, net.InvalidAddrError("Internal network ranges are restricted")
+}
+}
+// Utilizar dialer seguro con límites estricto de conexión física
+dialer := &net.Dialer{
+Timeout: 2 * time.Second,
+}
+return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+},
+},
+}
+func handleWebhookCheckSecure(w http.ResponseWriter, r *http.Request) {
+clientWebhook := r.URL.Query().Get("endpoint")
+if clientWebhook == "" {
+http.Error(w, "Endpoint parameter required", http.StatusBadRequest)
+return
+}
+go func(endpoint string) {
+req, err := http.NewRequestWithContext(context.Background(), "POST", endpoint, nil)
+if err != nil {
+return
+}
+// Realizar la llamada controlada usando el transporte mitigado
+resp, err := secureHTTPClient.Do(req)
+if err == nil {
+resp.Body.Close()
+}
+}(clientWebhook)
+w.WriteHeader(http.StatusAccepted)
+}
+PA-05-02-824: Bypass de Filtros SSRF mediante Notación Octal/Hexadecimal e IPs Ofuscadas
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Validar las IPs destino procesando exclusivamente el formato canónico binario (ej. utilizando InetAddress en Java) para prevenir bypasses basados en trucos sintácticos (0177.0.0.1 o 2130706433).
+Código Vulnerable (Java)
+Java
+// MAL: El filtro valida únicamente si el string de entrada contiene el patrón literal "127.0.0.1" o "localhost".
+// Un atacante puede usar notación hexadecimal "0x7f000001" o decimal "2130706433" para evadir el control.
+import javax.servlet.http.HttpServletRequest;
+public class SecurityFilter {
+    public boolean isSafe(HttpServletRequest request) {
+        String urlParam = request.getParameter("target");
+        if (urlParam.contains("127.0.0.1") || urlParam.contains("localhost")) {
+            return false; // Bypass fácil con "http://2130706433/" (127.0.0.1 en entero decimal)
+        }
+        return true;
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Resolver y parsear de manera canónica la IP utilizando las librerías nativas 
+// del sistema para unificar todas las representaciones posibles a un solo tipo de dato estructurado.
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.UnknownHostException;
+public class SecurityFilterSecure {
+    public static boolean isSafe(String rawUrl) {
+        try {
+            URI uri = new URI(rawUrl);
+            String host = uri.getHost();
+            if (host == null) {
+                return false;
+            }
+            // InetAddress.getByName resuelve de forma transparente representaciones octales, hexadecimales,
+            // binarias de 32 bits y DNS, devolviendo el formato estructurado final de la IP.
+            InetAddress address = InetAddress.getByName(host);
+            // Validar que la IP resuelta no pertenezca a un rango local o reservado
+            if (address.isLoopbackAddress() || 
+                address.isAnyLocalAddress() || 
+                address.isLinkLocalAddress() || 
+                address.isSiteLocalAddress()) {
+                return false; // Bloquear de manera contundente la IP interna
+            }
+            return true;
+        } catch (Exception e) {
+            return false; // Cualquier error de parseo invalida la petición
+        }
+    }
+}
+PA-05-02-825: SSRF a través de Redirecciones HTTP (Redirect Follow Bypass)
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Desactivar el seguimiento de redirecciones automáticas en clientes HTTP que consuman datos dinámicos, verificando cada cabecera Location de forma independiente antes de dar el siguiente paso.
+Código Vulnerable (C#/.NET)
+C#
+// MAL: El cliente HTTP está configurado para seguir redirecciones automáticamente.
+// Aunque se valide que la URL inicial es segura (ej. un dominio público), el destino 
+// puede responder con un código 302 redirigiendo el tráfico hacia un endpoint interno privado.
+using System.Net.Http;
+using System.Threading.Tasks;
+public class ImageService {
+    public async Task<string> Download(string url) {
+        var handler = new HttpClientHandler { AllowAutoRedirect = true };
+        using (var client = new HttpClient(handler)) {
+            var response = await client.GetAsync(url); // Vulnerable ante redirección maliciosa 302
+            return await response.Content.ReadAsStringAsync();
+        }
+    }
+}
+Código Optimizado (C#/.NET)
+C#
+// BIEN: Deshabilitar AllowAutoRedirect y validar cada paso del salto (hop) de la redirección manualmente.
+using System;
+using System.Net;
+using System.Net.Http;
+using System.Threading.Tasks;
+public class ImageServiceSecure {
+    private const int MaxRedirects = 3;
+    public async Task<string> DownloadSecure(string url, int hopCount = 0) {
+        if (hopCount > MaxRedirects) {
+            throw new InvalidOperationException("Too many HTTP redirects");
+        }
+        // Validar la URL previa a la petición
+        if (!IsSafeUrl(url)) {
+            throw new ArgumentException("Unauthorized target location");
+        }
+        var handler = new HttpClientHandler { AllowAutoRedirect = false }; // Control manual absoluto
+        using (var client = new HttpClient(handler)) {
+            var response = await client.GetAsync(url);
+            // Verificar si el estado es una redirección
+            if (response.StatusCode == HttpStatusCode.Redirect || 
+                response.StatusCode == HttpStatusCode.MovedPermanently ||
+                response.StatusCode == HttpStatusCode.RedirectKeepPermanent ||
+                response.StatusCode == HttpStatusCode.SeeOther) {
+                var redirectUrl = response.Headers.Location;
+                if (!redirectUrl.IsAbsoluteUri) {
+                    redirectUrl = new Uri(new Uri(url), redirectUrl);
+                }
+                // Llamada recursiva validando nuevamente el nuevo destino de la redirección
+                return await DownloadSecure(redirectUrl.ToString(), hopCount + 1);
+            }
+            return await response.Content.ReadAsStringAsync();
+        }
+    }
+    private bool IsSafeUrl(string url) {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri validatedUri)) return false;
+        if (validatedUri.Scheme != Uri.UriSchemeHttp && validatedUri.Scheme != Uri.UriSchemeHttps) return false;
+        try {
+            var hostEntry = Dns.GetHostEntry(validatedUri.DnsSafeHost);
+            foreach (var address in hostEntry.AddressList) {
+                // Bloquear direcciones privadas y de Loopback
+                if (IPAddress.IsLoopback(address) || address.ToString().StartsWith("10.") || 
+                    address.ToString().StartsWith("192.168.") || address.ToString().StartsWith("172.")) {
+                    return false;
+                }
+            }
+            return true;
+        } catch {
+            return false;
+        }
+    }
+}
+PA-05-02-826: SSRF con Protocolos No Estándar (file://, gopher://, dict://)
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Forzar que todos los clientes HTTP de backend restrinjan los esquemas habilitados únicamente a http y https a nivel de librería de transporte para evitar el escape del contexto web.
+Código Vulnerable (PHP)
+PHP
+<?php
+// MAL: curl_exec acepta cualquier protocolo soportado por el binario de cURL del sistema de manera implícita.
+// Un atacante puede pasar file:///etc/passwd o gopher:// para interactuar con bases de datos locales.
+$target = $_GET['resource'];
+$ch = curl_init();
+curl_setopt($ch, CURLOPT_URL, $target);
+curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+$output = curl_exec($ch);
+curl_close($ch);
+echo $output;
+?>
+Código Optimizado (PHP)
+PHP
+<?php
+// BIEN: Configurar cURL limitando explícitamente los protocolos autorizados 
+// e impidiendo redirecciones cruzadas de protocolos no estandarizados.
+$target = $_GET['resource'] ?? '';
+if (!filter_var($target, FILTER_VALIDATE_URL)) {
+    http_response_code(400);
+    die("Malformed request parameters");
+}
+$parsed = parse_url($target);
+if (!in_array($parsed['scheme'] ?? '', ['http', 'https'], true)) {
+    http_response_code(400);
+    die("Only http and https URI schemes are permitted");
+}
+$ch = curl_init();
+curl_setopt($ch, CURLOPT_URL, $target);
+curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+curl_setopt($ch, CURLOPT_TIMEOUT, 3);
+// Forzar la restricción absoluta de protocolos a nivel de socket de cURL
+curl_setopt($ch, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+curl_setopt($ch, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+$output = curl_exec($ch);
+if (curl_errno($ch)) {
+    http_response_code(500);
+    die("Communication failure");
+}
+curl_close($ch);
+echo htmlspecialchars($output, ENT_QUOTES, 'UTF-8');
+?>
+PA-05-02-827: Time-of-Check to Time-of-Use (TOCTOU) DNS Rebinding en SSRF
+Severidad: Crítica
+Mapeo CWE: CWE-367 (Time-of-Check to Time-of-Use), CWE-918
+Métricas Operacionales: Asegurar que la dirección IP validada durante el análisis de seguridad sea exactamente la misma que se utilice al establecer la conexión de red final mediante el mapeo estático de sockets.
+Código Vulnerable (TypeScript/Node.js)
+TypeScript
+// MAL: El servidor realiza un control preliminar de IP resolviendo el Hostname.
+// Posteriormente realiza la petición con axios. Un atacante configura su servidor DNS
+// con un TTL de 0 segundos, respondiendo una IP segura en el primer paso y 127.0.0.1 en el segundo (TOCTOU).
+import express from 'express';
+import dns from 'dns';
+import axios from 'axios';
+const app = express();
+app.get('/fetch', (req, res) => {
+    const urlParam = req.query.url as string;
+    const hostname = new URL(urlParam).hostname;
+    dns.lookup(hostname, async (err, address) => {
+        if (address === '127.0.0.1') {
+            return res.status(403).send("Forbidden host address");
+        }
+        // Vulnerable: axios vuelve a resolver el DNS de urlParam y puede obtener 127.0.0.1 si el TTL expiró
+        const result = await axios.get(urlParam);
+        res.send(result.data);
+    });
+});
+Código Optimizado (TypeScript/Node.js)
+TypeScript
+// BIEN: Reemplazar el hostname dinámico de la URL por la IP resuelta e impedir 
+// que el cliente HTTP realice una segunda consulta DNS de conexión.
+import express, { Request, Response } from 'express';
+import dns from 'dns';
+import axios from 'axios';
+import { promisify } from 'util';
+import ipaddr from 'ipaddr.js';
+const app = express();
+const lookupAsync = promisify(dns.lookup);
+app.get('/fetch', async (req: Request, res: Response) => {
+    const urlParam = req.query.url as string;
+    if (!urlParam) return res.status(400).send("Parameter url is required");
+    try {
+        const parsedUrl = new URL(urlParam);
+        // 1. Resolver el DNS exactamente una vez
+        const lookupResult = await lookupAsync(parsedUrl.hostname);
+        const resolvedIp = lookupResult.address;
+        // 2. Validar que la IP resuelta no sea privada o de loopback utilizando ipaddr.js
+        const addr = ipaddr.parse(resolvedIp);
+        const range = addr.range();
+        if (range !== 'unicast') { 
+            // 'unicast' en ipaddr.js significa IP pública enrutada en internet.
+            // Si es 'private', 'loopback', 'linkLocal', se rechaza la conexión de inmediato.
+            return res.status(403).send("Security Restriction: Forbidden IP target area");
+        }
+        // 3. Modificar la URL para que apunte directamente a la IP resuelta
+        const targetIpUrl = `${parsedUrl.protocol}//${resolvedIp}${parsedUrl.pathname}${parsedUrl.search}`;
+        // 4. Ejecutar la petición al host de destino inyectando la cabecera Host original para compatibilidad con CDN
+        const response = await axios.get(targetIpUrl, {
+            headers: { 'Host': parsedUrl.hostname },
+            timeout: 3000
+        });
+        res.send(response.data);
+    } catch (error) {
+        res.status(500).send("Network communication aborted");
+    }
+});
+PA-05-02-828: Inyección de Metadatos en Canales de Comunicación gRPC
+Severidad: Alta
+Mapeo CWE: CWE-113 (Improper Control of Generation of Code and Metadata)
+Métricas Operacionales: Sanitizar toda entrada del usuario antes de utilizarla como clave o valor dentro de contextos de metadatos de gRPC, impidiendo el secuestro de canales de autenticación internos.
+Código Vulnerable (Go)
+Go
+// MAL: El microservicio copia las cabeceras HTTP del cliente de manera recursiva
+// y sin control en los metadatos salientes del canal gRPC. Un atacante puede colar
+// la cabecera "authorization" modificando los permisos con los que el microservicio habla con el backend.
+package main
+import (
+"context"
+"google.golang.org/grpc/metadata"
+"net/http"
+)
+func handleGateway(w http.ResponseWriter, r *http.Request) {
+md := metadata.New(map[string]string{})
+for k, v := range r.Header {
+// Vulnerable: Transfiere cabeceras sin filtrar, permitiendo escalada de privilegios
+md.Set(k, v[0])
+}
+ctx := metadata.NewOutgoingContext(context.Background(), md)
+// Realiza la llamada gRPC con el contexto comprometido
+}
+Código Optimizado (Go)
+Go
+// BIEN: Filtrado selectivo de metadatos (Allowlist) que pueden ser propagados
+// a la red gRPC y validación explícita de caracteres válidos en las claves.
+package main
+import (
+"context"
+"google.golang.org/grpc/metadata"
+"net/http"
+"regexp"
+)
+// Listado exclusivo de cabeceras permitidas para su propagación interna
+var allowedInternalMetadata = map[string]bool{
+"x-request-id":      true,
+"x-client-timezone": true,
+}
+var validMetadataKey = regexp.MustCompile(`^[a-z0-9_\-]+$`)
+func handleGatewaySecure(w http.ResponseWriter, r *http.Request) {
+md := metadata.New(map[string]string{})
+for k, v := range r.Header {
+normalizedKey := k
+// Convertir a minúsculas por compatibilidad con la especificación gRPC
+if validMetadataKey.MatchString(normalizedKey) {
+if allowedInternalMetadata[normalizedKey] {
+// Solo propagar si está explícitamente aprobado
+md.Set(normalizedKey, v[0])
+}
+}
+}
+// Adjuntar metadatos de autenticación corporativos generados internamente
+md.Set("internal-gateway-signature", "secure-secret-token")
+ctx := metadata.NewOutgoingContext(context.Background(), md)
+_ = ctx // Utilizar para las llamadas del cliente gRPC
+w.WriteHeader(http.StatusOK)
+}
+PA-05-02-829: Exposición de Servicios Internos por Desconfiguración de CORS en Microservicios
+Severidad: Alta
+Mapeo CWE: CWE-942 (Permissive Cross-Domain Policy with Untrusted Domains)
+Métricas Operacionales: Deshabilitar CORS por completo en las interfaces internas de microservicios o exigir autenticación criptográfica que no dependa exclusivamente de cookies o cabeceras de origen web.
+Código Vulnerable (TypeScript/Express)
+TypeScript
+// MAL: El microservicio interno asume que estar detrás de una VPC lo protege,
+// pero habilita CORS de manera permisiva ("*"). Si un navegador dentro de la red corporativa
+// carga una web maliciosa, esta puede realizar consultas directas y extraer datos del microservicio.
+import express from 'express';
+import cors from 'cors';
+const app = express();
+app.use(cors({ origin: '*' })); // CORS completamente expuesto
+app.get('/internal-balances', (req, res) => {
+    res.json({ balance: "$450,000" });
+});
+Código Optimizado (TypeScript/Express)
+TypeScript
+// BIEN: Bloquear el acceso CORS dinámico. Las llamadas entre microservicios
+// no ocurren en el navegador del cliente, por lo que CORS debe estar inhabilitado para la red externa.
+import express from 'express';
+import cors from 'cors';
+const app = express();
+// Deshabilitar completamente CORS o limitarlo a los microservicios específicos identificados de confianza
+const corsOptions = {
+    origin: 'https://trusted-portal.company.com', // Único portal legítimo de cara al usuario
+    methods: ['GET', 'POST'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    credentials: true
+};
+app.use(cors(corsOptions));
+app.get('/internal-balances', (req, res) => {
+    // Validar adicionalmente la existencia de un token de servicio (Service-to-Service JWT)
+    const serviceToken = req.headers['authorization'];
+    if (serviceToken !== 'secret-service-communication-token') {
+        return res.status(401).json({ error: "Access Denied: Service Untrusted" });
+    }
+    res.json({ balance: "$450,000" });
+});
+PA-05-02-830: Ausencia de TLS Mutuo (mTLS) en Comunicaciones Críticas Inter-Servicios
+Severidad: Alta
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: Forzar que toda conexión entre microservicios (comunicación horizontal) use obligatoriamente HTTPS con mTLS mediante el intercambio mutuo de certificados firmados por una entidad de certificación (CA) interna.
+Código Vulnerable (Java)
+Java
+// MAL: Realizar llamadas HTTP en texto plano a servicios internos bajo el supuesto
+// de que la red local es segura, exponiendo credenciales a ataques MITM.
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+public class InternalClient {
+    public void sendData() throws Exception {
+        HttpClient client = HttpClient.newHttpClient();
+        HttpRequest request = HttpRequest.newBuilder()
+            .uri(new URI("http://internal-payroll-service/api/v1/update")) // Texto plano
+            .POST(HttpRequest.BodyPublishers.ofString("{'id': 1}"))
+            .build();
+        client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Configurar SSLContext para utilizar criptografía TLS con validación estricta de certificados 
+// mutuos (mTLS) garantizando la identidad de los dos extremos de la comunicación.
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+import java.io.FileInputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.security.KeyStore;
+public class SecureInternalClient {
+    public void sendDataSecure() throws Exception {
+        // Cargar el Keystore que contiene el certificado de cliente para autenticarnos
+        KeyStore keyStore = KeyStore.getInstance("PKCS12");
+        keyStore.load(new FileInputStream("/etc/certs/client-keystore.p12"), "keystore_pass".toCharArray());
+        KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        kmf.init(keyStore, "key_pass".toCharArray());
+        // Cargar el Truststore que valida que el servidor pertenece a nuestra CA interna
+        KeyStore trustStore = KeyStore.getInstance("PKCS12");
+        trustStore.load(new FileInputStream("/etc/certs/internal-ca-truststore.p12"), "trust_pass".toCharArray());
+        TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        tmf.init(trustStore);
+        SSLContext sslContext = SSLContext.getInstance("TLSv1.3");
+        sslContext.init(kmf.getKeyManagers(), tmf.getTrustManagers(), new java.security.SecureRandom());
+        // Construir cliente HTTP endurecido con mTLS activo
+        HttpClient secureClient = HttpClient.newBuilder()
+            .sslContext(sslContext)
+            .build();
+        HttpRequest request = HttpRequest.newBuilder()
+            .uri(new URI("https://internal-payroll-service/api/v1/update")) // Canal Seguro HTTPS
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString("{\"id\": 1}"))
+            .build();
+        HttpResponse<String> response = secureClient.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+}
+PA-05-02-831: Ataques de Envenenamiento DNS (DNS Spoofing) por Resolvedores locales vulnerables
+Severidad: Alta
+Mapeo CWE: CWE-345 (Insufficient Verification of Data Authenticity)
+Métricas Operacionales: Mitigar el spoofing de DNS en la comunicación externa configurando el backend para consultar únicamente a través de servidores con soporte activo de DNSSEC (DNS Security Extensions) o canales cifrados DNS-over-HTTPS (DoH).
+Código Vulnerable (Python)
+Python
+# MAL: Resolución ciega de dominios del sistema mediante llamadas de bajo nivel 
+# expuestas a envenenamiento de caché (cache poisoning) o falsificación de tramas UDP locales.
+import socket
+def resolve_partner_service():
+    # Retorna la IP de forma directa sin certificar el origen criptográficamente
+    return socket.gethostbyname("partner-auth.api.com")
+Código Optimizado (Python)
+Python
+# BIEN: Utilizar canales DNS sobre HTTPS (DoH) con validación de firma HTTPS / TLS
+# para garantizar la inmutabilidad y autenticidad del registro de resolución IP.
+import requests
+def resolve_partner_service_secure():
+    # Realizar consulta al endpoint corporativo seguro DoH (por ejemplo, Cloudflare o el interno del clúster)
+    doh_url = "https://cloudflare-dns.com/dns-query"
+    headers = {"accept": "application/dns-json"}
+    params = {"name": "partner-auth.api.com", "type": "A"}
+    try {
+        response = requests.get(doh_url, params=params, headers=headers, timeout=3)
+        dns_response = response.json()
+        # Iterar buscando el primer registro tipo A válido
+        if "Answer" in dns_response:
+            for answer in dns_response["Answer"]:
+                if answer["type"] == 1: # Tipo A (IPv4)
+                    return answer["data"]
+        raise ValueError("Domain unresolved")
+    except Exception as e:
+        # Fallback seguro o interrupción controlada
+        raise ConnectionError("Failsafe: DNS over HTTPS resolution blocked or manipulated") from e
+PA-05-02-832: Secuestro de Conexión WebSocket (Cross-Site WebSocket Hijacking - CSWSH)
+Severidad: Alta
+Mapeo CWE: CWE-1385 (Cross-Site WebSocket Hijacking)
+Métricas Operacionales: Denegar solicitudes de establecimiento de canal de WebSockets (handshake) que no tengan la cabecera Origin o cuyo valor no pertenezca estrictamente a la lista de dominios legítimos.
+Código Vulnerable (TypeScript/Node.js)
+TypeScript
+// MAL: El servidor de WebSockets abre la sesión y acepta peticiones sin validar 
+// de dónde proviene el handshake inicial. Un sitio malicioso puede realizar un secuestro de conexión (CSWSH).
+import { WebSocketServer } from 'ws';
+const wss = new WebSocketServer({ port: 8080 });
+wss.on('connection', (ws) => {
+    // Procesa mensajes asumiendo que el cliente es legítimo basándose en cookies de sesión implícitas
+    ws.on('message', (message) => {
+        console.log(`Received message: ${message}`);
+    });
+});
+Código Optimizado (TypeScript/Node.js)
+TypeScript
+// BIEN: Evaluar y validar la cabecera 'Origin' de manera estricta durante el proceso de Handshake (Upgrade).
+import http from 'http';
+import { WebSocketServer } from 'ws';
+const server = http.createServer();
+const wss = new WebSocketServer({ noServer: true });
+const ALLOWED_ORIGINS = new Set(['https://myfirm.com', 'https://app.myfirm.com']);
+server.on('upgrade', (request, socket, head) => {
+    const origin = request.headers.origin;
+    // Bloquear si el origen es malicioso o no está en la lista blanca
+    if (!origin || !ALLOWED_ORIGINS.has(origin.toLowerCase().trim())) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+    }
+    // Continuar la conexión segura de forma regular
+    wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+    });
+});
+wss.on('connection', (ws) => {
+    ws.on('message', (message) => {
+        // Intercambio seguro verificado
+    });
+});
+server.listen(8080);
+PA-05-02-833: SSRF mediante Inyección de Entidades Externas XML (XXE) en APIs REST/SOAP
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Deshabilitar completamente la carga de DOCTYPE y la resolución de entidades externas en todos los parsers XML de la suite de microservicios.
+Código Vulnerable (Java)
+Java
+// MAL: El procesador de XML acepta el procesamiento de entidades externas de manera predeterminada.
+// Un payload con: <!ENTITY xxe SYSTEM "http://169.254.169.254/latest/meta-data/"> genera SSRF de metadatos.
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Document;
+import java.io.InputStream;
+public class XmlParser {
+    public Document parse(InputStream xmlStream) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        return dbf.newDocumentBuilder().parse(xmlStream); // Vulnerable a XXE -> SSRF
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Deshabilitar explícitamente el procesamiento de doctypes (disallow-doctype-decl)
+// y denegar las peticiones de entidades externas.
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Document;
+import java.io.InputStream;
+public class XmlParserSecure {
+    public Document parseSecure(InputStream xmlStream) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        // Bloquear DOCTYPE y entidades externas para mitigar XXE y SSRF asociados
+        String FEATURE = "http://apache.org/xml/features/disallow-doctype-decl";
+        dbf.setFeature(FEATURE, true);
+        dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+        dbf.setXIncludeAware(false);
+        dbf.setExpandEntityReferences(false);
+        return dbf.newDocumentBuilder().parse(xmlStream);
+    }
+}
+PA-05-02-834: Autorización Débil en API Gateways (Falta de Validación de Scopes)
+Severidad: Crítica
+Mapeo CWE: CWE-287 (Improper Authentication)
+Métricas Operacionales: Forzar que el API Gateway centralice, valide firmas y verifique el atributo de scopes del JWT antes de despachar cualquier petición hacia los microservicios internos.
+Código Vulnerable (Go)
+Go
+// MAL: El API Gateway se limita a enrutar peticiones basadas en la URL de entrada.
+// Si un token expira o carece de permisos, se confía en que los microservicios 
+// individuales aplicarán las reglas, dejando la red interna desprotegida ante fallos locales.
+package main
+import (
+"net/http"
+"net/http/httputil"
+"net/url"
+)
+func SimpleProxy(target string) http.HandlerFunc {
+url, _ := url.Parse(target)
+proxy := httputil.NewSingleHostReverseProxy(url)
+return func(w http.ResponseWriter, r *http.Request) {
+// Vulnerable: No valida firmas de JWT ni scopes del cliente antes de redirigir
+proxy.ServeHTTP(w, r)
+}
+}
+Código Optimizado (Go)
+Go
+// BIEN: El Gateway intercepta, decodifica de forma criptográfica el token JWT
+// y comprueba la validez de los roles/scopes específicos requeridos para la ruta de red.
+package main
+import (
+"errors"
+"net/http"
+"net/http/httputil"
+"net/url"
+"strings"
+"github.com/golang-jwt/jwt/v4"
+)
+var secretKey = []byte("my-corporate-hmac-key")
+func TokenValidationProxy(target string, requiredScope string) http.HandlerFunc {
+url, _ := url.Parse(target)
+proxy := httputil.NewSingleHostReverseProxy(url)
+return func(w http.ResponseWriter, r *http.Request) {
+authHeader := r.Header.Get("Authorization")
+if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer ") {
+http.Error(w, "Missing Authorization credentials", http.StatusUnauthorized)
+return
+}
+tokenString := strings.TrimPrefix(authHeader, "Bearer ")
+token, err := jwt.Parse(tokenString, func(t *jwt.Token) (interface{}, error) {
+if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+return nil, errors.New("unexpected signing format")
+}
+return secretKey, nil
+})
+if err != nil || !token.Valid {
+http.Error(w, "Invalid token fingerprint", http.StatusUnauthorized)
+return
+}
+claims, ok := token.Claims.(jwt.MapClaims)
+if !ok {
+http.Error(w, "Invalid token format structure", http.StatusUnauthorized)
+return
+}
+// Validar el scope asignado al token
+scopes, ok := claims["scope"].(string)
+if !ok || !strings.Contains(scopes, requiredScope) {
+http.Error(w, "Forbidden: Insufficient privileges", http.StatusForbidden)
+return
+}
+// Propagar la petición de forma segura al microservicio
+proxy.ServeHTTP(w, r)
+}
+}
+PA-05-02-835: SSRF en Generadores Dinámicos de PDF/HTML (Headless Browsers)
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Evitar la interpretación de recursos locales (como file://) y aislar con sandbox los procesos encargados de compilar HTML dinámico del cliente a formatos PDF/Imagen.
+Código Vulnerable (TypeScript/Node.js)
+TypeScript
+// MAL: El generador de PDFs ejecuta Puppeteer pasando el HTML ingresado directamente,
+// permitiendo etiquetas <iframe src="file:///etc/passwd"> para extraer archivos confidenciales del servidor.
+import puppeteer from 'puppeteer';
+async function generatePdfVulnerable(userHtml: string) {
+    const browser = await puppeteer.launch();
+    const page = await browser.newPage();
+    await page.setContent(userHtml); // SSRF / LFI a través del renderizado
+    const pdfBuffer = await page.pdf({ format: 'A4' });
+    await browser.close();
+    return pdfBuffer;
+}
+Código Optimizado (TypeScript/Node.js)
+TypeScript
+// BIEN: Configurar Puppeteer limitando privilegios, deshabilitando el acceso de red, 
+// desactivando el protocolo de archivos locales y habilitando la intercepción de peticiones.
+import puppeteer from 'puppeteer';
+async function generatePdfSecure(userHtml: string) {
+    const browser = await puppeteer.launch({
+        args: [
+            '--disable-gpu',
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+            '--disable-dev-shm-usage',
+            '--disable-local-storage',
+            '--disable-file-system'
+        ]
+    });
+    const page = await browser.newPage();
+    // Habilitar intercepción selectiva de peticiones del lado del cliente
+    await page.setRequestInterception(true);
+    page.on('request', (request) => {
+        const url = request.url();
+        // Bloquear acceso a recursos locales, IPs privadas, metadatos y esquemas no seguros
+        if (url.startsWith('file://') || url.includes('169.254.169.254') || url.includes('localhost') || url.includes('127.0.0.1')) {
+            request.abort();
+        } else {
+            request.continue();
+        }
+    });
+    await page.setContent(userHtml, { waitUntil: 'networkidle0' });
+    const pdfBuffer = await page.pdf({ format: 'A4' });
+    await browser.close();
+    return pdfBuffer;
+}
+PA-05-02-836: Spoofing de Identidad en Microservicios por Confianza Ciega en Cabeceras Internas
+Severidad: Crítica
+Mapeo CWE: CWE-290 (Authentication Bypass by Spoofing)
+Métricas Operacionales: Configurar el backend para firmar criptográficamente toda cabecera de contexto (X-User-ID) originada por el Gateway o utilizar tokens JWS internos que impidan la falsificación directa de metadatos de identidad.
+Código Vulnerable (C#/.NET)
+C#
+// MAL: El microservicio confía en que la cabecera "X-User-ID" procede de un API Gateway seguro.
+// Si un atacante accede directamente a la IP privada del microservicio, puede suplantar a cualquier usuario.
+using Microsoft.AspNetCore.Mvc;
+[ApiController]
+[Route("api")]
+public class OrderController : ControllerBase
+{
+    [HttpGet("orders")]
+    public IActionResult GetOrders()
+    {
+        string userId = Request.Headers["X-User-ID"]; // Confianza ciega sin verificación de firma
+        return Ok($"Orders of user: {userId}");
+    }
+}
+Código Optimizado (C#/.NET)
+C#
+// BIEN: Implementar un validador que verifique una firma simétrica (HMAC-SHA256) 
+// de la identidad adjunta, asegurando que solo provenga de nuestro Gateway legítimo.
+using Microsoft.AspNetCore.Mvc;
+using System.Security.Cryptography;
+using System.Text;
+[ApiController]
+[Route("api")]
+public class SecureOrderController : ControllerBase
+{
+    private static readonly string SharedKey = "gateway-internal-cryptographic-shared-key";
+    [HttpGet("orders")]
+    public IActionResult GetOrdersSecure()
+    {
+        string userId = Request.Headers["X-User-ID"];
+        string signature = Request.Headers["X-Gateway-Signature"];
+        if (string.IsNullOrEmpty(userId) || string.IsNullOrEmpty(signature))
+        {
+            return Unauthorized("Context verification metadata missing");
+        }
+        // Validar integridad criptográfica de la transmisión
+        if (!VerifySignature(userId, signature))
+        {
+            return Unauthorized("Gateway signature authentication failed");
+        }
+        return Ok($"Orders of user: {userId}");
+    }
+    private bool VerifySignature(string payload, string signature)
+    {
+        using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(SharedKey)))
+        {
+            byte[] hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(payload));
+            string computedSignature = Convert.ToBase64String(hash);
+            return computedSignature == signature;
+        }
+    }
+}
+PA-05-02-837: Consumo de Recursos Ilimitado en Llamadas de Red (Falta de Timeouts de Red)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Forzar que todos los clientes HTTP y llamadas gRPC inter-servicios cuenten de forma obligatoria con un límite de tiempo de respuesta (Timeout) inmutable no superior a 5 segundos para mitigar ataques de denegación de servicio internos.
+Código Vulnerable (Python)
+Python
+# MAL: No se define un timeout explícito al realizar la llamada. Si el servicio interno
+# experimenta un bloqueo o retraso infinito, se consumirán todos los sockets y subprocesos de red disponibles.
+import requests
+def get_exchange_rates():
+    # Vulnerable: El método de requests no tiene límites por defecto y puede colgarse para siempre
+    return requests.get("https://rates.company-internal/sync").json()
+Código Optimizado (Python)
+Python
+# BIEN: Imponer límites de timeout atómicos (conexión y lectura) para cada petición saliente.
+import requests
+from requests.exceptions import Timeout
+def get_exchange_rates_secure():
+    try:
+        # Timeout tupla: (Tiempo de conexión, Tiempo de respuesta de datos)
+        response = requests.get("https://rates.company-internal/sync", timeout=(2.0, 5.0))
+        return response.json()
+    except Timeout:
+        # Desencadenar un mecanismo de resiliencia (por ejemplo, Circuit Breaker)
+        return {"status": "fallback", "rates": []}
+PA-05-02-838: Exposición de Endpoints de Actuadores (Management Frameworks) sin Autorización
+Severidad: Alta
+Mapeo CWE: CWE-306 (Missing Authentication for Critical Function)
+Métricas Operacionales: Restringir los puertos de los frameworks de gestión administrativa e instrumentación (ej. Spring Boot Actuator) únicamente a la interfaz de localhost (127.0.0.1) o requerir tokens con privilegios de rol de operador.
+Código Vulnerable (Java/Spring Boot Application Properties)
+Properties
+# MAL: Habilitar todos los endpoints de Spring Actuator haciéndolos accesibles públicamente
+# en el mismo puerto que la aplicación web estándar, exponiendo rutas críticas como /actuator/env.
+management.endpoints.web.exposure.include=*
+management.endpoint.env.enabled=true
+Código Optimizado (Java/Spring Boot Application Properties)
+Properties
+# BIEN: Exponer exclusivamente endpoints no sensibles en puertos diferentes no expuestos a Internet 
+# y activar la autenticación obligatoria para cualquier interacción administrativa.
+management.endpoints.web.exposure.include=health,prometheus
+management.endpoints.web.exposure.exclude=env,heapdump,threaddump,beans
+# Aislar el servidor de monitoreo a un puerto diferente (ej. 8081 para uso de red interna restringido)
+management.server.port=8081
+management.server.address=127.0.0.1
+PA-05-02-839: Enrutamiento Inseguro en WebSockets por Falta de Sanitización de Mensajes de Control
+Severidad: Alta
+Mapeo CWE: CWE-20 (Improper Input Validation)
+Métricas Operacionales: Garantizar la validación estricta de esquemas de datos entrantes (JSON / Payload estructurado) en canales persistentes WebSocket mediante modelos rígidos de tipado.
+Código Vulnerable (TypeScript/Node.js)
+TypeScript
+// MAL: El mensaje del WebSocket se parsea y procesa dinámicamente utilizando 
+// propiedades para instanciar lógica interna sin un control restrictivo.
+import { WebSocket } from 'ws';
+function handleMessage(ws: WebSocket, rawMessage: string) {
+    const data = JSON.parse(rawMessage);
+    // Vulnerable: Permite mandar comandos aleatorios a funciones internas del sistema
+    if (data.action) {
+        executeCommand(data.action, data.payload);
+    }
+}
+function executeCommand(action: string, payload: any) { /* ... */ }
+Código Optimizado (TypeScript/Node.js)
+TypeScript
+// BIEN: Definir un validador de esquema de datos restrictivo (por ejemplo, con Zod)
+// y restringir las acciones admitidas a través de un listado cerrado de funciones autorizadas.
+import { WebSocket } from 'ws';
+import { z } from 'zod';
+const MessageSchema = z.object({
+    action: z.enum(['SUBSCRIBE', 'UNSUBSCRIBE', 'SEND_PING']),
+    channelId: z.string().uuid(),
+    payload: z.string().max(256).optional()
+});
+function handleMessageSecure(ws: WebSocket, rawMessage: string) {
+    try {
+        const parsed = JSON.parse(rawMessage);
+        // Validar la estructura e integridad del mensaje enviado
+        const validatedData = MessageSchema.parse(parsed);
+        switch (validatedData.action) {
+            case 'SUBSCRIBE':
+                subscribeChannel(validatedData.channelId);
+                break;
+            case 'UNSUBSCRIBE':
+                unsubscribeChannel(validatedData.channelId);
+                break;
+            case 'SEND_PING':
+                ws.send(JSON.stringify({ status: 'PONG' }));
+                break;
+        }
+    } catch (error) {
+        ws.send(JSON.stringify({ error: "Invalid action schema" }));
+        ws.close(1008, "Policy Violation"); // Código de cierre WebSocket para violación de políticas
+    }
+}
+function subscribeChannel(id: string) { /* ... */ }
+function unsubscribeChannel(id: string) { /* ... */ }
+PA-05-02-840: Infiltración de Tráfico a través de Servidores Proxy Internos Mal Configurados (Open Proxy)
+Severidad: Crítica
+Mapeo CWE: CWE-441 (Unintended Proxy or Gateway)
+Métricas Operacionales: Impedir la existencia de proxies abiertos locales asegurando que cualquier re-enrutador de tráfico verifique las IPs del proxy e invalide peticiones de hosts que no estén en la subred de balanceo.
+Código Vulnerable (Go)
+Go
+// MAL: El servidor actúa como un proxy genérico para que las llamadas de los clientes
+// interactúen con APIs externas, convirtiéndose en un proxy abierto de red.
+package main
+import (
+"io"
+"net/http"
+)
+func handleProxyRequest(w http.ResponseWriter, r *http.Request) {
+destination := r.URL.Query().Get("dest")
+// Un atacante puede usar esto para escanear y acceder a servidores internos privados
+resp, _ := http.Get(destination)
+defer resp.Body.Close()
+io.Copy(w, resp.Body)
+}
+Código Optimizado (Go)
+Go
+// BIEN: Implementar listas de control de acceso restrictivas de salida (Egress Control Lists)
+// de dominios que pueden consumir la funcionalidad de proxy.
+package main
+import (
+"io"
+"net/http"
+"net/url"
+"time"
+)
+// Listado exclusivo de dominios permitidos para el servicio Proxy
+var secureProxyDomains = map[string]bool{
+"api.trustedpartner.com": true,
+"auth.payment-gate.com":  true,
+}
+var safeClient = &http.Client{
+Timeout: 4 * time.Second,
+}
+func handleProxyRequestSecure(w http.ResponseWriter, r *http.Request) {
+destination := r.URL.Query().Get("dest")
+if destination == "" {
+http.Error(w, "Parameter 'dest' required", http.StatusBadRequest)
+return
+}
+parsed, err := url.Parse(destination)
+if err != nil {
+http.Error(w, "Malformed URL format", http.StatusBadRequest)
+return
+}
+// Forzar coincidencia exacta contra dominios federados de confianza
+if !secureProxyDomains[parsed.Hostname()] {
+http.Error(w, "Security Warning: Target destination is unauthorized", http.StatusForbidden)
+return
+}
+// Forzar esquema de seguridad obligatorio
+if parsed.Scheme != "https" {
+http.Error(w, "Secure transport (HTTPS) is mandatory", http.StatusBadRequest)
+return
+}
+resp, err := safeClient.Get(destination)
+if err != nil {
+http.Error(w, "Communication failed", http.StatusBadGateway)
+return
+}
+defer resp.Body.Close()
+w.WriteHeader(resp.StatusCode)
+io.Copy(w, resp.Body)
+}

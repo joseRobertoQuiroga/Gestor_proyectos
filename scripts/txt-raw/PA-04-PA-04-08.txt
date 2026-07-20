@@ -1,0 +1,487 @@
+﻿Subdominio 4.8: Criptografía y Protección de Datos Sensibles (PA-04-08-741 a 760)
+Este subdominio establece los estándares mandatorios de diseño de seguridad y codificación para garantizar el uso de algoritmos criptográficos robustos, la gestión segura de secretos y llaves de cifrado, y la protección absoluta de datos sensibles, tanto en reposo como en tránsito, para neutralizar vectores de exfiltración o compromiso de información confidencial (RULE-0001).
+PA-04-08-741: Uso de Algoritmos Criptográficos Obsoletos o Débiles (Weak Cryptographic Algorithms)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-327 (Use of a Broken or Risky Cryptographic Algorithm)
+Métricas Operacionales: Reducción a 0% del uso de MD5, SHA-1, DES, 3DES o RC4 para operaciones de hashing, firma o cifrado confidencial.
+1. Contexto y Detalle Técnico
+Los algoritmos obsoletos presentan debilidades matemáticas conocidas (como colisiones rápidas en MD5/SHA-1 o ataques de recuperación de clave en DES). Su uso en la protección de integridad o confidencialidad permite a un atacante con recursos de cómputo estándar revertir el cifrado o falsificar firmas.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Reemplazar MD5 y SHA-1 por familias seguras como SHA-256, SHA-3 o algoritmos de hashing adaptativos.
+[ ] Migrar cifrados simétricos basados en DES/3DES hacia AES con longitudes de clave mínimas de 128 bits (recomendado 256 bits).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (C# / .NET)
+C#
+// MAL: Uso de MD5 para verificar la integridad de datos confidenciales
+using (var md5 = System.Security.Cryptography.MD5.Create())
+{
+    byte[] hash = md5.ComputeHash(System.Text.Encoding.UTF8.GetBytes(input));
+}
+Código Optimizado (C# / .NET)
+C#
+// BIEN: Uso de SHA-256 para validaciones criptográficas de integridad
+using (var sha256 = System.Security.Cryptography.SHA256.Create())
+{
+    byte[] hash = sha256.ComputeHash(System.Text.Encoding.UTF8.GetBytes(input));
+}
+PA-04-08-742: Almacenamiento de Contraseñas con Funciones Hash Inseguras (Insecure Password Hashing)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-916 (Use of Password Hash with Insufficient Computational Effort)
+Métricas Operacionales: El 100% de las contraseñas de usuarios almacenadas en base de datos deben procesarse utilizando algoritmos de hashing adaptativos y lentos (Argon2id, bcrypt o PBKDF2).
+1. Contexto y Detalle Técnico
+El uso de funciones de hashing de propósito general y alto rendimiento (como SHA-256 crudo) para almacenar contraseñas es inseguro. Un atacante que obtenga un volcado de la base de datos puede descifrar masivamente contraseñas mediante ataques de diccionario optimizados con GPU. Se deben emplear funciones diseñadas con costo computacional ajustable y salt único integrado.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar Argon2id (perfil preferente) o Bcrypt con un factor de trabajo (work factor) adecuado a la infraestructura (mínimo 10 o 12 para bcrypt).
+[ ] Prohibir de forma absoluta el cifrado reversible de contraseñas.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python)
+Python
+# MAL: Uso de SHA-256 directo sin factor de trabajo ni salt dinámico
+import hashlib
+def hash_password_weak(password):
+    return hashlib.sha256(password.encode()).hexdigest()
+Código Optimizado (Python)
+Python
+# BIEN: Uso de Argon2id para ralentizar y proteger de forma robusta las contraseñas contra fuerza bruta
+from argon2 import PasswordHasher
+ph = PasswordHasher(
+    time_cost=3,      # Número de pasadas sobre la memoria
+    memory_cost=65536, # Memoria utilizada en KiB (64 MB)
+    parallelism=4      # Hilos paralelos utilizados
+)
+def hash_password_strong(password: str) -> str:
+    return ph.hash(password)
+def verify_password_strong(hashed_password: str, password: str) -> bool:
+    try:
+        return ph.verify(hashed_password, password)
+    except Exception:
+        return False
+PA-04-08-743: Generadores de Números Pseudoaleatorios No Seguros (Insecure PRNG)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-338 (Use of Cryptographically Weak Pseudo-Random Number Generator)
+Métricas Operacionales: Garantizar que el 100% de los tokens de restablecimiento, IDs de sesión y llaves efímeras utilicen un CSPRNG.
+1. Contexto y Detalle Técnico
+Los generadores estándar de números aleatorios (como Math.random() en JavaScript o java.util.Random) utilizan fórmulas matemáticas basadas en un estado interno predecible. Si un atacante observa una cantidad de salidas de un PRNG débil, puede predecir con exactitud matemática las siguientes secuencias, comprometiendo identificadores y tokens de recuperación.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar generadores aleatorios basados puramente en aritmética secuencial de tiempo de CPU.
+[ ] Utilizar API de criptografía segura integradas en el entorno de ejecución del lenguaje (ej. módulo crypto de Node.js o SecureRandom en Java).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js)
+JavaScript
+// MAL: Generación de tokens mediante operaciones predecibles
+const resetToken = Math.random().toString(36).substring(2);
+Código Optimizado (Node.js)
+TypeScript
+import { randomBytes } from 'crypto';
+// BIEN: Token de alta entropía generado con el CSPRNG del sistema operativo
+export function generateSecureResetToken(): string {
+    return randomBytes(32).toString('hex');
+}
+PA-04-08-744: Hardcoding de Claves Criptográficas y Secretos (Hardcoded Secrets)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-798 (Use of Hardcoded Credentials)
+Métricas Operacionales: Reducción a 0% de credenciales, API keys o llaves simétricas grabadas estáticamente en el código fuente o repositorios Git.
+1. Contexto y Detalle Técnico
+Incrustar claves de cifrado o contraseñas directamente en las clases de código permite que cualquier persona con acceso al código fuente o al compilador intermedio extraiga fácilmente los secretos. Esto facilita ataques persistentes incluso si la infraestructura de ejecución está protegida de manera externa.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Retirar del código fuente cualquier cadena estática de autenticación.
+[ ] Cargar los secretos dinámicamente en tiempo de ejecución utilizando variables de entorno o almacenes de secretos dedicados (como HashiCorp Vault, AWS Secrets Manager o Azure Key Vault).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java)
+Java
+// MAL: Se incluye la clave simétrica de cifrado directamente en el código de producción
+public class CryptoService {
+    private static final String ENCRYPTION_KEY = "MySuperSecretKey123!";
+}
+Código Optimizado (Java)
+Java
+// BIEN: Recuperar los secretos mediante variables del entorno del sistema operativo o gestor de secretos
+public class CryptoService {
+    private final String encryptionKey;
+    public CryptoService() {
+        this.encryptionKey = System.getenv("SECURE_ENCRYPTION_KEY");
+        if (this.encryptionKey == null || this.encryptionKey.isEmpty()) {
+            throw new IllegalStateException("Llave de cifrado no configurada en las variables de entorno.");
+        }
+    }
+}
+PA-04-08-745: Gestión Inadecuada de Claves de Cifrado / Rotación de Claves (Poor Key Management)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-320 (Key Management)
+Métricas Operacionales: Habilitar un ciclo de rotación automatizado de llaves criptográficas críticas con frecuencia anual o semestral.
+1. Contexto y Detalle Técnico
+El almacenamiento inseguro de claves simétricas (como guardarlas en la misma base de datos junto con los datos cifrados) o la falta de un plan de rotación y revocación de llaves, facilita que un atacante que acceda de forma parcial a la persistencia de datos pueda descifrar toda la base de datos histórica de la aplicación.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Separar la lógica de almacenamiento de datos de la gestión de claves de cifrado (Envelope Encryption).
+[ ] Utilizar KMS (Key Management Services) para el cifrado y descifrado de las claves de cifrado de datos (DEK - Data Encryption Keys).
+3. Plantilla de Mitigación y Corrección
+Arquitectura de Mitigación (Cifrado de Sobres - AWS KMS)
+[Datos en Claro] --(Cifrado con DEK)--> [Datos Cifrados]
+[DEK en Claro]   --(Cifrado con KMS Master Key - KEK)--> [DEK Cifrada] (Guardada junto a datos cifrados)
+PA-04-08-746: Cifrado de Datos en Reposo con Modos de Operación Inseguros (Insecure Encryption Mode - ECB)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-327 (Use of a Broken or Risky Cryptographic Algorithm)
+Métricas Operacionales: Prohibir el uso del modo de operación ECB (Electronic Codebook) para el cifrado AES.
+1. Contexto y Detalle Técnico
+El modo de operación ECB cifra bloques idénticos de datos planos utilizando la misma clave criptográfica, produciendo bloques de texto cifrado idénticos. Esto revela patrones en la estructura de los datos cifrados (famoso ejemplo de la silueta del pingüino de Tux). Se debe emplear un modo autenticado como GCM (Galois/Counter Mode) o un modo con vector de inicialización único como CBC.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Reemplazar instancias de cifrado AES/ECB por AES/GCM/NoPadding.
+[ ] Asegurar que el vector de inicialización (IV) sea único para cada operación de cifrado en modo GCM/CBC.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java)
+Java
+// MAL: El modo ECB no utiliza vector de inicialización y expone patrones de datos
+Cipher cipher = Cipher.getInstance("AES/ECB/PKCS5Padding");
+cipher.init(Cipher.ENCRYPT_MODE, secretKey);
+Código Optimizado (Java)
+Java
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import java.security.SecureRandom;
+public class EncryptionUtil {
+    // BIEN: AES en modo GCM proporciona confidencialidad e integridad del mensaje (Cifrado Autenticado)
+    public static byte[] encryptSecure(byte[] plaintext, SecretKeySpec key) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        byte[] iv = new byte[12]; // Vector de inicialización recomendado de 12 bytes para GCM
+        SecureRandom.getInstanceStrong().nextBytes(iv);
+        GCMParameterSpec spec = new GCMParameterSpec(128, iv); // 128-bit tag de autenticidad
+        cipher.init(Cipher.ENCRYPT_MODE, key, spec);
+        byte[] ciphertext = cipher.doFinal(plaintext);
+        // Adjuntar el IV al inicio del ciphertext para su posterior descifrado
+        byte[] combined = new byte[iv.length + ciphertext.length];
+        System.arraycopy(iv, 0, combined, 0, iv.length);
+        System.arraycopy(ciphertext, 0, combined, iv.length, ciphertext.length);
+        return combined;
+    }
+}
+PA-04-08-747: Falta de Cifrado en Tránsito para Canales Internos (Missing TLS in Transit)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: El 100% de las conexiones internas de microservicios y bases de datos deben forzar el cifrado de tránsito TLS.
+1. Contexto y Detalle Técnico
+Limitar la protección TLS únicamente al punto de acceso público (ej. balanceador de carga o API Gateway) y permitir el tráfico en texto plano (HTTP) dentro de la red interna de contenedores, asume erróneamente que la red interna es 100% segura. Un atacante que logre infiltrar un contenedor adyacente podrá realizar intercepción pasiva de red (sniffing) y recolectar tokens de sesión, credenciales o datos de negocio.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar TLS mutuo (mTLS) para comunicaciones inter-servicio en arquitecturas Kubernetes/Service Mesh.
+[ ] Configurar las conexiones del backend a la base de datos para exigir obligatoriamente SSL/TLS.
+3. Plantilla de Mitigación y Corrección
+Configuración de Conexión Segura (Node.js / Express HTTPS Server)
+TypeScript
+import https from 'https';
+import fs from 'fs';
+import express from 'express';
+const app = express();
+// BIEN: Servidor escuchando nativamente sobre TLS para proteger las llamadas internas
+const options = {
+  key: fs.readFileSync('/certs/server.key'),
+  cert: fs.readFileSync('/certs/server.crt')
+};
+https.createServer(options, app).listen(443, () => {
+  console.log("Servidor HTTPS interno corriendo en el puerto 443");
+});
+PA-04-08-748: Uso de Protocolos TLS Desactualizados o Configuraciones Criptográficas Débiles (Weak TLS Configurations)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-326 (Inadequate Encryption Strength)
+Métricas Operacionales: Deshabilitar TLS 1.0 y 1.1, forzando de manera exclusiva TLS 1.2 o TLS 1.3 en los servidores web y proxies.
+1. Contexto y Detalle Técnico
+Las versiones de TLS 1.0 y 1.1 contienen vulnerabilidades estructurales (como ataques BEAST o POODLE) y admiten conjuntos de cifrado (cipher suites) inseguros que utilizan algoritmos vulnerables (RC4, MD5, export suites). Las conexiones seguras deben configurarse para rechazar protocolos antiguos y priorizar algoritmos con confidencialidad directa perfecta (PFS - Perfect Forward Secrecy).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar el servidor web o el balanceador para rechazar conexiones de clientes que no soporten al menos TLS 1.2.
+[ ] Restringir las suites de cifrado permitidas a algoritmos AEAD seguros (ej. ECDHE-RSA-AES128-GCM-SHA256).
+3. Plantilla de Mitigación y Corrección
+Configuración de Servidor de Aplicación (Nginx - nginx.conf)
+Nginx
+# BIEN: Endurecimiento de la configuración TLS en Nginx para producción
+server {
+    listen 443 ssl;
+    ssl_protocols TLSv1.2 TLSv1.3; # Excluye TLS 1.0 y 1.1
+    ssl_prefer_server_ciphers on;
+    ssl_ciphers 'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305-SHA256';
+}
+PA-04-08-749: Ausencia de Salt o Salt Constante en el Hashing de Datos (Missing or Static Salt)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-759 (Use of a One-Way Hash without a Salt)
+Métricas Operacionales: Garantizar que cada operación de hashing de seguridad contenga una sal (salt) única, aleatoria y no constante.
+1. Contexto y Detalle Técnico
+El hashing unidireccional de contraseñas o identificadores de cuenta sin un "salt" (una secuencia aleatoria de bits concatenada antes de aplicar la función hash) permite realizar ataques eficientes mediante tablas precalculadas (Rainbow Tables). De igual manera, si el salt es idéntico o constante (static salt) para todos los registros, el atacante puede romper la protección de todos ellos tras comprometer una sola llave.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar el uso de salts generados con generadores criptográficamente seguros (CSPRNG) para cada elemento individual.
+[ ] No almacenar el salt en la base de datos de manera reversible si el algoritmo no lo gestiona de forma interna.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (C#)
+C#
+// MAL: El salt es estático e idéntico para todos los hashes del sistema
+string staticSalt = "MySystemSalt!!";
+string hashedPassword = HashPassword(password + staticSalt);
+Código Optimizado (C#)
+C#
+using System.Security.Cryptography;
+// BIEN: Generación de un salt único por cada contraseña utilizando CSPRNG
+public class HashingService {
+    public static byte[] GenerateSecureSalt() {
+        byte[] salt = new byte[16];
+        using (var rng = RandomNumberGenerator.Create()) {
+            rng.GetBytes(salt);
+        }
+        return salt;
+    }
+}
+PA-04-08-750: Exposición de Datos de Tarjetas de Pago (Cleartext PAN exposure / PCI-DSS Non-Compliance)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-311 (Missing Encryption of Sensitive Data)
+Métricas Operacionales: Reducción a 0% del almacenamiento físico de números de tarjeta completos (PAN) en texto plano dentro de cualquier repositorio de datos de la organización.
+1. Contexto y Detalle Técnico
+El estándar PCI-DSS prohíbe de forma absoluta almacenar el número completo de la tarjeta de pago (PAN - Primary Account Number) o datos sensibles de autenticación (como CVV o PIN) en texto plano. La exposición en claro de estos datos en base de datos o logs genera multas severas, la cancelación de las pasarelas de pago y altas probabilidades de fraude por robo de tarjetas de crédito.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Almacenar de forma exclusiva truncamientos válidos de la tarjeta (primeros 6 dígitos y últimos 4).
+[ ] Aplicar hashing robusto (SHA-256 de un solo sentido con salt secreto) o encriptación simétrica segura bajo control estricto de KMS si la retención es indispensable por flujo de negocio validado.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (TypeScript / Helper de Enmascaramiento de Tarjetas)
+TypeScript
+// BIEN: Enmascarar y asegurar que los números de tarjeta completos nunca se persistan ni se muestren
+export function maskCreditCardPAN(pan: string): string {
+    if (pan.length < 10) {
+        throw new Error("Formato de número de tarjeta incorrecto.");
+    }
+    const firstSix = pan.substring(0, 6);
+    const lastFour = pan.substring(pan.length - 4);
+    const maskedLength = pan.length - 10;
+    const maskedSection = '*'.repeat(maskedLength);
+    return `${firstSix}${maskedSection}${lastFour}`; // Retorna formato seguro de persistencia o visualización
+}
+PA-04-08-751: Transmisión de Datos Sensibles en Parámetros GET (Sensitive Data in GET Requests)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-598 (Use of GET Request Method with Sensitive Query Strings)
+Métricas Operacionales: Reducción a 0% de solicitudes HTTP GET que incluyan API Keys, contraseñas, tokens de sesión o datos personales en la URL.
+1. Contexto y Detalle Técnico
+A diferencia del cuerpo del mensaje HTTP en solicitudes POST o PUT, las rutas de URL completas de solicitudes GET son almacenadas y expuestas de forma persistente en múltiples componentes (historial de navegación del cliente, bitácoras lógicas de proxies web, cabeceras Referer externas, archivos de logs del balanceador y servidores de aplicaciones).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Diseñar las interfaces de API de tal manera que cualquier envío de información confidencial de control o autenticación viaje en el cuerpo JSON de peticiones HTTP mutantes de forma segura bajo POST, PUT o en cabeceras HTTP específicas.
+3. Plantilla de Mitigación y Corrección
+Flujo de API de Mitigación
+// MAL: GET /api/v1/auth?user=test&password=unsafe123
+// BIEN: POST /api/v1/auth (Cuerpo JSON: {"user": "test", "password": "secure_password_hash"})
+PA-04-08-752: Fuga de Datos a través de Memorias Caché del Navegador (Insecure Cache-Control Headers)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-524 (Use of Cache-Control Directive with Shared Caching)
+Métricas Operacionales: Habilitar cabeceras HTTP de control de caché en el 100% de las respuestas del backend que retornen información confidencial de clientes.
+1. Contexto y Detalle Técnico
+Si el servidor no especifica directivas de control de caché explícitas, el navegador de los usuarios o proxies intermedios almacenarán las respuestas de las APIs localmente en disco o memoria intermedia. Un atacante que acceda físicamente al ordenador del usuario tras su sesión podrá navegar por la caché local y extraer los datos personales de las llamadas previas al backend.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar el retorno obligatorio de las directivas Cache-Control: no-store, max-age=0 y Pragma: no-cache en respuestas confidenciales.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Middleware de Express)
+TypeScript
+import { Request, Response, NextFunction } from 'express';
+// BIEN: Middleware global para inhabilitar de forma estricta el almacenamiento de datos dinámicos en caché
+export function preventCacheForSensitiveEndpoints(req: Request, res: Response, next: NextFunction) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    next();
+}
+PA-04-08-753: Falta de Enmascaramiento o Desensibilización de Datos en Pantalla (Missing Data Masking)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-201 (Insertion of Sensitive Information Into Sent Data)
+Métricas Operacionales: Garantizar que los identificadores de identidad, números de cuentas bancarias y correos electrónicos se entreguen enmascarados de forma predeterminada desde el backend para operaciones no privilegiadas.
+1. Contexto y Detalle Técnico
+Ocurre cuando la API retorna objetos planos completos que contienen datos de contacto o personales no indispensables para la tarea del frontend, esperando que el cliente realice el enmascaramiento por diseño en el código de visualización. Los atacantes pueden inspeccionar directamente el tráfico de red de la API y exfiltrar los datos confidenciales completos en claro.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Aplicar lógica de enmascaramiento y truncamiento directamente en el backend antes de serializar el objeto de respuesta de cara al cliente.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / Flask)
+Python
+# MAL: El backend retorna el objeto completo de base de datos incluyendo el número telefónico directo
+@app.route("/api/user/summary")
+def get_user_summary():
+    user = db.get_user(session['user_id'])
+    return jsonify({
+        "username": user.username,
+        "phone": user.phone_number # MAL: "1234567890" expuesto en red
+    })
+Código Optimizado (Python / Flask)
+Python
+# BIEN: Enmascarar la información sensible en el backend antes de enviarla por la red
+@app.route("/api/user/summary")
+def get_user_summary_secure():
+    user = db.get_user(session['user_id'])
+    # Enmascaramiento preventivo: deja visible solo los últimos 4 dígitos
+    raw_phone = user.phone_number
+    masked_phone = "*" * (len(raw_phone) - 4) + raw_phone[-4:] if len(raw_phone) > 4 else "****"
+    return jsonify({
+        "username": user.username,
+        "phone": masked_phone # BIEN: "******7890"
+    })
+PA-04-08-754: Uso de Vectores de Inicialización (IV) Estáticos o Predecibles (Static or Predictable IV)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-329 (Generation of Predictable IV with Cryptographic Algorithms)
+Métricas Operacionales: Garantizar que el 100% de los vectores de inicialización (IV) utilizados en cifrados simétricos se generen de forma aleatoria mediante CSPRNG por cada operación realizada.
+1. Contexto y Detalle Técnico
+Para modos de cifrado que requieren un vector de inicialización (como CBC o GCM), el uso de un IV constante o predecible (como un número secuencial o una cadena fija) rompe la seguridad semántica de la clave. Esto permite a un atacante inferir si dos textos planos son idénticos o realizar análisis de frecuencia que vulneran la confidencialidad de la información.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar de forma obligatoria un generador criptográficamente seguro para la instanciación de IVs.
+[ ] No reutilizar jamás el mismo vector de inicialización con la misma llave simétrica.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Go)
+Go
+// MAL: El vector de inicialización (IV) es una constante fija en el código
+var staticIV = []byte("my_secret_static_iv_key")
+block, _ := aes.NewCipher(key)
+mode := cipher.NewCBCEncrypter(block, staticIV)
+Código Optimizado (Go)
+Go
+package main
+import (
+"crypto/aes"
+"crypto/cipher"
+"crypto/rand"
+"io"
+)
+// BIEN: Generación dinámica del vector de inicialización dinámico empleando CSPRNG
+func EncryptAES_CBC_Secure(key []byte, plaintext []byte) ([]byte, error) {
+block, err := aes.NewCipher(key)
+if err != nil {
+return nil, err
+}
+ciphertext := make([]byte, aes.BlockSize+len(plaintext))
+iv := ciphertext[:aes.BlockSize]
+// Llenar el vector con datos aleatorios de alta entropía de forma segura
+if _, err := io.ReadFull(rand.Reader, iv); err != nil {
+return nil, err
+}
+mode := cipher.NewCBCEncrypter(block, iv)
+mode.CryptBlocks(ciphertext[aes.BlockSize:], plaintext)
+return ciphertext, nil
+}
+PA-04-08-755: Almacenamiento Inseguro de Respaldos de Base de Datos (Insecure Backup Storage)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-312 (Cleartext Storage of Sensitive Information)
+Métricas Operacionales: El 100% de los archivos de respaldo (dumps) de bases de datos productivas deben estar cifrados en reposo utilizando claves KMS corporativas.
+1. Contexto y Detalle Técnico
+De nada sirve proteger minuciosamente el motor de la base de datos en caliente si las tareas automáticas de backup (cronjobs) exportan volcados de la base de datos en claro a carpetas compartidas o buckets de almacenamiento sin cifrar. Un atacante con acceso a la infraestructura perimetral puede robar un solo archivo .sql de respaldo y obtener toda la información histórica.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Cifrar los volcados de bases de datos inmediatamente en el proceso de generación antes de ser exfiltrados o almacenados.
+[ ] Utilizar buckets de almacenamiento con políticas de cifrado forzado por defecto a nivel de hardware/nube.
+3. Plantilla de Mitigación y Corrección
+Comando de Mitigación (Linux Bash - Backup Cifrado con GPG)
+Bash
+# BIEN: Ejecutar el volcado de base de datos y cifrarlo en caliente mediante una llave de confianza antes de guardar en disco
+pg_dump mydatabase | gpg --encrypt --recipient admin@mycorp.com -o /var/backups/backup_$(date +%F).sql.gpg
+PA-04-08-756: Descifrado Homomórfico o Ataques de Oráculo de Relleno (Padding Oracle Vulnerability)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-203 (Improper Integrity Check for Cyber and Physical Security Systems)
+Métricas Operacionales: Mitigación completa de variaciones en las respuestas y en los tiempos de descifrado criptográfico ante formatos PKCS#7 inválidos.
+1. Contexto y Detalle Técnico
+Ocurre cuando una aplicación de producción que descifra textos con modo CBC expone mensajes de error específicos relacionados con la integridad del relleno (padding) de los datos descifrados. Un atacante puede interactuar de manera repetitiva modificando los bytes del texto cifrado y deducir, bloque por bloque, el contenido exacto del mensaje original en claro basándose en el comportamiento diferencial de la respuesta del servidor.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar retornar errores específicos sobre errores de desencriptación de criptografía simétrica (ej. lanzar error genérico 400).
+[ ] Priorizar el uso de esquemas de cifrado autenticado (AEAD) como el modo GCM en lugar de modos CBC vulnerables al relleno de bytes.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Java)
+Java
+// BIEN: Captura y retorno de un mensaje genérico unificado en caso de cualquier error durante el descifrado
+try {
+    Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+    cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, gcmSpec);
+    byte[] plaintext = cipher.doFinal(ciphertext);
+} catch (Exception e) {
+    // Alarma interna en los logs, pero para el cliente se oculta la causa real del fallo
+    throw new SecurityException("No se ha podido procesar la petición debido a un fallo en el descifrado.");
+}
+PA-04-08-757: Intercambio Inseguro de Claves Criptográficas (Insecure Key Exchange)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-322 (Key Exchange without Entity Authentication)
+Métricas Operacionales: Forzar mecanismos de acuerdo de claves basados en variantes de curvas elípticas autenticadas y seguras.
+1. Contexto y Detalle Técnico
+Si los sistemas de comunicación establecen acuerdos de claves efímeras sin autenticación mutua de las identidades (como el algoritmo Diffie-Hellman estándar sin firmas digitales), un atacante puede realizar ataques de interceptación activa (Man-in-the-Middle), negociando llaves separadas con el cliente y el backend sin ser detectado.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Validar de manera mandatoria la firma del certificado digital del servidor antes de iniciar el intercambio de claves de sesión de red.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python)
+Python
+import ssl
+# BIEN: Crear un contexto SSL de cliente que requiere verificación estricta de la firma del servidor
+context = ssl.create_default_context()
+context.verify_mode = ssl.CERT_REQUIRED
+context.check_hostname = True
+context.load_default_certs()
+PA-04-08-758: Almacenamiento de Datos Sensibles en Logs de Aplicación (Sensitive Data Logging)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-532 (Insertion of Sensitive Information into Log File)
+Métricas Operacionales: Asegurar la ausencia de datos personales identificables (PII) o financieros dentro de los archivos de registro locales y sistemas SIEM.
+1. Contexto y Detalle Técnico
+Es común que durante la depuración rápida de código se implementen salidas para verificar el estado de los payloads (como logger.info("Datos recibidos: " + req.body)). Esto provoca que contraseñas, tokens JWT, números telefónicos e identificadores fiscales terminen expuestos de forma permanente en repositorios e interfaces de análisis de logs, vulnerando normativas de protección de datos (como GDPR o HIPAA).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar un sistema preventivo de sanitización o filtros lógicos que bloqueen o limpien de forma recursiva palabras clave (como password, token, cardNumber, cvv) en los serializadores de logs.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Configuración de Serializador Winston)
+TypeScript
+import winston from 'winston';
+// BIEN: Filtro personalizado para remover o enmascarar información sensible de manera global antes de persistir el log
+const sanitizeSensitiveInfo = winston.format((info) => {
+    const sensitiveKeys = ['password', 'token', 'cvv', 'credit_card'];
+    if (info.message && typeof info.message === 'object') {
+        const payload = { ...info.message };
+        for (const key of sensitiveKeys) {
+            if (payload[key]) {
+                payload[key] = '[REDACTED_SENSITIVE_DATA]';
+            }
+        }
+        info.message = payload;
+    }
+    return info;
+});
+const logger = winston.createLogger({
+    format: winston.format.combine(
+        sanitizeSensitiveInfo(),
+        winston.format.json()
+    ),
+    transports: [new winston.transports.File({ filename: 'combined.log' })]
+});
+PA-04-08-759: Falta de Destrucción de Datos en Memoria (Insecure Memory Management)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-244 (Improper Clearing of Heap Memory Before Release)
+Métricas Operacionales: Mitigación de la permanencia prolongada de claves de cifrado o contraseñas en claro dentro del montículo (heap) de memoria de la máquina.
+1. Contexto y Detalle Técnico
+Los strings de texto que representan contraseñas o claves de sesión a menudo se almacenan de forma indefinida en la memoria de la máquina física hasta que el recolector de basura (garbage collector) decide liberarlos. Si ocurre un volcado de memoria forzado o un atacante explota una vulnerabilidad local, puede extraer directamente la memoria e identificar estos secretos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar tipos de datos mutables (como arreglos de caracteres char[] o buffers directos) que permitan sobreescribir físicamente la sección de memoria con ceros inmediatamente después de concluir su uso.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java)
+Java
+// MAL: El objeto String es inmutable; permanece visible en el pool de strings de memoria indefinidamente
+String password = request.getParameter("password");
+authenticate(password);
+Código Optimizado (Java)
+Java
+// BIEN: Uso de arreglos de caracteres y sobreescritura física tras realizar la operación
+char[] passwordChar = getSecurePasswordBuffer();
+try {
+    authenticate(passwordChar);
+} finally {
+    // Sobreescribir con ceros la memoria para evitar trazas legibles
+    java.util.Arrays.fill(passwordChar, '0');
+}
+PA-04-08-760: Firma de Datos Digitales Sin Verificación de Integridad (Missing Message Authentication / MAC)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-353 (Missing Cryptographic Signature)
+Métricas Operacionales: Asegurar la validación de integridad criptográfica (como HMAC-SHA256) en el 100% de los datos estructurados transmitidos que definan el estado lógico de las transacciones.
+1. Contexto y Detalle Técnico
+Si la aplicación de producción serializa información clave del negocio (como los detalles del carrito de compras, el descuento asignado o el saldo a recargar) y la envía a través del navegador del cliente, pero no firma criptográficamente dicha estructura en el backend, un atacante podrá interceptar y modificar arbitrariamente los datos intermedios en tránsito antes de que vuelvan a ingresar para su procesamiento en el servidor.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que los datos transmitidos a través del cliente no confiable lleven asociada una firma criptográfica robusta generada en el servidor.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / Hash_HMAC)
+Python
+import hmac
+import hashlib
+SECRET_INTEGRITY_KEY = b"f9a2b724c9ef47ea9f5e27a6f2bb609b"
+# BIEN: Función que asocia y firma criptográficamente un payload antes de su despacho
+def generate_signed_payload(payload_bytes: bytes) -> tuple:
+    # Genera una firma HMAC-SHA256 que acredita la inalterabilidad de la estructura
+    signature = hmac.new(SECRET_INTEGRITY_KEY, payload_bytes, hashlib.sha256).digest()
+    return payload_bytes, signature
+def verify_signed_payload(payload_bytes: bytes, received_signature: bytes) -> bool:
+    expected_signature = hmac.new(SECRET_INTEGRITY_KEY, payload_bytes, hashlib.sha256).digest()
+    # Comparación en tiempo constante para mitigar ataques de canal lateral (timing attacks)
+    return hmac.compare_digest(expected_signature, received_signature)

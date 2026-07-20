@@ -1,0 +1,490 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 1: COMPLEJIDAD ALGORÍTMICA Y ANÁLISIS DE FLUJO DE CONTROL
+Subdominio 1.5: Recursión Incontrolada, Desbordamiento de Pila (Stack Overflow) y Complejidad Ciclomática Excesiva
+Este módulo aborda los puntos de control enfocados en la estabilidad de la pila de ejecución, el control del crecimiento de los marcos de llamada y la simplificación de flujos lógicos densos.
+PA-01-05-081: Recursión Lineal sin Optimización de Cola (Tail Call Optimization)
+Severidad: Alta
+Mapeo CWE: CWE-674 (Uncontrolled Recursion)
+Métricas Operacionales: Agotamiento de la memoria de la pila (Stack Overflow) al procesar colecciones con más de 10,000 elementos.
+Código Vulnerable (Python)
+Python
+def sum_factorial_vulnerable(n):
+    # El interprete de Python no optimiza llamadas por la cola; cada paso retiene el marco actual
+    if n <= 1:
+        return 1
+    return n + sum_factorial_vulnerable(n - 1) 
+Código Optimizado (Python)
+Python
+def sum_factorial_optimized(n):
+    # Sustitución completa de la estrategia recursiva por un enfoque iterativo O(1) en espacio de pila
+    result = 0
+    for i in range(1, n + 1):
+        result += i
+    return result
+PA-01-05-082: Ausencia de Caso Base en Funciones Recursivas Dinámicas
+Severidad: Crítica
+Mapeo CWE: CWE-674
+Métricas Operacionales: Crash inmediato de la aplicación por desbordamiento del puntero de la pila del sistema operativo bajo cualquier ejecución del flujo.
+Código Vulnerable (JavaScript)
+JavaScript
+function parseTreeNodesVulnerable(node) {
+    // Falla crítica: No se evalúa si el nodo actual carece de hijos o es nulo
+    const children = node.children;
+    return children.map(child => parseTreeNodesVulnerable(child));
+}
+Código Optimizado (JavaScript)
+JavaScript
+function parseTreeNodesOptimized(node) {
+    // Inclusión de guardas explícitas y caso base estructural
+    if (!node || !node.children || node.children.length === 0) {
+        return [];
+    }
+    return node.children.map(child => parseTreeNodesOptimized(child));
+}
+PA-01-05-083: Complejidad Ciclomática Excesiva por Ramificaciones Condicionales Anidadas
+Severidad: Media-Alta
+Mapeo CWE: CWE-1120 (Excessive Code Complexity)
+Métricas Operacionales: Imposibilidad de cobertura completa en pruebas unitarias y propensión elevada a la introducción de errores lógicos ocultos.
+Código Vulnerable (Java)
+Java
+public String processOrderVulnerable(Order o) {
+    // Flujo excesivamente anidado con complejidad ciclomática > 15
+    if (o != null) {
+        if (o.isPaid()) {
+            if (o.getInvoices() != null) {
+                if (!o.getInvoices().isEmpty()) {
+                    return "PROCESSED";
+                } else { return "NO_INVOICE"; }
+            } else { return "INVOICE_NULL"; }
+        } else { return "NOT_PAID"; }
+    }
+    return "INVALID_ORDER";
+}
+Código Optimizado (Java)
+Java
+public String processOrderOptimized(Order o) {
+    // Uso del patrón de Cláusulas de Guarda (Guard Clauses) para aplanar el flujo linealmente
+    if (o == null) return "INVALID_ORDER";
+    if (!o.isPaid()) return "NOT_PAID";
+    if (o.getInvoices() == null || o.getInvoices().isEmpty()) return "NO_INVOICE";
+    return "PROCESSED";
+}
+PA-01-05-084: Evaluación Excesiva de Expresiones Regulares Catastróficas (ReDoS)
+Severidad: Alta
+Mapeo CWE: CWE-1333 (Inefficient Algorithmic Complexity source de ReDoS)
+Métricas Operacionales: Bloqueo permanente del hilo principal del Event Loop debido al backtracking exponencial en la evaluación de cadenas maliciosas.
+Código Vulnerable (JavaScript)
+JavaScript
+function validateInputVulnerable(text) {
+    // El uso de agrupamientos anidados repetitivos (a+)+ genera backtracking exponencial O(2^N)
+    const regex = /([a-zA-Z]+)*=/;
+    return regex.test(text);
+}
+Código Optimizado (JavaScript)
+JavaScript
+function validateInputOptimized(text) {
+    // Simplificación de la expresión regular para asegurar un procesamiento determinista lineal O(N)
+    const regex = /^[a-zA-Z]+=$/;
+    return regex.test(text);
+}
+PA-01-05-085: Bucles Infinitos por Criterios de Parada Mal Definidos en Algoritmos de Búsqueda
+Severidad: Crítica
+Mapeo CWE: CWE-835 (Loop with Unreachable Exit Condition)
+Métricas Operacionales: Consumo sostenido del $100\%$ de los recursos de CPU del nodo afectado, provocando la activación de alertas de infraestructura.
+Código Vulnerable (Go)
+Go
+package main
+func BinarySearchVulnerable(arr []int, target int) int {
+    low, high := 0, len(arr)-1
+    for low <= high {
+        mid := (low + high) / 2
+        if arr[mid] == target { return mid }
+        if arr[mid] < target {
+            low = mid // Falla crítica: Puede provocar un bucle infinito si low y mid se estancan
+        } else {
+            high = mid
+        }
+    }
+    return -1
+}
+Código Optimizado (Go)
+Go
+package main
+func BinarySearchOptimized(arr []int, target int) int {
+    low, high := 0, len(arr)-1
+    for low <= high {
+        mid := low + (high-low)/2 // Previene adicionalmente desbordamientos de enteros (overflow)
+        if arr[mid] == target { return mid }
+        if arr[mid] < target {
+            low = mid + 1 // Desplazamiento estricto fuera del rango evaluado
+        } else {
+            high = mid - 1
+        }
+    }
+    return -1
+}
+PA-01-05-086: Recursión Mutua Indirecta Incontrolada sin Control de Profundidad
+Severidad: Alta
+Mapeo CWE: CWE-674
+Métricas Operacionales: Desbordamiento latente de pila provocado por ciclos de referencias cruzadas indirectas en payloads dinámicos de entrada.
+Código Vulnerable (TypeScript)
+TypeScript
+function processComponentA(data: any): void {
+    if (data.hasB) processComponentB(data.payloadB);
+}
+function processComponentB(data: any): void {
+    // Si los datos contienen una referencia cíclica hacia A, la pila colapsará
+    if (data.hasA) processComponentA(data.payloadA);
+}
+Código Optimizado (TypeScript)
+TypeScript
+function processComponentA(data: any, depth: number = 0): void {
+    if (depth > 50) throw new Error("Max recursion depth exceeded");
+    if (data.hasB) processComponentB(data.payloadB, depth + 1);
+}
+function processComponentB(data: any, depth: number = 0): void {
+    if (depth > 50) throw new Error("Max recursion depth exceeded");
+    if (data.hasA) processComponentA(data.payloadA, depth + 1);
+}
+PA-01-05-087: Uso de Excepciones para Control de Flujo de Negocio Ordinario
+Severidad: Baja-Media
+Mapeo CWE: CWE-1073 (Non-Standard / Inefficient Control Flow)
+Métricas Operacionales: Ralentización masiva de la velocidad de ejecución debido al costo computacional que implica la captura de trazas de pila (Stack Traces) de manera continua.
+Código Vulnerable (Java)
+Java
+public boolean isUserActiveVulnerable(String userId) {
+    try {
+        User user = database.findUser(userId);
+        return user.isActive();
+    } catch (UserNotFoundException e) {
+        // Anti-patrón: El uso de excepciones para manejar lógica de negocio esperable destruye el rendimiento
+        return false;
+    }
+}
+Código Optimizado (Java)
+Java
+public boolean isUserActiveOptimized(String userId) {
+    // Uso de APIs funcionales u Optionals para gestionar de forma nativa la ausencia de registros
+    Optional<User> userOpt = database.findUserOptional(userId);
+    return userOpt.map(User::isActive).orElse(false);
+}
+PA-01-05-088: Procesamiento Redundante en Árboles de Decisión por Falta de Memoización
+Severidad: Media
+Mapeo CWE: CWE-1053 (Inefficient Mapping / Processing)
+Métricas Operacionales: Complejidad de tiempo de orden exponencial $O(2^N)$ degradando la velocidad de respuesta en algoritmos matemáticos complejos.
+Código Vulnerable (Python)
+Python
+def fibonacci_vulnerable(n):
+    # Recalcula estados idénticos de manera repetitiva e innecesaria a través de las ramas del árbol
+    if n <= 1: return n
+    return fibonacci_vulnerable(n-1) + fibonacci_vulnerable(n-2)
+Código Optimizado (Python)
+Python
+from functools import lru_cache
+@lru_cache(maxsize=128)
+def fibonacci_optimized(n):
+    # El decorador almacena en una tabla hash interna los resultados previos, reduciendo el costo a O(N)
+    if n <= 1: return n
+    return fibonacci_optimized(n-1) + fibonacci_optimized(n-2)
+PA-01-05-089: Desbordamiento de Pila por Serialización de Grafos con Ciclos Circulares
+Severidad: Alta
+Mapeo CWE: CWE-674
+Métricas Operacionales: Bloqueo de hilos de ejecución o terminación abrupta del proceso tras un desbordamiento de memoria por llamadas recursivas infinitas en el motor de tipado.
+Código Vulnerable (TypeScript)
+TypeScript
+function serializeGraphVulnerable(node: any): string {
+    // Intento de conversión recursiva directa de un grafo cíclico
+    return JSON.stringify(node); // Arrojará un "TypeError: Converting circular structure to JSON"
+}
+Código Optimizado (TypeScript)
+TypeScript
+function serializeGraphOptimized(node: any): string {
+    const seen = new WeakSet(); // Rastreo eficiente de objetos ya procesados en memoria
+    return JSON.stringify(node, (key, value) => {
+        if (typeof value === "object" && value !== null) {
+            if (seen.has(value)) {
+                return "[Circular Reference]"; // Ruptura controlada del bucle de serialización
+            }
+            seen.add(value);
+        }
+        return value;
+    });
+}
+PA-01-05-090: Bloques switch Masivos sin Estructura de Despacho Polimórfico
+Severidad: Baja-Media
+Mapeo CWE: CWE-1120
+Métricas Operacionales: Bloques de código monolíticos de más de 1,000 líneas de longitud, difíciles de mantener y optimizar por parte del compilador.
+Código Vulnerable (Java)
+Java
+public double getFeeVulnerable(String type, double amount) {
+    // La adición continua de casos especiales degrada el control de flujo y la mantenibilidad
+    switch(type) {
+        case "STANDARD": return amount * 0.05;
+        case "PREMIUM": return amount * 0.02;
+        case "ENTERPRISE": return amount * 0.01;
+        // ... Cientos de casos adicionales
+        default: return 0.0;
+    }
+}
+Código Optimizado (Java)
+Java
+import java.util.HashMap;
+import java.util.Map;
+interface FeeStrategy { double calculate(double amount); }
+public class FeeProcessorOptimized {
+    // Uso del patrón Estrategia apoyado por un mapa de despacho polimórfico de orden O(1)
+    private static final Map<String, FeeStrategy> strategies = new HashMap<>();
+    static {
+        strategies.put("STANDARD", amount -> amount * 0.05);
+        strategies.put("PREMIUM", amount -> amount * 0.02);
+        strategies.put("ENTERPRISE", amount -> amount * 0.01);
+    }
+    public double getFeeOptimized(String type, double amount) {
+        FeeStrategy strategy = strategies.getOrDefault(type, a -> 0.0);
+        return strategy.calculate(amount);
+    }
+}
+PA-01-05-091: Iteración Ineficiente sobre Estructuras Dispersas mediante Índices Densos
+Severidad: Media
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Desperdicio de ciclos de reloj al iterar sobre millones de valores nulos o vacíos en matrices dispersas de gran volumen.
+Código Vulnerable (Python)
+Python
+def process_sparse_matrix_vulnerable(dense_matrix):
+    # dense_matrix tiene dimensiones 10000x10000 pero solo contiene 50 elementos reales
+    for i in range(len(dense_matrix)):
+        for j in range(len(dense_matrix[i])):
+            if dense_matrix[i][j] != 0: # Evaluación ineficiente O(N^2)
+                print(dense_matrix[i][j])
+Código Optimizado (Python)
+Python
+def process_sparse_matrix_optimized(sparse_dict_format):
+    # Representación de los datos usando diccionarios indexados por coordenadas (Coordinate List)
+    # Únicamente se itera sobre los elementos existentes, reduciendo el costo a O(Elementos Activos)
+    for (row, col), value in sparse_dict_format.items():
+        print(value)
+PA-01-05-092: Falta de Cortocircuito (Short-Circuit Evaluation) en Condiciones Lógicas Complejas
+Severidad: Baja-Media
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Ejecución innecesaria de funciones de alto costo de CPU o consultas externas de red debido a un orden de prelación lógica incorrecto.
+Código Vulnerable (C++)
+C++
+bool evaluatePermissionsVulnerable(User user) {
+    // La función costosa en base de datos se evalúa siempre, ignorando que la bandera local falle
+    if (user.isLocalGuest() & checkDatabaseForPermissions(user.getId())) { 
+        return false;
+    }
+    return true;
+}
+Código Optimizado (C++)
+C++
+bool evaluatePermissionsOptimized(User user) {
+    // El operador lógico de cortocircuito (&&) detiene la evaluación si el primer operando es falso
+    if (user.isLocalGuest() && checkDatabaseForPermissions(user.getId())) {
+        return false;
+    }
+    return true;
+}
+PA-01-05-093: Estructuras de Control con Sentencias goto Inseguras o Saltos de Contexto Arbitrarios
+Severidad: Alta
+Mapeo CWE: CWE-1073
+Métricas Operacionales: Fugas latentes de memoria de variables locales y omisión involuntaria de instrucciones críticas de limpieza de recursos.
+Código Vulnerable (C++)
+C++
+void manageResourceVulnerable() {
+    FILE* file = fopen("data.txt", "r");
+    if (!file) goto end;
+    if (processHeader(file) == -1) {
+        goto end; // Falla crítica: Omisión directa del cierre del descriptor del archivo (fclose)
+    }
+    fclose(file);
+end:
+    return;
+}
+Código Optimizado (C++)
+C++
+void manageResourceOptimized() {
+    FILE* file = fopen("data.txt", "r");
+    if (!file) return;
+    if (processHeader(file) == -1) {
+        fclose(file); // Liberación mandatoria de recursos previa al retorno del flujo de la función
+        return;
+    }
+    fclose(file);
+}
+PA-01-05-094: Creación Dinámica de Código (Eval) para Control de Flujo Adaptativo
+Severidad: Crítica
+Mapeo CWE: CWE-95 (Improper Neutralization of Directives in Dynamically Evaluated Code)
+Métricas Operacionales: Vulnerabilidad crítica de Ejecución Remota de Código (RCE) combinada con una penalización del rendimiento debido a la recompilación en tiempo de ejecución.
+Código Vulnerable (JavaScript)
+JavaScript
+function executeActionVulnerable(actionName, payload) {
+    // Inyección potencial si actionName proviene de una fuente controlada por el usuario
+    eval("actions." + actionName + "(payload)");
+}
+Código Optimizado (JavaScript)
+JavaScript
+function executeActionOptimized(actionName, payload) {
+    // Acceso seguro por propiedad de diccionario estático y aserción de tipo de la función
+    if (typeof actions[actionName] === "function") {
+        actions[actionName](payload);
+    } else {
+        throw new Error("Invalid operational route target");
+    }
+}
+PA-01-05-095: Carga Síncrona Bloqueante en Bucles de Procesamiento de Eventos
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Paralización completa de la atención de nuevas conexiones de red al bloquear de manera síncrona el Event Loop monohilo.
+Código Vulnerable (JavaScript / Node.js)
+JavaScript
+const fs = require('fs');
+function processRequestsVulnerable(reqs) {
+    reqs.forEach(req => {
+        // Operación I/O de disco síncrona bloquea toda la ejecución del proceso del servidor
+        const data = fs.readFileSync(req.filePath);
+        process(data);
+    });
+}
+Código Optimizado (JavaScript / Node.js)
+JavaScript
+const fs = require('fs').promises;
+async function processRequestsOptimized(reqs) {
+    for (const req of reqs) {
+        // Uso de I/O asíncrona real liberando el hilo principal para continuar procesando peticiones paralelas
+        const data = await fs.readFile(req.filePath);
+        process(data);
+    }
+}
+PA-01-05-096: Uso Ineficiente de Operadores de Descompresión en Estructuras Profundamente Anidadas
+Severidad: Media
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Degradación de rendimiento O(N) en operaciones que deberían resolverse de forma constante O(1) en memoria.
+Código Vulnerable (TypeScript)
+TypeScript
+function appendLogVulnerable(logs: any[], newEvent: any) {
+    // El operador spread (...) copia de forma superficial todo el array existente en cada llamada
+    return [...logs, newEvent];
+}
+Código Optimizado (TypeScript)
+TypeScript
+function appendLogOptimized(logs: any[], newEvent: any) {
+    // Mutación controlada mediante la inyección del elemento por push directo en el array existente
+    logs.push(newEvent);
+    return logs;
+}
+PA-01-05-097: Algoritmos de Backtracking sin Poda Eficiente (Pruning) de Ramas Inválidas
+Severidad: Media-Alta
+Mapeo CWE: CWE-1120
+Métricas Operacionales: Tiempos de cálculo desmesurados al explorar la totalidad del árbol combinatorio en problemas de optimización.
+Código Vulnerable (Python)
+Python
+def solve_knapsack_vulnerable(index, capacity, weights, values):
+    # Explora ramas incluso cuando la capacidad remanente ya es negativa
+    if capacity < 0: return -float('inf')
+    if index >= len(weights) or capacity == 0: return 0
+    # Evaluación ciega redundante de caminos no viables
+    return max(values[index] + solve_knapsack_vulnerable(index+1, capacity-weights[index], weights, values),
+               solve_knapsack_vulnerable(index+1, capacity, weights, values))
+Código Optimizado (Python)
+Python
+def solve_knapsack_optimized(index, capacity, weights, values):
+    if index >= len(weights) or capacity == 0: return 0
+    # Poda (Pruning) temprana de la rama si el peso del elemento actual excede la capacidad disponible
+    if weights[index] > capacity:
+        return solve_knapsack_optimized(index+1, capacity, weights, values)
+    return max(values[index] + solve_knapsack_optimized(index+1, capacity-weights[index], weights, values),
+               solve_knapsack_optimized(index+1, capacity, weights, values))
+PA-01-05-098: Manejo Deficiente de Señales del Sistema Operativo que Interrumpen Bucles Críticos
+Severidad: Alta
+Mapeo CWE: CWE-755 (Improper Handling of Exceptional Conditions)
+Métricas Operacionales: Terminación abrupta de procesos en segundo plano (Background Workers) dejando datos a medio transaccionar y corrompiendo índices en bases de datos locales.
+Código Vulnerable (Go)
+Go
+package main
+import "os"
+func EventListenerVulnerable() {
+    for {
+        // Si el sistema envía una señal SIGINT/SIGTERM, el bucle se rompe sin finalizar las tareas en curso
+        processBatchJob()
+    }
+}
+Código Optimizado (Go)
+Go
+package main
+import (
+"os"
+"os/signal"
+"syscall"
+)
+func EventListenerOptimized() {
+    sigChan := make(chan os.Signal, 1)
+    signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+    run := true
+    for run {
+        select {
+        case <-sigChan:
+            run = false // Solicitud de apagado controlado (Graceful Shutdown)
+        default:
+            processBatchJob() // Finaliza de forma segura la ejecución de la tarea atómica actual
+        }
+    }
+}
+PA-01-05-099: Anidamiento Excesivo de Callbacks (Callback Hell) impidiendo la Auditoría de Flujo
+Severidad: Media
+Mapeo CWE: CWE-1120
+Métricas Operacionales: Complejidad visual extrema que incrementa drásticamente la probabilidad de omitir la validación de errores intermedios.
+Código Vulnerable (JavaScript)
+JavaScript
+function loadUserDashboardVulnerable(userId, callback) {
+    db.getUser(userId, (err, user) => {
+        if (err) return callback(err);
+        db.getPermissions(user.role, (err, perms) => {
+            if (err) return callback(err);
+            db.getPreferences(userId, (err, prefs) => {
+                // El anidamiento continuo dificulta la trazabilidad y el control de flujos excepcionales
+                callback(null, { user, perms, prefs });
+            });
+        });
+    });
+}
+Código Optimizado (JavaScript)
+JavaScript
+async function loadUserDashboardOptimized(userId) {
+    // Refactorización completa utilizando Promesas y async/await para lograr una lectura secuencial y lineal
+    try {
+        const user = await db.getUser(userId);
+        // Ejecución en paralelo si las tareas no son interdependientes, optimizando los tiempos de red
+        const [perms, prefs] = await Promise.all([
+            db.getPermissions(user.role),
+            db.getPreferences(userId)
+        ]);
+        return { user, perms, prefs };
+    } catch (error) {
+        throw new Error(`Dashboard build operation failure: ${error.message}`);
+    }
+}
+PA-01-05-100: Validación Tardía de Precondiciones en Funciones Expuestas de Alto Costo Computacional
+Severidad: Media-Alta
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Vulnerabilidad a ataques de Denegación de Servicio (DoS) lógicos al forzar al servidor a realizar procesamiento pesado antes de validar los parámetros básicos de la petición.
+Código Vulnerable (Python)
+Python
+def generateDeepAnalyticsReportVulnerable(dataset, report_format):
+    # Falla crítica: Primero se ejecuta el procesamiento denso de datos O(N log N)
+    processed_data = runHeavyAnalyticsPipeline(dataset)
+    # La validación básica de parámetros se realiza al final de la ejecución de la función
+    if report_format not in ['PDF', 'CSV', 'XLSX']:
+        raise ValueError("Invalid format specified")
+    return formatReport(processed_data, report_format)
+Código Optimizado (Python)
+Python
+def generateDeepAnalyticsReportOptimized(dataset, report_format):
+    # Principio "Fail-Fast": Las validaciones de firmas de entrada y formatos se evalúan de inmediato
+    if report_format not in ['PDF', 'CSV', 'XLSX']:
+        raise ValueError("Invalid format specified")
+    if not dataset or len(dataset) == 0:
+        return None
+    # El procesamiento pesado en el Heap de memoria solo se inicia tras garantizar la validez de la operación
+    processed_data = runHeavyAnalyticsPipeline(dataset)
+    return formatReport(processed_data, report_format)

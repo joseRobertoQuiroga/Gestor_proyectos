@@ -1,0 +1,460 @@
+﻿Subdominio 4.9: Seguridad en APIs, Web Services y Comunicación entre Componentes (PA-04-09-761 a 780)
+Este subdominio establece las directrices obligatorias de diseño y codificación segura para la interconexión de servicios (REST, SOAP, GraphQL, gRPC), garantizando el procesamiento hermético de esquemas, la restricción estricta de transporte y la defensa contra ataques específicos de integración de sistemas (RULE-0001).
+PA-04-09-761: Exposición Excesiva de Datos en Endpoints REST (Excessive Data Exposure)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-213 (Exposure of Sensitive Information Due to Incompatible Schemas)
+Métricas Operacionales: Reducción a 0% de payloads JSON que incluyan propiedades de modelo internas no requeridas explícitamente por el cliente.
+1. Contexto y Detalle Técnico
+Se produce cuando el backend serializa y envía un objeto de base de datos completo en la respuesta HTTP, confiando en que la interfaz gráfica (frontend) filtre los campos antes de mostrárselos al usuario final. Un atacante puede interceptar la respuesta de red cruda y extraer atributos sensibles (como llaves privadas, flags de rol, hashes, etc.).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar clases de transferencia de datos (DTO) o esquemas de serialización específicos para cada endpoint.
+[ ] Aplicar anotaciones de exclusión de propiedades en los serializadores (ej. @JsonIgnore en Java).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / Flask + SQLAlchemy)
+Python
+# MAL: Serializar directamente el modelo de base de datos completo expone campos críticos
+@app.route("/api/v1/profile")
+def get_profile():
+    user = db.session.query(User).get(current_user_id)
+    return jsonify(user.to_dict()) # Envía 'password_hash', 'mfa_secret', etc.
+Código Optimizado (Python / Flask + Pydantic DTO)
+Python
+from pydantic import BaseModel, EmailStr
+# BIEN: Definir un esquema estricto de salida para filtrar datos no autorizados
+class UserResponseDTO(BaseModel):
+    id: int
+    username: str
+    email: EmailStr
+    display_name: str
+@app.route("/api/v1/profile")
+def get_profile():
+    user = db.session.query(User).get(current_user_id)
+    # Solo los campos definidos en el DTO se serializarán hacia el cliente
+    dto = UserResponseDTO.model_validate(user)
+    return dto.model_dump_json(), 200, {'Content-Type': 'application/json'}
+PA-04-09-762: Inyección de Entidades Externas XML (XXE Injection)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Bloqueo del 100% de resoluciones DTD externas en todos los parsers XML activos en el sistema.
+1. Contexto y Detalle Técnico
+Los analizadores (parsers) XML configurados de forma insegura procesan referencias a entidades externas dentro de los archivos XML de entrada. Un atacante puede aprovechar esto para leer archivos locales del servidor web, realizar escaneos de puertos internos (SSRF) o causar denegaciones de servicio (DoS).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Deshabilitar de forma explícita el procesamiento de DTD (Document Type Definitions) externas en el motor parser de XML.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java / DOM Parser)
+Java
+// MAL: El parser permite e intenta resolver llamadas DTD externas de forma predeterminada
+DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+DocumentBuilder db = dbf.newDocumentBuilder();
+Document doc = db.parse(new InputSource(new StringReader(xmlInput)));
+Código Optimizado (Java / DOM Parser)
+Java
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.XMLConstants;
+// BIEN: Deshabilitar explícitamente DTDs y habilitar el procesamiento seguro de características
+DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+try {
+    // Bloquear de forma absoluta los vectores externos de inyección XXE
+    dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+    dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+    dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+    dbf.setXIncludeAware(false);
+    dbf.setExpandEntityReferences(false);
+} catch (ParserConfigurationException e) {
+    // Registrar error de configuración crítico
+}
+PA-04-09-763: Inyección de Esquema y Mutaciones Inseguras en GraphQL (GraphQL Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-91 (XML Injection) / CWE-20 (Improper Input Validation)
+Métricas Operacionales: Deshabilitar la introspección de esquemas de GraphQL en entornos productivos.
+1. Contexto y Detalle Técnico
+Las APIs de GraphQL que no validan rigurosamente los parámetros de entrada o exponen de forma pública la introspección facilitan que los atacantes construyan consultas anidadas masivas o ejecuten mutaciones maliciosas a recursos lógicos sin el debido control de accesos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Deshabilitar las consultas de introspección (__schema) en producción para ocultar la arquitectura de datos.
+[ ] Implementar un limitador de profundidad de consulta (Query Depth Limiting) para mitigar denegaciones de servicio (DoS).
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Apollo Server)
+TypeScript
+import { ApolloServer } from '@apollo/server';
+import depthLimit from 'graphql-depth-limit';
+// BIEN: Configuración endurecida con introspección apagada y límites estrictos de profundidad
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  introspection: false, // Oculta el esquema de la API en producción
+  validationRules: [depthLimit(5)] // Deniega consultas anidadas a más de 5 niveles de profundidad
+});
+PA-04-09-764: Falsificación de Peticiones del Lado del Servidor (SSRF) en Webhooks
+Severidad: ALTA (High)
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Bloqueo absoluto de peticiones salientes a rangos IP privados (RFC 1918) originadas por llamadas de usuario.
+1. Contexto y Detalle Técnico
+Cuando un endpoint permite al usuario ingresar una URL externa para que el servidor realice una llamada http (por ejemplo, al registrar un webhook), si la aplicación no valida el destino, un atacante puede inducir al servidor a realizar peticiones a recursos internos privados de la organización (como endpoints de metadatos de la nube o puertos locales de bases de datos).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Validar que la URL no se resuelva a una dirección IP de bucle de retorno (127.0.0.1, ::1) ni de red local privada (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
+[ ] Usar resoluciones de DNS aisladas y restrictivas para evaluar el host de destino.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / Requests + Validation)
+Python
+import socket
+from urllib.parse import urlparse
+import ipaddress
+def is_safe_url(url: str) -> bool:
+    try:
+        parsed_url = urlparse(url)
+        # 1. Asegurar esquema HTTP/HTTPS exclusivo
+        if parsed_url.scheme not in ('http', 'https'):
+            return False
+        # 2. Resolver host a IP física
+        ip_addr = socket.gethostbyname(parsed_url.hostname)
+        ip_obj = ipaddress.ip_address(ip_addr)
+        # 3. Rechazar si la IP es local, privada o de bucle de retorno (RFC 1918 / RFC 4193)
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+            return False
+        return True
+    except Exception:
+        return False
+PA-04-09-765: Ausencia de Validación de Firmas en Webhooks Entrantes (Unverified Webhooks)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-347 (Improper Verification of Cryptographic Signature)
+Métricas Operacionales: El 100% de los endpoints que procesen callbacks o webhooks de terceros deben validar una firma HMAC en la cabecera HTTP.
+1. Contexto y Detalle Técnico
+Los endpoints que reciben notificaciones asíncronas de pasarelas de pago u otros proveedores externos son públicos por diseño. Si el backend procesa las solicitudes entrantes sin verificar una firma criptográfica compartida, cualquier atacante puede suplantar al proveedor y enviar eventos falsos de transacciones completadas con éxito.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Exigir una firma digital o HMAC en la cabecera del webhook (X-Webhook-Signature).
+[ ] Calcular el hash localmente utilizando una clave secreta compartida y compararlo en tiempo constante (timing-attack safe).
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Express)
+TypeScript
+import crypto from 'crypto';
+// BIEN: Validación de webhook entrante mediante firma digital compartida en tiempo constante
+export function verifyWebhookSignature(req: any, secret: string): boolean {
+    const signature = req.headers['x-webhook-signature'] as string;
+    if (!signature) return false;
+    // Calcular firma esperada sobre el body en crudo
+    const computedSignature = crypto
+        .createHmac('sha256', secret)
+        .update(JSON.stringify(req.body))
+        .digest('hex');
+    // Comparación robusta inmune a ataques de tiempo
+    return crypto.timingSafeEqual(
+        Buffer.from(signature, 'hex'),
+        Buffer.from(computedSignature, 'hex')
+    );
+}
+PA-04-09-766: Desbordamiento de Consultas de Base de Datos en GraphQL (N+1 Query Attack / Denial of Service)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Reducción a 0 de cuellos de botella de bases de datos por procesamiento secuencial de objetos anidados.
+1. Contexto y Detalle Técnico
+Un atacante puede consultar múltiples relaciones anidadas consecutivamente en GraphQL de modo que el resolver ejecute miles de consultas secundarias a la base de datos (problema N+1), lo que provoca una saturación completa de conexiones y el colapso del rendimiento de la base de datos de producción.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar mecanismos de agrupación y almacenamiento en caché para resolvedores de datos (como DataLoaders).
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (JavaScript / DataLoader)
+JavaScript
+const DataLoader = require('dataloader');
+// BIEN: Agrupar múltiples peticiones de IDs en una sola consulta por lote a la base de datos
+const userLoader = new DataLoader(async (keys) => {
+  const users = await db.users.findMany({ where: { id: { in: keys } } });
+  // Mapear los resultados garantizando que retornen en el orden correcto
+  return keys.map(key => users.find(user => user.id === key));
+});
+const resolvers = {
+  Post: {
+    author: (post) => userLoader.load(post.authorId) // En lugar de consultar db por cada iteración
+  }
+};
+PA-04-09-767: Intercepción y Manipulación de Esquemas gRPC (gRPC Missing Transport Security)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: Forzar de manera obligatoria la habilitación de HTTP/2 seguro (h2) utilizando credenciales TLS en conexiones gRPC.
+1. Contexto y Detalle Técnico
+gRPC opera por defecto en HTTP/2 de manera binaria (Protocol Buffers). Sin embargo, si la conexión no está envuelta en TLS (conocida como conexión insegura o h2c), las tramas binarias pueden ser capturadas y decodificadas de manera trivial, exponiendo parámetros, tokens de autenticación y llamadas inter-servicio de backend.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar de forma obligatoria SslServerCredentials o ChannelCredentials seguros al configurar canales y servidores gRPC.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go / gRPC Server)
+Go
+package main
+import (
+"google.golang.org/grpc"
+"google.golang.org/grpc/credentials"
+"log"
+"net"
+)
+// BIEN: Configurar el servidor gRPC de producción con TLS activo
+func startGrpcServer() {
+creds, err := credentials.NewServerTLSFromFile("certs/server.crt", "certs/server.key")
+if err != nil {
+log.Fatalf("Fallo en la carga de credenciales TLS: %v", err)
+}
+server := grpc.NewServer(grpc.Creds(creds))
+listener, _ := net.Listen("tcp", ":50051")
+log.Fatal(server.Serve(listener))
+}
+PA-04-09-768: Falta de Restricciones en Cors (Unsafe CORS Policy)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-942 (Permissive Cross-Domain Policy with Untrusted Domains)
+Métricas Operacionales: Prohibir la combinación de la cabecera Access-Control-Allow-Origin: * con Access-Control-Allow-Credentials: true en entornos autenticados.
+1. Contexto y Detalle Técnico
+Configurar políticas CORS permisivas utilizando comodines (*) o reflejar dinámicamente cualquier cabecera Origin enviada por la petición con el flag de credenciales activo permite que cualquier sitio web malicioso de origen cruzado lea las respuestas privadas del backend autenticadas del cliente mediante cookies de sesión.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar la cabecera Access-Control-Allow-Origin: * si la API acepta autenticación basada en cookies.
+[ ] Declarar una lista explícita de dominios confiables en la configuración del middleware CORS.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Express / Node.js)
+TypeScript
+// MAL: El middleware CORS permite cualquier origen y acepta el envío de cookies
+app.use((req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    next();
+});
+Código Optimizado (Express / Node.js)
+TypeScript
+import cors from 'cors';
+const allowedOrigins = ['https://secure.mycorp.com', 'https://admin.mycorp.com'];
+// BIEN: Configuración selectiva y restrictiva de CORS
+const corsOptions = {
+  origin: (origin: string | undefined, callback: any) => {
+    if (!origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error('Dominio no autorizado por CORS.'));
+    }
+  },
+  credentials: true,
+  optionsSuccessStatus: 200
+};
+app.use(cors(corsOptions));
+PA-04-09-769: Ausencia de Validación de Parámetros en Contratos gRPC (Protobuf Validation Bypass)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-20 (Improper Input Validation)
+Métricas Operacionales: Integración obligatoria de validaciones en tiempo de ejecución en la compilación de esquemas protobuf.
+1. Contexto y Detalle Técnico
+Definir tipos de datos en contratos .proto (por ejemplo, int32 o string) garantiza la integridad estructural del canal gRPC, pero no previene el envío de valores lógicos vacíos, negativos dañinos o cadenas desbordadas que el backend de la aplicación asume previamente válidas.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar plugins o extensiones de validaciones semánticas estructuradas en la definición de mensajes en Protocol Buffers (como protoc-gen-validate).
+3. Plantilla de Mitigación y Corrección
+Contrato de Mitigación (Protobuf (.proto) con PGV)
+Protocol Buffers
+syntax = "proto3";
+package mycorp.users;
+import "validate/validate.proto";
+message CreateUserRequest {
+  int64 id = 1 [(validate.rules).int64.gt = 0]; // El ID debe ser estrictamente mayor que cero
+  string email = 2 [(validate.rules).string.email = true]; // Valida formato estricto de correo
+}
+PA-04-09-770: Inyección de XML en Web Services SOAP (SOAP Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-91 (XML Injection)
+Métricas Operacionales: Sanitizar el 100% de los parámetros estructurados ingresados dinámicamente en plantillas SOAP.
+1. Contexto y Detalle Técnico
+Ocurre cuando el backend interactúa con un servicio SOAP remoto y concatena cadenas de entrada directamente en la plantilla XML del mensaje de solicitud. Un atacante puede insertar etiquetas XML maliciosas para modificar el cuerpo de la transacción (Envelope) y alterar los privilegios o parámetros de las operaciones procesadas por el servidor de destino.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No utilizar bajo ninguna circunstancia la concatenación simple de texto para estructurar mensajes SOAP XML dinámicos.
+[ ] Emplear frameworks de serialización de objetos seguros de confianza (como JAX-WS o librerías SOAP con enlace nativo).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js)
+JavaScript
+// MAL: La inyección de caracteres especiales en 'userId' alterará la estructura XML del cuerpo
+const soapBody = `<soap:Envelope><soap:Body><GetDetails><id>${userId}</id></GetDetails></soap:Body></soap:Envelope>`;
+Código Optimizado (Node.js)
+TypeScript
+import soap from 'soap';
+const url = 'https://services.mycorp.com/users.wsdl';
+// BIEN: Pasar un objeto plano nativo al cliente SOAP de confianza, el cual gestionará el escape interno de caracteres
+soap.createClient(url, (err, client) => {
+    if (client) {
+        const args = { id: userId }; // El objeto pasará por filtros nativos de escape XML
+        client.GetDetails(args, (err, result) => {
+            // Manejar resultado seguro
+        });
+    }
+});
+PA-04-09-771: Uso de Rutas de Endpoint con Métodos Inadecuados (HTTP Method Tunneling)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-650 (Trusting HTTP Permission Methods on Middleboxes)
+Métricas Operacionales: Reducción a 0% de APIs que expongan rutas lúdicas mutantes bajo el método HTTP GET.
+1. Contexto y Detalle Técnico
+Consiste en canalizar operaciones destructivas o de alteración de estado (como eliminar recursos o cambiar claves de acceso) a través del método HTTP GET (ej. /api/delete-user?id=5) o falsificando métodos mediante cabeceras ficticias (ej. X-HTTP-Method-Override). GET está diseñado como un método seguro e idempotente que no debe alterar el estado del sistema ni de los recursos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Garantizar que los endpoints HTTP GET actúen de manera estricta como canales de solo lectura.
+[ ] Bloquear cabeceras de suplantación de verbos HTTP no autorizadas por la organización.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Express / Node.js)
+TypeScript
+// MAL: Ruta expuesta mediante GET permite alterar estados lúdicos
+app.get('/api/v1/users/disable', (req, res) => {
+    db.disableUser(req.query.id);
+    res.send("Usuario deshabilitado.");
+});
+Código Optimizado (Express / Node.js)
+TypeScript
+// BIEN: Reconfigurar bajo métodos mutantes (POST/PATCH/DELETE) con el payload en el cuerpo del mensaje
+app.patch('/api/v1/users/:id/disable', (req, res) => {
+    const userId = req.params.id;
+    db.disableUser(userId);
+    res.status(200).json({ status: "Usuario deshabilitado correctamente." });
+});
+PA-04-09-772: Consumo de APIs Externas sin Validación de Certificados (Unverified API Target Certificates)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-295 (Improper Certificate Validation)
+Métricas Operacionales: Denegar la omisión de la validación del protocolo SSL/TLS de destino en llamadas asíncronas salientes del backend.
+1. Contexto y Detalle Técnico
+Al conectarse con APIs de proveedores externos para procesar pagos o consultas críticas, desactivar la verificación de certificados SSL/TLS o ignorar advertencias de certificados auto-firmados permite a atacantes interceptar, monitorizar o inyectar datos manipulados en las peticiones en tránsito a través de ataques MitM.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que las opciones que anulan la verificación (como rejectUnauthorized: false en Node.js o verify=False en Python) estén deshabilitadas en producción.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / Requests)
+Python
+import requests
+# BIEN: La verificación SSL está activa de forma predeterminada para validar la CA del proveedor externo
+def call_external_payment_api(payload: dict):
+    response = requests.post(
+        "https://api.gateway.payments.com/v1/charge",
+        json=payload,
+        verify=True # Obliga a verificar certificados válidos
+    )
+    return response.json()
+PA-04-09-773: Ausencia de Control de Límites en Esquemas de Ingesta JSON (Unrestricted JSON Parsing)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Limitar el tamaño máximo de los cuerpos JSON recibidos en endpoints a un máximo de 10MB en producción.
+1. Contexto y Detalle Técnico
+Si los microservicios aceptan cuerpos JSON entrantes sin definir un límite de tamaño físico, un atacante puede enviar solicitudes maliciosas con archivos gigantescos (de varios gigabytes) o payloads extremadamente anidados para saturar la memoria RAM y el procesamiento de la CPU al deserializar la estructura (causando un ataque de denegación de servicio).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar el límite de entrada máximo admitido por cada middleware parser de JSON.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Express Body Parser)
+TypeScript
+import express from 'express';
+const app = express();
+// BIEN: Limitar el tamaño máximo de payload JSON entrante a un tamaño de bajo impacto
+app.use(express.json({ limit: '2mb' })); // Rechazará inmediatamente payloads mayores a 2 Megabytes
+PA-04-09-774: División de Respuestas HTTP en Enrutadores de API (HTTP Response Splitting)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-113 (Improper Neutralization of CRLF Sequences in HTTP Headers)
+Métricas Operacionales: Sanitizar secuencias de retorno de carro y salto de línea (CRLF) de los datos inyectados en cabeceras HTTP de respuesta.
+1. Contexto y Detalle Técnico
+Se genera cuando datos no confiables de entrada del usuario terminan inyectándose en las cabeceras de respuesta HTTP del servidor. Si los caracteres de control CRLF (\r\n) no se neutralizan, un atacante puede insertar cabeceras ficticias o forzar el cierre prematuro de la respuesta original, inyectando un cuerpo alternativo malicioso legible por el navegador de la víctima.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar pasar de forma directa inputs dinámicos a funciones que escriben cabeceras del servidor (como redirecciones o cookies).
+[ ] Forzar la remoción de caracteres de control de saltos de línea de los parámetros de cabeceras.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Java)
+Java
+// BIEN: Remover de forma explícita cualquier caracter de control Carriage Return / Line Feed antes de construir la cabecera
+public void setSafeHeader(HttpServletResponse response, String headerName, String headerValue) {
+    String cleanValue = headerValue.replaceAll("[\\r\\n]", "");
+    response.setHeader(headerName, cleanValue);
+}
+PA-04-09-775: Publicación Involuntaria de Endpoints Obsoletos o de Depuración (Shadow and Zombie APIs)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-1052 (Publication of Sensitive Information from Developer Tools)
+Métricas Operacionales: Retirar el 100% de los endpoints de depuración (/debug/, /test/, /stub/) y versiones descatalogadas sin soporte activo en entornos productivos.
+1. Contexto y Detalle Técnico
+Las APIs "zombi" son versiones antiguas o de desarrollo de endpoints de producción que carecen de soporte, pero permanecen activas en la infraestructura web por descuido. Al no contar con las protecciones de control de acceso ni de rate-limiting actuales de la plataforma, los atacantes las buscan para evadir las políticas vigentes de seguridad corporativas.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar auditorías de endpoints expuestos en el API Gateway y compararlos estrictamente con los esquemas de producción activos aprobados.
+[ ] Deshabilitar de forma automática condicionales de depuración de desarrollo en compilaciones de producción.
+3. Plantilla de Mitigación y Corrección
+Configuración de Mitigación (Web.config / Route Configuration)
+XML
+<!-- BIEN: Asegurar que las rutas de herramientas de depuración de desarrolladores no se registren en producción -->
+<system.web>
+  <compilation debug="false" targetFramework="4.8"/>
+  <httpRuntime enableVersionHeader="false" />
+</system.web>
+PA-04-09-776: Flujo de Inyección en Procesadores de Expresión en APIs (Expression Language Injection)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-917 (Improper Neutralization of Special Elements used in an Expression Language Statement)
+Métricas Operacionales: Garantizar la ausencia de resolución dinámica de cadenas no sanitizadas en motores EL del backend.
+1. Contexto y Detalle Técnico
+Si una API utiliza un evaluador de expresiones (como SpEL en Java, JSP EL o plantillas de evaluación dinámicas de JavaScript) y pasa cadenas ingresadas por el usuario directamente a estas funciones, el atacante puede inyectar sentencias complejas capaces de interactuar con el sistema de archivos del sistema operativo para ejecutar código de forma remota (RCE).
+2. Puntos Clave de Verificación (Checklist)
+[ ] No permitir que entradas provistas por usuarios externos se inyecten de forma cruda en contextos evaluadores de expresiones dinámicas.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java / Spring EL)
+Java
+// MAL: El input del usuario es evaluado directamente como una expresión de Spring SpEL
+ExpressionParser parser = new SpelExpressionParser();
+Expression exp = parser.parseExpression(request.getParameter("expression"));
+Object value = exp.getValue();
+Código Optimizado (Java / Spring EL)
+Java
+// BIEN: Evitar por completo la evaluación dinámica de inputs y en su lugar emplear variables con tipado estricto
+public class SafeExpressionEvaluator {
+    public Object evaluateSafe(String expressionConstant, EvaluationContext context) {
+        // La expresión se define como una constante estricta de sistema y los parámetros viajan en el contexto seguro
+        ExpressionParser parser = new SpelExpressionParser();
+        Expression exp = parser.parseExpression(expressionConstant); 
+        return exp.getValue(context);
+    }
+}
+PA-04-09-777: Uso de Serializadores que Facilitan la Instanciación de Clases Arbitrarias (Insecure Deserialization in API Gateways)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Excluir deserializadores de propósito general orientados a objetos polimórficos de los endpoints de entrada públicos.
+1. Contexto y Detalle Técnico
+Muchos formatos de serialización de objetos (como PyYAML en Python, el serializador nativo de Java o formatos XML complejos) admiten la definición del tipo de clase dentro del payload de entrada. Un atacante puede aprovechar esto para estructurar un payload que fuerce al backend a instanciar y ejecutar flujos destructivos de clases maliciosas cargadas en memoria, derivando en ejecución de código remoto (RCE).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar deserializadores estrictos de formatos de transferencia planos (como parsers estándar de JSON) que no permitan la tipificación dinámica de clases en el payload.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / PyYAML)
+Python
+# MAL: El método de carga inseguro permite instanciar cualquier objeto de Python desde el YAML entrante
+import yaml
+user_config = yaml.unsafe_load(request.data)
+Código Optimizado (Python / PyYAML)
+Python
+import yaml
+# BIEN: Utilizar deserializadores de carga segura que restrinjan los tipos de datos a estructuras planas primitivas
+user_config = yaml.safe_load(request.data) # Solo deserializa tipos básicos (listas, diccionarios, enteros, strings)
+PA-04-09-778: Omisión de Validaciones en APIs Internas (Internal Trusted Boundary Fallacy)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-250 (Execution with Unnecessary Privileges)
+Métricas Operacionales: El 100% de los endpoints expuestos en microservicios internos deben procesar comprobaciones de esquema y validez de forma aislada.
+1. Contexto y Detalle Técnico
+Se genera bajo la premisa de que por encontrarse en la red interna del clúster (detrás del API Gateway), las APIs de los microservicios están protegidas y no requieren validar esquemas de datos ni credenciales. Si un atacante logra comprometer un solo componente perimetral expuesto, podrá navegar horizontalmente enviando comandos maliciosos sin restricciones a toda la malla interna de servicios.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Aplicar principios de Confianza Cero (Zero Trust): cada microservicio debe validar de forma independiente el esquema de entrada de datos y los privilegios del token del usuario que solicita la operación.
+3. Plantilla de Mitigación y Corrección
+Esquema de Verificación de Confianza Cero
+[Petición] --> [API Gateway] --(Verifica Token y Ruta)--> [Microservicio A] --(Re-verifica Token y Permisos Locales)--> [Microservicio B]
+PA-04-09-779: Incompatibilidad de Parseo de Mensajes en Pasarelas de API (HTTP Request Smuggling)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Requests)
+Métricas Operacionales: Forzar consistencia de procesamiento de las cabeceras Content-Length y Transfer-Encoding entre balanceadores y el backend de destino.
+1. Contexto y Detalle Técnico
+Ocurre cuando el servidor proxy perimetral y el servidor web del backend interpretan de manera diferente los límites de una petición HTTP (debido a discrepancias en las cabeceras de tamaño u orden de llegada). Un atacante puede enviar una petición estructurada especialmente para que una parte sea interpretada como una nueva petición independiente por el backend, pudiendo interceptar peticiones de otros usuarios o evadir controles de seguridad.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar los enrutadores y servidores web de destino para rechazar cualquier petición HTTP que incluya simultáneamente las cabeceras Content-Length y Transfer-Encoding.
+[ ] Utilizar HTTP/2 de forma exclusiva para todo el flujo de tránsito de red donde sea viable.
+3. Plantilla de Mitigación y Corrección
+Configuración de Servidor Endurecido (Nginx - nginx.conf)
+Nginx
+# BIEN: Ignorar cabeceras duplicadas o ambiguas de tamaño en Nginx para mitigar Smuggling
+chunked_transfer_encoding on;
+ignore_invalid_headers on;
+PA-04-09-780: Ausencia de Esquemas para Respuestas de API No Exitosas (Inconsistent Error Schemas)
+Severidad: BAJA (Low)
+Mapeo CWE: CWE-388 (Error Handling)
+Métricas Operacionales: Garantizar consistencia estructural en los formatos JSON de respuesta ante errores (4xx y 5xx) de la API.
+1. Contexto y Detalle Técnico
+El desorden en el formato de los mensajes de error en APIs dificulta que el cliente o los sistemas de monitorización (SIEM, analizadores) automatizados distingan eventos reales de inyección de código de errores semánticos cotidianos del negocio. Un estándar uniforme previene la fuga indirecta de contexto operativo y robustece el procesamiento del frontend.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Estandarizar un único contrato de esquema para cualquier respuesta de error que retorne la API (ej. campos fijos status, message, timestamp y correlationId).
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (TypeScript / Interfaz de Error de API)
+TypeScript
+// BIEN: Definición de un esquema unificado de respuesta ante excepciones lúdicas de la API
+export interface ApiErrorResponse {
+    success: boolean;
+    errorCode: string;
+    message: string;
+    timestamp: string;
+    correlationId: string;
+}

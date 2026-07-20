@@ -1,0 +1,867 @@
+﻿DOMINIO 7: CONTROL DE ACCESO, AUTENTICACIÓN Y GESTIÓN DE AUTORIZACIÓN
+Subdominio 7.10: Seguridad en Protocolos de Delegación de Acceso y Federación de Identidades (OAuth 2.0, OpenID Connect (OIDC) y SSO) (PA-07-10-1381 a PA-07-10-1400)
+🛑 PA-07-10-1381 — Flujo OAuth 2.0 "Authorization Code" sin Protección PKCE en Clientes Públicos
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Las aplicaciones de página única (SPA) o móviles (clientes públicos) que ejecutan el flujo de código de autorización sin el mecanismo PKCE (Proof Key for Code Exchange) son vulnerables al secuestro del código de autorización. Un atacante que intercepte el tráfico de retorno o controle el esquema de URI personalizado del dispositivo móvil puede capturar el code y canjearlo por un token de acceso sin necesidad de autenticarse, ya que estos clientes carecen de un secreto de cliente confidencial para proteger el intercambio.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Inicio del flujo de autenticación delegando el token sin el uso de PKCE (code_challenge)
+import express from 'express';
+const app = express();
+app.get('/auth/login', (req, res) => {
+  const authorizationUrl = `https://auth.enterprise.com/oauth/authorize?` +
+    `response_type=code` +
+    `&client_id=spa-client-123` +
+    `&redirect_uri=https://my-app.com/callback` +
+    `&scope=openid%20profile`; // Vulnerable: No genera ni envía code_challenge
+  res.redirect(authorizationUrl);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Generar dinámicamente un verificador criptográfico y forzar PKCE (S256)
+import express from 'express';
+import crypto from 'crypto';
+const app = express();
+// Utilidad para codificar en Base64URL segura
+const base64UrlEncode = (str: Buffer) => {
+  return str.toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=/g, '');
+};
+app.get('/auth/login', (req: any, res) => {
+  // 1. Generar un Verificador de Código (code_verifier) de alta entropía
+  const codeVerifier = base64UrlEncode(crypto.randomBytes(32));
+  // 2. Generar el Reto de Código (code_challenge) usando SHA-256 (S256)
+  const hash = crypto.createHash('sha256').update(codeVerifier).digest();
+  const codeChallenge = base64UrlEncode(hash);
+  // 3. Guardar el verificador en la sesión segura del cliente para la fase de canje (callback)
+  req.session.codeVerifier = codeVerifier;
+  const authorizationUrl = `https://auth.enterprise.com/oauth/authorize?` +
+    `response_type=code` +
+    `&client_id=spa-client-123` +
+    `&redirect_uri=https://my-app.com/callback` +
+    `&scope=openid%20profile` +
+    `&code_challenge=${codeChallenge}` +
+    `&code_challenge_method=S256`; // Forzar S256 en lugar de plain
+  res.redirect(authorizationUrl);
+});
+🛑 PA-07-10-1382 — Uso de Flujo "Implicit Grant" de OAuth 2.0 Expuesto a Interceptación de Tokens
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación utiliza el flujo implícito (response_type=token o id_token), donde los tokens de acceso se devuelven directamente expuestos en el fragmento hash (#) de la URL de redirección del navegador del usuario. Este diseño permite que los tokens queden expuestos en el historial del navegador, en cabeceras de referencia (Referer) enviadas a terceros o mediante scripts XSS maliciosos dentro de la aplicación.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Implementar y aceptar el flujo implícito que devuelve el token en la URL frontal
+app.get('/login-implicit', (req, res) => {
+  const implicitUrl = `https://auth.enterprise.com/oauth/authorize?` +
+    `response_type=token` + // Vulnerabilidad grave por especificación deprecada de seguridad
+    `&client_id=public-client` +
+    `&redirect_uri=https://my-app.com/callback`;
+  res.redirect(implicitUrl);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Migrar obligatoriamente a Authorization Code Flow con PKCE y rechazar flujos implícitos
+app.get('/login-secure', (req: any, res) => {
+  const state = crypto.randomBytes(16).toString('hex');
+  const codeVerifier = crypto.randomBytes(32).toString('hex');
+  const codeChallenge = crypto.createHash('sha256')
+    .update(codeVerifier)
+    .digest('base64url');
+  req.session.oauthState = state;
+  req.session.codeVerifier = codeVerifier;
+  const secureUrl = `https://auth.enterprise.com/oauth/authorize?` +
+    `response_type=code` + // Forzar respuesta por código de un solo uso
+    `&client_id=public-client` +
+    `&redirect_uri=https://my-app.com/callback` +
+    `&state=${state}` +
+    `&code_challenge=${codeChallenge}` +
+    `&code_challenge_method=S256`;
+  res.redirect(secureUrl);
+});
+🛑 PA-07-10-1383 — Validación Deficiente de la URL de Redirección (Redirect URI) (Bypass de Open Redirect)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El Servidor de Autorización OAuth valida de manera laxa la URL de redirección recibida en el parámetro redirect_uri (por ejemplo, mediante coincidencias de prefijo débiles, expresiones regulares mal construidas o permitiendo comodines como *). Esto permite a un atacante enviar una solicitud de autorización legítima pero redirigir a la víctima a un dominio bajo su control (Open Redirect), interceptando el código de autorización o el token de acceso directamente en su servidor.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Validación laxa con expresiones regulares o subcadenas parciales
+app.get('/oauth/authorize', (req, res) => {
+  const clientRedirect = req.query.redirect_uri as string;
+  // Vulnerable: Permite subdominios maliciosos (ej. maliciosoenterprise.com o enterprise.com.attacker.com)
+  if (clientRedirect && clientRedirect.includes('enterprise.com')) {
+    return res.render('consent', { redirect: clientRedirect });
+  }
+  return res.status(400).send('Invalid redirect URI');
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación de coincidencia exacta contra una lista blanca rígida de URIs de redirección registradas
+const REGISTERED_CLIENT_REDIRECTS = new Set([
+  'https://app.enterprise.com/callback',
+  'https://staging.app.enterprise.com/callback'
+]);
+app.get('/oauth/authorize', (req, res) => {
+  const clientRedirect = req.query.redirect_uri as string;
+  if (!clientRedirect) {
+    return res.status(400).json({ error: 'MissingRedirectURI' });
+  }
+  try {
+    const parsedUri = new URL(clientRedirect);
+    // Eliminar fragmentos y normalizar para evitar esquemas de bypass de normalización
+    const normalizedUri = `${parsedUri.protocol}//${parsedUri.host}${parsedUri.pathname}`;
+    // Verificación de coincidencia exacta y estricta en el conjunto seguro
+    if (!REGISTERED_CLIENT_REDIRECTS.has(normalizedUri)) {
+      return res.status(400).json({ 
+        error: 'UnauthorizedRedirectURI', 
+        message: 'La URL de redirección proporcionada no coincide con los registros autorizados.' 
+      });
+    }
+    return res.render('consent', { redirect: normalizedUri });
+  } catch (err) {
+    return res.status(400).json({ error: 'MalformedRedirectURI' });
+  }
+});
+🛑 PA-07-10-1384 — Omisión del Parámetro "state" o Validación Insuficiente expuesta a CSRF en OAuth
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación cliente no implementa o no valida de manera rigurosa el parámetro state durante el flujo de autorización de OAuth 2.0 / OIDC. Al no correlacionar el estado retornado por el servidor con una sesión previa del usuario, un atacante puede interceptar y forzar al navegador de la víctima a canjear un código de autorización controlado por el propio atacante, vinculando así la cuenta de la víctima al perfil del atacante de manera silenciosa.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Consumir el código del callback de OAuth sin verificar la coherencia de "state"
+app.get('/oauth/callback', async (req: any, res) => {
+  const { code } = req.query; // Vulnerabilidad: Ignora el parámetro 'state' de verificación CSRF
+  const tokenResponse = await exchangeCodeForToken(code as string);
+  req.session.tokens = tokenResponse.data;
+  return res.redirect('/dashboard');
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Generar, almacenar en sesión y contrastar de manera criptográfica el parámetro "state"
+import crypto from 'crypto';
+app.get('/oauth/callback', async (req: any, res) => {
+  const { code, state } = req.query;
+  const storedState = req.session.oauthState;
+  // 1. Validar presencia obligatoria de ambos estados
+  if (!state || !storedState) {
+    return res.status(400).json({ error: 'MissingOauthStateParameters' });
+  }
+  // 2. Comprobación segura en tiempo constante para mitigar ataques de temporización
+  const stateBuffer = Buffer.from(state as string);
+  const storedStateBuffer = Buffer.from(storedState);
+  if (stateBuffer.length !== storedStateBuffer.length || !crypto.timingSafeEqual(stateBuffer, storedStateBuffer)) {
+    return res.status(403).json({ 
+      error: 'CSRFStateMismatchDetected', 
+      message: 'Intento de falsificación de solicitud de sitio cruzado (CSRF) bloqueado.' 
+    });
+  }
+  // 3. Invalidar inmediatamente el estado consumido de la sesión
+  delete req.session.oauthState;
+  const tokenResponse = await exchangeCodeForToken(code as string);
+  req.session.tokens = tokenResponse.data;
+  return res.redirect('/dashboard');
+});
+🛑 PA-07-10-1385 — Fuga de Códigos de Autorización por Falta de Vinculación Temporal o Un Solo Uso
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El Servidor de Autorización emite códigos de autorización sin invalidarlos de manera inmediata después de su primer intento de uso, o con tiempos de expiración excesivamente holgados. Si un código de autorización es interceptado y el endpoint de validación permite múltiples re-canjes, el atacante puede generar múltiples tokens de acceso válidos utilizando el mismo código sustraído.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: No invalidar el código de autorización una vez verificado e intercambiado
+app.post('/oauth/token', async (req, res) => {
+  const { code } = req.body;
+  const dbCode = await prisma.authCode.findUnique({ where: { code } });
+  // Vulnerable: Valida la expiración, pero no elimina ni marca el código como usado
+  if (!dbCode || dbCode.expiresAt < new Date()) {
+    return res.status(400).json({ error: 'Invalid or expired code' });
+  }
+  const tokens = generateTokens(dbCode.userId);
+  return res.json(tokens);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Obligar el ciclo de un solo uso de códigos (One-Time Use) y revocar tokens asociados ante reuso
+app.post('/oauth/token', async (req, res) => {
+  const { code } = req.body;
+  try {
+    const dbCode = await prisma.authCode.findUnique({ where: { code } });
+    if (!dbCode || dbCode.expiresAt < new Date()) {
+      return res.status(400).json({ error: 'InvalidOrExpiredAuthorizationCode' });
+    }
+    // Mecanismo de detección de reuso: Si el código ya se encuentra marcado como consumido
+    if (dbCode.used) {
+      // Mitigación reactiva: Revocar preventivamente cualquier token emitido previamente con este código
+      await prisma.oauthToken.deleteMany({ where: { authCodeId: dbCode.id } });
+      return res.status(400).json({ 
+        error: 'CodeAlreadyUsedBreachDetected',
+        message: 'Código ya utilizado. Se han revocado todos los accesos derivados por seguridad.'
+      });
+    }
+    // 1. Marcar e invalidar el código atómicamente antes de enviar la respuesta
+    await prisma.authCode.update({
+      where: { id: dbCode.id },
+      data: { used: true }
+    });
+    const tokens = generateTokens(dbCode.userId, dbCode.id);
+    return res.json(tokens);
+  } catch (err) {
+    return res.status(500).json({ error: 'InternalAuthorizationTokenResolutionError' });
+  }
+});
+🛑 PA-07-10-1386 — Uso del Flujo Inseguro "Resource Owner Password Credentials" (ROPC)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación utiliza el flujo obsoleto "Resource Owner Password Credentials" (ROPC), obligando al usuario a ingresar sus credenciales directamente en el cliente (como aplicaciones móviles o frontales). Esto rompe la premisa fundamental de seguridad de OAuth 2.0 al forzar al cliente a procesar, almacenar e intermediar contraseñas primarias, incrementando exponencialmente el riesgo ante ataques de phishing o robo de memoria local.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Procesamiento directo de contraseñas de usuario a través del cliente móvil/SPA
+app.post('/api/auth/legacy-login', async (req, res) => {
+  const { username, password } = req.body;
+  // Vulnerable: Intermediando credenciales a través del flujo obsoleto de ROPC
+  const response = await axios.post('https://auth.enterprise.com/oauth/token', {
+    grant_type: 'password',
+    username,
+    password,
+    client_id: 'client-id-here',
+    client_secret: process.env.CLIENT_SECRET
+  });
+  return res.json(response.data);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Deshabilitar por completo el soporte de ROPC en el IAM y redirigir al flujo de código con PKCE
+app.post('/api/auth/legacy-login', (req, res) => {
+  // Bloquear e indicar desuso del flujo heredado
+  return res.status(410).json({
+    error: 'GrantTypeDeprecated',
+    message: 'El flujo ROPC (contraseña directa) ha sido inhabilitado por políticas de seguridad. ' +
+             'Por favor, migre al flujo seguro de Authorization Code con PKCE para interactuar con la consola de identidad.'
+  });
+});
+🛑 PA-07-10-1387 — Validación Deficiente de ID Token en OIDC por Omisión del Claim "aud" (Audience)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Al procesar respuestas de autenticación bajo OpenID Connect (OIDC), la aplicación valida de forma correcta la firma criptográfica del ID Token (JWT), pero omite validar que el claim de audiencia (aud) coincida estrictamente con su propio identificador de cliente (client_id). Esto permite a un atacante utilizar un token válido emitido por el mismo proveedor de identidad para otra aplicación externa e inyectarlo en este sistema para suplantar identidades de forma transparente.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Consumir el ID Token validando únicamente firma y expiración
+import jwt from 'jsonwebtoken';
+app.post('/oidc/callback-handler', (req, res) => {
+  const { id_token } = req.body;
+  try {
+    // Vulnerable: No restringe ni verifica que la propiedad 'aud' del token corresponda a este cliente
+    const decoded = jwt.verify(id_token, process.env.OIDC_PUBLIC_KEY as string);
+    return res.json({ user: decoded });
+  } catch (err) {
+    return res.status(401).send();
+  }
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Enforzar la verificación estricta de la audiencia esperada (aud) e emisor (iss)
+import jwt from 'jsonwebtoken';
+app.post('/oidc/callback-handler', (req, res) => {
+  const { id_token } = req.body;
+  try {
+    const expectedClientId = process.env.OIDC_CLIENT_ID; // Ej: 'my-portal-app-id'
+    const expectedIssuer = 'https://identity.enterprise.com';
+    // Validar de forma integral firma, emisor y audiencia del ID Token
+    const decoded = jwt.verify(id_token, process.env.OIDC_PUBLIC_KEY as string, {
+      audience: expectedClientId, // Valida que el claim 'aud' sea igual a nuestro client_id
+      issuer: expectedIssuer,     // Valida la coherencia del emisor
+      algorithms: ['RS256']
+    });
+    return res.json({ user: decoded });
+  } catch (err) {
+    return res.status(401).json({ 
+      error: 'IDTokenVerificationFailed', 
+      message: 'Token de identidad inválido o destinado a otra aplicación (Audience Mismatch).' 
+    });
+  }
+});
+🛑 PA-07-10-1388 — Inyección de Token OIDC por Omisión del Parámetro "nonce" en Flujos Híbridos o Implícitos
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación consume flujos de autenticación OIDC híbridos o implícitos sin generar ni validar el valor nonce. Al omitir el parámetro nonce, un atacante que intercepte un token de ID legítimo puede inyectarlo directamente en la sesión de un usuario diferente (ataque de replay), falsificando con éxito la autenticación de la víctima de manera indefinida.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: No verificar el claim 'nonce' del ID Token contra la sesión previa
+app.post('/oidc/callback-hybrid', (req: any, res) => {
+  const { id_token } = req.body;
+  const decoded: any = jwt.decode(id_token);
+  // Vulnerable: Se salta la validación del nonce que previene ataques de replay
+  req.session.userId = decoded.sub;
+  return res.redirect('/home');
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Generar, resguardar en sesión y contrastar criptográficamente el parámetro "nonce"
+import crypto from 'crypto';
+import jwt from 'jsonwebtoken';
+app.get('/oidc/login-start', (req: any, res) => {
+  // Generar un nonce criptográfico de un solo uso
+  const nonce = crypto.randomBytes(24).toString('hex');
+  req.session.oidcNonce = nonce;
+  const authUrl = `https://auth.enterprise.com/authorize?` +
+    `response_type=code%20id_token` +
+    `&client_id=client-abc` +
+    `&redirect_uri=https://my-app.com/callback` +
+    `&scope=openid` +
+    `&nonce=${nonce}`; // Enviar nonce al proveedor de identidad
+  res.redirect(authUrl);
+});
+app.post('/oidc/callback-hybrid', (req: any, res) => {
+  const { id_token } = req.body;
+  const expectedNonce = req.session.oidcNonce;
+  if (!expectedNonce) {
+    return res.status(400).json({ error: 'SessionNonceMissing' });
+  }
+  try {
+    const decoded: any = jwt.verify(id_token, process.env.OIDC_PUBLIC_KEY as string, {
+      audience: 'client-abc',
+      algorithms: ['RS256']
+    });
+    // Validar la coherencia absoluta del nonce retornado en el JWT
+    if (decoded.nonce !== expectedNonce) {
+      return res.status(403).json({ error: 'NonceReplayAttackPrevented' });
+    }
+    // Invalidar el nonce de sesión consumido
+    delete req.session.oidcNonce;
+    req.session.userId = decoded.sub;
+    return res.redirect('/home');
+  } catch (err) {
+    return res.status(401).json({ error: 'InvalidIDTokenSignature' });
+  }
+});
+🛑 PA-07-10-1389 — Fuga de "Client Secret" por Almacenamiento Inseguro en Clientes Públicos (Móviles / SPAs)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación móvil o SPA incluye de manera estática el parámetro client_secret en el código fuente de distribución cliente. Esto permite que atacantes extraigan el secreto mediante ingeniería inversa del paquete binario (APK/IPA) o analizando las herramientas de desarrollo del navegador web, obteniendo credenciales completas para suplantar la identidad del cliente ante el Servidor de Autorización.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Incluir credenciales secretas del backend directamente en el código de ejecución cliente (SPA)
+import axios from 'axios';
+async function handleAuthorizationExchange(code: string) {
+  // Vulnerable: Client Secret visible para cualquiera en las herramientas de desarrollo
+  const response = await axios.post('https://auth.enterprise.com/oauth/token', {
+    grant_type: 'authorization_code',
+    code,
+    client_id: 'public-spa-client-1',
+    client_secret: 'SUPER_SECRET_VALUE_EXPOSED_ON_CLIENT_SIDE_BUNDLE' 
+  });
+  return response.data;
+}
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Adoptar patrón Backend-for-Frontend (BFF) para resguardar credenciales de forma confidencial
+// El cliente (SPA) se comunica con un backend propio que actúa como intermediario seguro y maneja el secreto
+import express from 'express';
+import axios from 'axios';
+const app = express();
+app.post('/api/bff/token-exchange', async (req: any, res) => {
+  const { code } = req.body;
+  const storedVerifier = req.session.codeVerifier;
+  if (!code || !storedVerifier) {
+    return res.status(400).json({ error: 'InvalidSessionExchangeParameters' });
+  }
+  try {
+    // Intercambiar el código desde el servidor seguro de backend (BFF) ocultando el secreto de los clientes finales
+    const response = await axios.post('https://auth.enterprise.com/oauth/token', {
+      grant_type: 'authorization_code',
+      code,
+      client_id: process.env.CONFIDENTIAL_CLIENT_ID,
+      client_secret: process.env.SECURE_STORES_CLIENT_SECRET, // Protegido en variables de entorno del servidor
+      code_verifier: storedVerifier,
+      redirect_uri: 'https://my-app.com/callback'
+    });
+    // Guardar el Token de Acceso en una Cookie de Sesión segura y HttpOnly, sin exponerlo a JavaScript
+    req.session.accessToken = response.data.access_token;
+    delete req.session.codeVerifier;
+    return res.json({ success: true });
+  } catch (error: any) {
+    return res.status(500).json({ error: 'TokenExchangeFailedAtBFF' });
+  }
+});
+🛑 PA-07-10-1390 — Falta de Revocación de Consentimiento de Terceros (Scopes)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La API actúa como Servidor de Autorización pero no implementa un mecanismo o endpoint para la revocación explícita de tokens y consentimientos de terceros (scopes). Si un usuario de la plataforma decide desconectar una integración o aplicación de terceros, los tokens emitidos anteriormente siguen siendo válidos e interactivos hasta su vencimiento natural, violando los requerimientos de control del usuario.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: El endpoint de desvinculación solo borra la relación en base de datos, manteniendo activos los tokens
+app.post('/api/user/integrations/disconnect', async (req: any, res) => {
+  const { integrationId } = req.body;
+  // Vulnerable: Elimina el enlace, pero los tokens de acceso/refresco siguen activos en el sistema
+  await prisma.userIntegration.delete({
+    where: { userId_integrationId: { userId: req.user.id, integrationId } }
+  });
+  return res.json({ status: 'Disconnected' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Revocar de forma atómica e irreversible los tokens asociados del lado del Identity Provider (IdP)
+app.post('/api/user/integrations/disconnect', async (req: any, res) => {
+  const { integrationId } = req.body;
+  const userId = req.user.id;
+  try {
+    await prisma.$transaction(async (tx) => {
+      // 1. Obtener y revocar todos los tokens de acceso y refresco del cliente de terceros vinculados al usuario
+      const activeTokens = await tx.oauthToken.findMany({
+        where: { userId, clientId: integrationId }
+      });
+      const tokenIds = activeTokens.map(t => t.id);
+      // 2. Marcar de forma síncrona los tokens como revocados en la caché y almacenamiento
+      await tx.oauthToken.updateMany({
+        where: { id: { in: tokenIds } },
+        data: { active: false, revokedAt: new Date() }
+      });
+      // 3. Eliminar la relación de consentimiento/integración de manera definitiva
+      await tx.userIntegration.delete({
+        where: { userId_integrationId: { userId, integrationId } }
+      });
+    });
+    return res.json({ status: 'IntegrationAndAssociatedTokensRevokedSuccessfully' });
+  } catch (err) {
+    return res.status(500).json({ error: 'RevocationTransactionFailed' });
+  }
+});
+🛑 PA-07-10-1391 — Uso de Metadatos OIDC (Discovery Document) Obtenidos sobre HTTP No Seguro
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación cliente OIDC consulta el documento de descubrimiento de metadatos (.well-known/openid-configuration) a través de conexiones de protocolo no cifradas (HTTP). Esto permite a un atacante en la misma red realizar un secuestro de sesión a través de ataques Man-in-the-Middle (MitM), alterando dinámicamente los endpoints de autorización, tokens, o las URLs del juego de llaves públicas (jwks_uri) para que el cliente confíe en firmas fraudulentas.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Consultar la configuración del proveedor mediante protocolo de transporte inseguro
+import axios from 'axios';
+app.get('/auth/init-oidc', async (req, res) => {
+  // Vulnerable: Tráfico de descubrimiento sin cifrar expuesto a interceptación y spoofing
+  const response = await axios.get('http://auth.internal.local/.well-known/openid-configuration');
+  const tokenEndpoint = response.data.token_endpoint;
+  return res.json({ tokenEndpoint });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Forzar de forma obligatoria el uso de canales seguros (HTTPS) y validar dominios en producción
+import axios from 'axios';
+app.get('/auth/init-oidc', async (req, res) => {
+  const discoveryUri = 'https://auth.internal.local/.well-known/openid-configuration';
+  // Forzar que el esquema de la URL consultada sea de forma exclusiva HTTPS
+  if (!discoveryUri.startsWith('https://')) {
+    return res.status(500).json({ error: 'InsecureDiscoveryEndpointBlocked' });
+  }
+  try {
+    const response = await axios.get(discoveryUri, {
+      timeout: 5000,
+      headers: { 'Accept': 'application/json' }
+    });
+    const tokenEndpoint = response.data.token_endpoint;
+    return res.json({ tokenEndpoint });
+  } catch (err) {
+    return res.status(500).json({ error: 'FailedSecureDiscoveryFetch' });
+  }
+});
+🛑 PA-07-10-1392 — Bypass de Firma SAML por Falta de Validación de Certificados (XML Signature Exclusion)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El módulo Service Provider (SP) procesa respuestas SAML 2.0 sin verificar el certificado criptográfico que firma la aserción XML, o admite respuestas que carecen por completo de una firma (Signature Exclusion). Un atacante puede interceptar y manipular el XML, alterar los datos del perfil del usuario (como el NameID o el rol de administrador) y enviarlo al endpoint del SP, logrando un bypass total de autenticación.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Procesamiento directo de la respuesta SAML sin exigir ni validar la firma criptográfica
+import { xml2js } from 'xml-js';
+app.post('/saml/acs', (req, res) => {
+  const samlResponseBase64 = req.body.SAMLResponse;
+  const xml = Buffer.from(samlResponseBase64, 'base64').toString('utf8');
+  const result: any = xml2js(xml, { compact: true });
+  // Vulnerable: No se verifica la firma criptográfica de la aserción de forma íntegra
+  const userId = result.Response.Assertion.Subject.NameID._text;
+  return res.json({ userId, authenticated: true });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Utilizar bibliotecas validadas para exigir firmas robustas de aserciones y validar certificados
+import saml2 from 'saml2-js';
+import fs from 'fs';
+const sp = new saml2.ServiceProvider({
+  entity_id: 'https://app.enterprise.com/metadata',
+  assert_endpoint: 'https://app.enterprise.com/saml/acs',
+  private_key: fs.readFileSync('/keys/sp-private.pem', 'utf8')
+});
+const idp = new saml2.IdentityProvider({
+  sso_login_url: 'https://idp.enterprise.com/saml/sso',
+  certificates: [fs.readFileSync('/keys/idp-public-cert.pem', 'utf8')] // Certificado oficial de confianza
+});
+app.post('/saml/acs', (req, res) => {
+  const options = { request_body: req.body };
+  // Biblioteca procesa y requiere de forma interna aserciones firmadas criptográficamente
+  sp.post_assert(idp, options, (err, samlResponse) => {
+    if (err) {
+      return res.status(401).json({ 
+        error: 'SAMLAssertionValidationFailed', 
+        message: 'Firma inválida, alteración de aserción o exclusión de firma detectada.' 
+      });
+    }
+    // Acceso seguro garantizado por la aserción verificada por el certificado público del IdP
+    const nameId = samlResponse.user.name_id;
+    return res.json({ nameId, authenticated: true });
+  });
+});
+🛑 PA-07-10-1393 — Inyección de Entidades Externas XML (XXE) en Procesamiento de Aserciones SAML
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El parser de XML utilizado por el proveedor de servicios de SAML permite de manera predeterminada la resolución de entidades externas (DTD/XXE). Al procesar la aserción de la respuesta SAML provista por el cliente, un atacante puede inyectar referencias a entidades del sistema local (por ejemplo, /etc/passwd) para forzar la exfiltración de archivos o ejecutar peticiones internas en la red (Server-Side Request Forgery - SSRF).
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Parser XML configurado para procesar entidades externas DTD de manera desprotegida
+import libxmljs from 'libxmljs';
+app.post('/saml/acs-xml', (req, res) => {
+  const rawXml = Buffer.from(req.body.SAMLResponse, 'base64').toString();
+  // Vulnerable: Libxmljs por defecto procesa DTDs externas si no se deshabilita
+  const xmlDoc = libxmljs.parseXml(rawXml, { dtdload: true, noent: false }); 
+  return res.send(xmlDoc.toString());
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Deshabilitar por completo la resolución de DTDs y entidades externas en el parser XML
+import libxmljs from 'libxmljs';
+app.post('/saml/acs-xml', (req, res) => {
+  const rawXml = Buffer.from(req.body.SAMLResponse, 'base64').toString();
+  try {
+    // Forzar al parser a ignorar de forma categórica DTDs y prevenir ataques XXE
+    const xmlDoc = libxmljs.parseXml(rawXml, {
+      dtdload: false,   // No cargar DTD externas
+      noent: false,     // Mantener desactivado el reemplazo de entidades
+      nonet: true,      // Deshabilitar conexiones de red externas del parser
+      nocdata: true
+    });
+    return res.json({ status: 'XMLParsedSafelyWithoutXXERisks', root: xmlDoc.root()?.name() });
+  } catch (err) {
+    return res.status(400).json({ error: 'MalformedOrMaliciousXMLBlocked' });
+  }
+});
+🛑 PA-07-10-1394 — Ataque de Replay en SAML por Falta de Validación de "NotOnOrAfter" e "ID" de Aserción
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación valida de manera correcta la autenticidad y firma de la aserción SAML, pero omite comprobar las marcas de tiempo de vigencia como el atributo NotOnOrAfter o no lleva un registro histórico de las aserciones ya consumidas (mediante el atributo ID). Esto permite a un atacante reutilizar una aserción capturada del tráfico legítimo (ataque de replay) y enviarla de manera indefinida al endpoint de aserción (ACS) para acceder al sistema.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Confiar en la aserción sin validar parámetros temporales ni duplicidad de ID
+app.post('/saml/sso-validate', async (req, res) => {
+  const samlData = parseSamlAssertion(req.body.SAMLResponse);
+  // Vulnerable: Ignora si la fecha actual sobrepasa el límite NotOnOrAfter, y permite re-usar el ID
+  const userId = samlData.subject;
+  return res.json({ userId, status: 'Logged in' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Comprobación estricta de límites temporales y caché distribuida para descarte de IDs de aserción
+import Redis from 'ioredis';
+const redis = new Redis();
+app.post('/saml/sso-validate', async (req, res) => {
+  const samlData = parseAndVerifySamlAssertion(req.body.SAMLResponse); // Asumir verificado de firma previo
+  const assertionId = samlData.id;
+  const notOnOrAfter = new Date(samlData.notOnOrAfter);
+  const now = new Date();
+  // 1. Validar estrictamente la ventana temporal de vigencia de la aserción
+  if (now > notOnOrAfter) {
+    return res.status(401).json({ error: 'SAMLAssertionExpired' });
+  }
+  // 2. Comprobar la duplicidad de ID para evitar ataques de replay
+  const cacheKey = `saml:assertion:${assertionId}`;
+  const isReplay = await redis.get(cacheKey);
+  if (isReplay) {
+    return res.status(403).json({ 
+      error: 'SAMLAssertionReplayDetected',
+      message: 'Esta aserción ya ha sido procesada previamente.' 
+    });
+  }
+  // 3. Registrar el ID en caché para impedir su reutilización dentro del periodo de vigencia
+  const ttlSeconds = Math.max(Math.floor((notOnOrAfter.getTime() - now.getTime()) / 1000), 60);
+  await redis.set(cacheKey, 'used', 'EX', ttlSeconds);
+  return res.json({ userId: samlData.subject, status: 'SuccessfullyAuthenticated' });
+});
+🛑 PA-07-10-1395 — Exposición de Endpoint de Introspección de Tokens sin Autenticación Cliente Robusta
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La API implementa un endpoint de introspección de tokens (/oauth/introspect según RFC 7662) para resolver el estado y alcance de los tokens de acceso, pero lo expone públicamente sin autenticación, o requiere credenciales cliente vulnerables expuestas a ataques de fuerza bruta. Esto permite a usuarios no autorizados e incluso a atacantes externos consultar la validez, scopes y metadatos internos de cualquier token de acceso.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Endpoint de introspección público que devuelve datos del token sin autenticar al solicitante
+app.post('/oauth/introspect', async (req, res) => {
+  const { token } = req.body; // Vulnerable: No valida el Client Secret ni el origen de la consulta
+  const tokenMetadata = await prisma.oauthToken.findUnique({ where: { token } });
+  if (!tokenMetadata) {
+    return res.json({ active: false });
+  }
+  return res.json({
+    active: tokenMetadata.active,
+    client_id: tokenMetadata.clientId,
+    username: tokenMetadata.username,
+    scope: tokenMetadata.scope
+  });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Forzar autenticación básica de cliente estricta en el endpoint de introspección
+import auth from 'basic-auth';
+app.post('/oauth/introspect', async (req, res) => {
+  const credentials = auth(req);
+  // 1. Validar presencia y autenticidad de las credenciales de cliente confidencial (Resource Server)
+  if (!credentials || !credentials.name || !credentials.pass) {
+    return res.status(401).json({ error: 'ClientAuthenticationRequired' });
+  }
+  const registeredClient = await prisma.oauthClient.findUnique({
+    where: { clientId: credentials.name }
+  });
+  if (!registeredClient || registeredClient.clientSecret !== credentials.pass || registeredClient.type !== 'CONFIDENTIAL') {
+    return res.status(401).json({ error: 'InvalidConfidentialClientCredentials' });
+  }
+  const { token } = req.body;
+  if (!token) {
+    return res.status(400).json({ error: 'MissingTokenToInspect' });
+  }
+  const tokenMetadata = await prisma.oauthToken.findUnique({ where: { token } });
+  if (!tokenMetadata || !tokenMetadata.active) {
+    return res.json({ active: false });
+  }
+  // 2. Retornar metadatos únicamente a servidores de recursos debidamente autenticados
+  return res.json({
+    active: true,
+    client_id: tokenMetadata.clientId,
+    scope: tokenMetadata.scope,
+    sub: tokenMetadata.userId,
+    exp: Math.floor(tokenMetadata.expiresAt.getTime() / 1000)
+  });
+});
+🛑 PA-07-10-1396 — Uso de Alcances (Scopes) Excesivos o Comodines en Solicitudes de Autorización
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La API permite la solicitud de alcances basados en caracteres comodín (por ejemplo, scope=* o scope=admin:*), otorgando privilegios ilimitados a aplicaciones de terceros. Si una de estas aplicaciones es comprometida, el atacante obtiene control absoluto sobre toda la cuenta del usuario sin restricciones, violando el principio de mínimo privilegio (least privilege).
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Autorizar alcances de comodín ilimitados sobre recursos de forma predeterminada
+app.post('/oauth/approve', async (req: any, res) => {
+  const { requestedScopes } = req.body; 
+  // Vulnerable: Permite la aprobación de alcances comodín sin restricciones
+  const approvedScopes = requestedScopes; 
+  await prisma.consent.create({
+    data: { userId: req.user.id, scopes: approvedScopes.join(',') }
+  });
+  return res.json({ status: 'Consent approved' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Implementar validación rígida (whitelist) y limitar de forma explícita los scopes permitidos
+const RECOGNIZED_SCOPES = new Set(['read:profile', 'read:documents', 'write:documents']);
+app.post('/oauth/approve', async (req: any, res) => {
+  const { requestedScopes } = req.body;
+  if (!Array.isArray(requestedScopes)) {
+    return res.status(400).json({ error: 'InvalidScopesFormat' });
+  }
+  // Filtrar de forma estricta contra la lista blanca permitida, descartando comodines (* o de tipo admin)
+  const safeApprovedScopes = requestedScopes.filter(scope => RECOGNIZED_SCOPES.has(scope));
+  if (safeApprovedScopes.length === 0) {
+    return res.status(400).json({ 
+      error: 'InvalidScopesRequested', 
+      message: 'Los alcances solicitados no cumplen con los requisitos de seguridad y mínimos privilegios.' 
+    });
+  }
+  await prisma.consent.create({
+    data: { 
+      userId: req.user.id, 
+      scopes: safeApprovedScopes.join(',') 
+    }
+  });
+  return res.json({ status: 'ConsentApprovedForMinimalPrivilegesOnly', scopes: safeApprovedScopes });
+});
+🛑 PA-07-10-1397 — Bypass de Autenticación SSO por Mapeo de Cabecera de Identidad Insegura en Reverse Proxies
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación interna delega la autenticación SSO en un Proxy Inverso que inyecta cabeceras de identidad HTTP (como X-Remote-User o X-Forwarded-Email). Sin embargo, el backend acepta directamente estas cabeceras en cualquier puerto o interfaz de red sin validar si la petición proviene efectivamente de la IP del proxy de confianza. Un atacante dentro de la red interna o con acceso directo al puerto del backend puede inyectar estas cabeceras arbitrariamente y suplantar a cualquier usuario.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Confianza ciega en la cabecera del proxy inverso sin validar su origen
+app.get('/dashboard', (req, res) => {
+  // Vulnerable: El atacante puede conectarse directo al puerto 3000 con la cabecera x-remote-user
+  const ssoUser = req.headers['x-remote-user'];
+  if (ssoUser) {
+    return res.json({ message: `Welcome ${ssoUser}` });
+  }
+  return res.status(401).send('Unauthorized');
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validar que la dirección de origen del tráfico sea el Proxy Inverso autorizado
+import ipRangeCheck from 'ip-range-check';
+const TRUSTED_PROXY_IPS = ['10.0.0.5', '127.0.0.1']; // Rango controlado de subred
+app.get('/dashboard', (req, res) => {
+  const remoteIp = req.socket.remoteAddress || '';
+  // 1. Forzar validación estricta de la procedencia de la petición
+  if (!ipRangeCheck(remoteIp, TRUSTED_PROXY_IPS)) {
+    return res.status(403).json({ 
+      error: 'DirectAccessBlocked', 
+      message: 'Acceso directo inhabilitado. Las peticiones deben transitar a través del Gateway SSO oficial.' 
+    });
+  }
+  const ssoUser = req.headers['x-remote-user'];
+  if (!ssoUser) {
+    return res.status(401).json({ error: 'MissingSSOUserHeader' });
+  }
+  return res.json({ message: `Welcome ${ssoUser}`, integrityChecked: true });
+});
+🛑 PA-07-10-1398 — Falta de Propagación de Single Log-Out (SLO) entre Proveedor de Identidad (IdP) y Servidor
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El backend actúa como Proveedor de Servicios (SP) pero no expone un endpoint para procesar notificaciones de Single Log-Out (SLO) iniciadas por el Proveedor de Identidad (IdP). Cuando un usuario decide cerrar su sesión en el panel central de identidad, la sesión de la aplicación local permanece activa e utilizable de forma persistente, rompiendo la coherencia de seguridad centralizada.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: La desconexión del IdP no llega al SP, manteniendo la sesión activa localmente
+app.get('/saml/metadata', (req, res) => {
+  // Vulnerable: El metadato omitido no informa canales para notificaciones de cierre de sesión (SingleLogoutService)
+  const metadata = `
+    <EntityDescriptor entityID="https://app.enterprise.com/metadata">
+      <SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+        <AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://app.enterprise.com/saml/acs" index="1"/>
+      </SPSSODescriptor>
+    </EntityDescriptor>
+  `;
+  res.set('Content-Type', 'application/xml');
+  return res.send(metadata);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Habilitar y registrar el SingleLogoutService en metadatos, y procesar la petición de cierre
+app.get('/saml/metadata', (req, res) => {
+  const metadata = `
+    <EntityDescriptor entityID="https://app.enterprise.com/metadata">
+      <SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+        <!-- Declarar de forma oficial el soporte del Endpoint SLO -->
+        <SingleLogoutService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="https://app.enterprise.com/saml/slo" ResponseLocation="https://app.enterprise.com/saml/slo"/>
+        <AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://app.enterprise.com/saml/acs" index="1"/>
+      </SPSSODescriptor>
+    </EntityDescriptor>
+  `;
+  res.set('Content-Type', 'application/xml');
+  return res.send(metadata);
+});
+// Endpoint receptor para procesar la petición de cierre enviada por el IdP
+app.get('/saml/slo', async (req: any, res) => {
+  const { SAMLRequest } = req.query;
+  if (SAMLRequest) {
+    // 1. Destruir y purgar de manera definitiva la sesión del usuario del lado del servidor local (SP)
+    req.session.destroy((err: any) => {
+      if (err) console.error('Error destroying local session in SLO', err);
+      // 2. Redirigir de regreso al IdP confirmando que el cierre de sesión concluyó satisfactoriamente
+      return res.redirect('https://idp.enterprise.com/saml/slo-response');
+    });
+  } else {
+    return res.redirect('/');
+  }
+});
+🛑 PA-07-10-1399 — Validación Insuficiente del Emisor (Claim "iss") en OIDC Multi-Tenant
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación está configurada para admitir autenticación multi-tenant bajo un proveedor de identidad OIDC (por ejemplo, utilizando Azure AD o Auth0). Al verificar los tokens de ID presentados, el backend confía ciegamente en el claim de emisor (iss) que se genera de forma genérica para todos los clientes (por ejemplo, [https://login.microsoftonline.com/common/v2.0](https://login.microsoftonline.com/common/v2.0)), sin restringir el ID del directorio o inquilino (tenant_id) del cliente legítimo. Esto permite que usuarios de organizaciones externas no autorizadas se autentiquen con éxito en este tenant.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Validación laxa de firmas admitiendo cualquier emisor genérico multi-tenant
+import jwt from 'jsonwebtoken';
+app.post('/auth/tenant/callback', (req, res) => {
+  const { id_token } = req.body;
+  try {
+    // Vulnerable: Acepta emisores genéricos /common/ permitiendo acceso cruzado a cualquier organización externa
+    const decoded: any = jwt.verify(id_token, process.env.MICROSOFT_PUBLIC_KEYS as string);
+    return res.json({ profile: decoded });
+  } catch (err) {
+    return res.status(401).send();
+  }
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Enforzar que el emisor de la aserción OIDC pertenezca exactamente al Tenant ID de la empresa
+import jwt from 'jsonwebtoken';
+app.post('/auth/tenant/callback', (req, res) => {
+  const { id_token } = req.body;
+  try {
+    const expectedTenantId = process.env.MY_COMPANY_TENANT_ID; // Ej: '12345-abc-6789'
+    const expectedIssuer = `https://login.microsoftonline.com/${expectedTenantId}/v2.0`;
+    // Validar el JWT obligando a coincidir exactamente con el Tenant esperado
+    const decoded: any = jwt.verify(id_token, process.env.MICROSOFT_PUBLIC_KEYS as string, {
+      issuer: expectedIssuer, // Rechaza de forma automática emisores no pertenecientes al tenant oficial
+      audience: process.env.OIDC_CLIENT_ID,
+      algorithms: ['RS256']
+    });
+    return res.json({ profile: decoded, authorizedTenant: true });
+  } catch (err) {
+    return res.status(401).json({ 
+      error: 'MultiTenantIssuerVerificationFailed', 
+      message: 'El origen del token no pertenece al directorio del Tenant corporativo autorizado.' 
+    });
+  }
+});
+🛑 PA-07-10-1400 — Fuga de Parámetros de Seguridad OAuth ("code" / "state") en Navegadores por Historial
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Tras completar el flujo de redirección del callback de OAuth 2.0 / OIDC, la aplicación cliente no elimina los parámetros críticos code y state de la barra de direcciones del navegador. Esto provoca que estos identificadores sensibles queden almacenados de manera permanente en el historial del navegador del dispositivo y sean expuestos a scripts de analítica de terceros a través de la cabecera Referer en las peticiones posteriores.
+2. Evidencia del Hallazgo
+HTML
+<!-- INSEGURO: Mantener parámetros en la URL después de completar la autenticación -->
+<script>
+  window.onload = function() {
+    const urlParams = new URLSearchParams(window.location.search);
+    const authCode = urlParams.get('code');
+    if (authCode) {
+      // Vulnerable: Consume el código pero no limpia la barra de direcciones
+      fetch('/api/auth/token', {
+        method: 'POST',
+        body: JSON.stringify({ code: authCode })
+      });
+    }
+  };
+</script>
+3. Refactorización Segura Propuesta
+HTML
+<!-- SEGURO: Consumir y limpiar la URL (URL Sanitization) usando history.replaceState inmediatamente -->
+<script>
+  window.onload = function() {
+    const urlParams = new URLSearchParams(window.location.search);
+    const authCode = urlParams.get('code');
+    const state = urlParams.get('state');
+    if (authCode) {
+      // 1. Limpiar inmediatamente la barra de direcciones del navegador antes de realizar la petición para mitigar fugas
+      const cleanUrl = window.location.protocol + "//" + window.location.host + window.location.pathname;
+      window.history.replaceState({ path: cleanUrl }, '', cleanUrl);
+      // 2. Transmitir el código sustraído al backend mediante el cuerpo de una petición segura bajo HTTPS
+      fetch('/api/auth/token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ code: authCode, state: state })
+      }).then(res => {
+        if(res.ok) console.log('SessionSuccessfullySynchronizedAndURLCleaned');
+      });
+    }
+  };
+</script>

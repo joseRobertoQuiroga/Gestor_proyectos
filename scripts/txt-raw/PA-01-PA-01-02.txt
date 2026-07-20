@@ -1,0 +1,486 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 1: COMPLEJIDAD ALGORÍTMICA Y ANÁLISIS DE FLUJO DE CONTROL
+Subdominio 1.2: Expresiones Regulares Ineficientes (Catastrophic Backtracking / ReDoS) y Fallos en Estructuras de Control
+Este documento contiene los puntos de control del PA-01-02-021 al PA-01-02-040, diseñados para la mitigación de denegación de servicio algorítmico y optimización de ramificaciones lógicas.
+PA-01-02-021: Agrupamiento Cuadrático con Cuantificadores Superpuestos (ReDoS)
+Severidad: Crítica
+Mapeo CWE: CWE-1333 (Inefficient Algorithmic Complexity in Regular Expression)
+Métricas Operacionales: Bloqueo del hilo de ejecución al 100% de vCPU con payloads maliciosos de más de 30 caracteres.
+Código Vulnerable (JavaScript)
+JavaScript
+// La superposición de cuantificadores (a+)+ causa una explosión de estados de backtracking exponencial
+const emailRegexVulnerable = /^([a-zA-Z0-9.]+)+@([a-zA-Z0-9.-]+)$/;
+function validateEmail(input) {
+    return emailRegexVulnerable.test(input); 
+    // Un payload como "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!@domain.com" congela el runtime
+}
+Código Optimizado (JavaScript)
+JavaScript
+// Expresión regular lineal sin estructuras redundantes o validación nativa del API del entorno
+const emailRegexOptimized = /^[a-zA-Z0-9.]+@[a-zA-Z0-9.-]+$/;
+function validateEmailOptimized(input) {
+    if (input.length > 254) return false; // Límite según RFC 5321
+    return emailRegexOptimized.test(input);
+}
+PA-01-02-022: Evaluaciones de Expresiones Regulares no Ancladas en Textos Masivos
+Severidad: Alta
+Mapeo CWE: CWE-1333 / CWE-400
+Métricas Operacionales: Escaneo completo de memoria ($O(N)$ por cada carácter de entrada).
+Código Vulnerable (Python)
+Python
+import re
+# Al no usar los anclajes ^ o $, el motor busca coincidencias en cualquier posición interna
+pattern_vulnerable = re.compile(r"v1\/api\/users\/[0-9]+")
+def check_route_vulnerable(url_path):
+    # Si url_path mide 10MB, la máquina de estados se ejecutará repetitivamente paso a paso
+    return bool(pattern_vulnerable.search(url_path))
+Código Optimizado (Python)
+Python
+import re
+# Uso de anclajes estrictos desde el inicio de la cadena para abortar la evaluación inmediatamente si falla
+pattern_optimized = re.compile(r"^v1\/api\/users\/[0-9]+$")
+def check_route_optimized(url_path):
+    return bool(pattern_optimized.match(url_path))
+PA-01-02-023: Cuantificadores Codiciosos (Greedy) en Parseo de Archivos de Logs
+Severidad: Media-Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Consumo excesivo de memoria RAM por almacenamiento latente de tokens intermedios de backtracking.
+Código Vulnerable (Go)
+Go
+package main
+import "regexp"
+// El uso de .* obliga al motor a ir hasta el final de la línea y regresar paso a paso
+var logRegexVulnerable = regexp.MustCompile(`\[INFO\].*Message:.*`)
+func ParseLogVulnerable(line string) bool {
+    return logRegexVulnerable.MatchString(line)
+}
+Código Optimizado (Go)
+Go
+package main
+import "strings"
+func ParseLogOptimized(line string) bool {
+// Reemplazo completo de Regex por evaluación posicional lineal O(N) nativa en Go
+if !strings.HasPrefix(line, "[INFO]") {
+return false
+}
+return strings.Contains(line, "Message:")
+}
+PA-01-02-024: Captura de Grupos Innecesaria dentro de Bucles de Filtrado
+Severidad: Baja-Media
+Mapeo CWE: CWE-1053 (Inefficient Mapping / Processing)
+Métricas Operacionales: Alocación constante de sub-arrays en el Heap para almacenar referencias de coincidencia descartadas.
+Código Vulnerable (TypeScript)
+TypeScript
+function extractCodesVulnerable(strings: string[]): string[] {
+    const results: string[] = [];
+    // Uso de grupos de captura () en lugar de grupos de no-captura (?:)
+    const regex = /(\d{4})-(\d{4})-(\d{4})/; 
+    for (let i = 0; i < strings.length; i++) {
+        const match = strings[i].match(regex);
+        if (match) results.push(match[0]); // Solo importa el match completo, los subgrupos son desperdicio
+    }
+    return results;
+}
+Código Optimizado (TypeScript)
+TypeScript
+function extractCodesOptimized(strings: string[]): string[] {
+    const results: string[] = [];
+    // Uso de grupos de no-captura (?:) optimiza el uso de registros internos de la CPU
+    const regex = /(?:\d{4})-(?:\d{4})-(?:\d{4})/;
+    for (let i = 0; i < strings.length; i++) {
+        const match = strings[i].match(regex);
+        if (match) results.push(match[0]);
+    }
+    return results;
+}
+PA-01-02-025: Agotamiento del Límite de Recursión por Alternancias Complejas (Lookarounds)
+Severidad: Alta
+Mapeo CWE: CWE-674 (Uncontrolled Recursion)
+Métricas Operacionales: Caída de hilos del servidor debido a desbordamiento de pila (Stack Overflow) nativo en motores PCRE.
+Código Vulnerable (Python)
+Python
+import re
+# Lookahead condicional anidado que genera ramificaciones recursivas descontroladas
+complex_regex = re.compile(r"(?=(a+))\1(?=(b+))\2(?=(c+))\3")
+def evaluate_syntax_vulnerable(payload):
+    return bool(complex_regex.match(payload))
+Código Optimizado (Python)
+Python
+def evaluate_syntax_optimized(payload):
+    # Una máquina de estados explícita de un solo paso sustituye la complejidad del motor regex
+    state = 0
+    counts = [0, 0, 0]
+    for char in payload:
+        if char == 'a' and state == 0: counts[0] += 1
+        elif char == 'b' and (state == 0 or state == 1):
+            state = 1
+            counts[1] += 1
+        elif char == 'c' and (state == 1 or state == 2):
+            state = 2
+            counts[2] += 1
+        else:
+return false
+    return counts[0] == counts[1] == counts[2]
+PA-01-02-026: Tokenización Ineficiente mediante String.prototype.split basado en Regex
+Severidad: Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Multiplicación del tiempo de procesamiento en parsers de archivos CSV/TSV.
+Código Vulnerable (JavaScript)
+JavaScript
+function parseCSVLineVulnerable(line) {
+    // El uso de regex dinámico dentro de split fuerza al compilador JIT a instanciar lógica pesada
+    return line.split(/,+/); 
+}
+Código Optimizado (JavaScript)
+JavaScript
+function parseCSVLineOptimized(line) {
+    // Si la división es por caracteres estáticos, el uso de delimitadores planos es un 80% más rápido
+    if (!line.includes(',')) return [line];
+    return line.split(',');
+}
+PA-01-02-027: Compilación Dinámica de Expresiones Regulares en Ciclos Críticos
+Severidad: Alta
+Mapeo CWE: CWE-1073 (Non-Standard / Inefficient Control Flow)
+Métricas Operacionales: Regeneración del árbol sintáctico de la expresión en cada ciclo, anulando optimizaciones JIT.
+Código Vulnerable (TypeScript)
+TypeScript
+function filterSensitivitiesVulnerable(logs: string[], pattern: string): string[] {
+    const cleanLogs: string[] = [];
+    for (let i = 0; i < logs.length; i++) {
+        // Instanciación y compilación en tiempo de ejecución por cada iteración del bucle
+        const regex = new RegExp(pattern, "i"); 
+        if (!regex.test(logs[i])) {
+            cleanLogs.push(logs[i]);
+        }
+    }
+    return cleanLogs;
+}
+Código Optimizado (TypeScript)
+TypeScript
+function filterSensitivitiesOptimized(logs: string[], pattern: string): string[] {
+    const cleanLogs: string[] = [];
+    // Compilación única previa y externa al contexto iterativo
+    const regex = new RegExp(pattern, "i");
+    for (let i = 0; i < logs.length; i++) {
+        if (!regex.test(logs[i])) {
+            cleanLogs.push(logs[i]);
+        }
+    }
+    return cleanLogs;
+}
+PA-01-02-028: Alternancias Disyuntivas Traslapadas ((A|B|C)*) en Validadores
+Severidad: Crítica
+Mapeo CWE: CWE-1333
+Métricas Operacionales: Complejidad algorítmica de orden exponencial $O(2^N)$.
+Código Vulnerable (JavaScript)
+JavaScript
+// Los tokens "uri" y "url" se superponen lógicamente dentro del grupo iterativo
+const trackingRegexVulnerable = /^(uri|url|uri\.exact)*$/i;
+function checkTrackingVulnerable(str) {
+    return trackingRegexVulnerable.test(str); // "uriuriuriuriuriuriuriuri!" causa ReDoS masivo
+}
+Código Optimizado (JavaScript)
+JavaScript
+const trackingRegexOptimized = /^(?:uri|url)+$/i;
+function checkTrackingOptimized(str) {
+    // Desacoplamiento de estados redundantes y control de longitud inicial
+    if (str.length > 50) return false;
+return trackingRegexOptimized.test(str);
+}
+PA-01-02-029: Ausencia de Mecanismos de Timeout en Motores Regex No-Lineales
+Severidad: Alta
+Mapeo CWE: CWE-400 / CWE-1333
+Métricas Operacionales: Vulnerabilidad a ataques DoS persistentes que congelan instancias enteras de contenedores sin posibilidad de autorecuperación.
+Código Vulnerable (Python)
+Python
+import re
+def process_user_input_vulnerable(user_data):
+    # Python no incluye por defecto un timeout en el módulo 're' nativo
+    match = re.search(r"^[a-zA-Z]+([\w-]*)+$", user_data)
+    return match is not None
+Código Optimizado (Python)
+Python
+import regex # Librería alternativa avanzada de producción
+def process_user_input_optimized(user_data):
+    try:
+        # Definición explícita de timeout estricto para abortar ejecuciones anómalas
+        match = regex.search(r"^[a-zA-Z]+([\w-]*)+$", user_data, timeout=0.1)
+        return match is not None
+    except TimeoutError:
+        return False
+PA-01-02-030: Bucles Infinitos en Controladores Personalizados de Escaneo de Tokens
+Severidad: Crítica
+Mapeo CWE: CWE-835 (Loop with Unreachable Exit Condition)
+Métricas Operacionales: Pérdida de disponibilidad del hilo de procesamiento de transacciones.
+Código Vulnerable (TypeScript)
+TypeScript
+function tokenizeStreamVulnerable(source: string): string[] {
+    const tokens: string[] = [];
+    let index = 0;
+    while (index < source.length) {
+        if (source[index] === " ") {
+            tokens.push("SPACE");
+            // Falla crítica: si encuentra otro carácter no controlado, index no avanza, creando un bucle infinito
+        } else if (source[index] === ";") {
+            tokens.push("SEMICOLON");
+            index++;
+        }
+    }
+    return tokens;
+}
+Código Optimizado (TypeScript)
+TypeScript
+function tokenizeStreamOptimized(source: string): string[] {
+    const tokens: string[] = [];
+    let index = 0;
+    while (index < source.length) {
+        const char = source[index];
+        if (char === " ") {
+            tokens.push("SPACE");
+            index++;
+        } else if (char === ";") {
+            tokens.push("SEMICOLON");
+            index++;
+        } else {
+            // Cláusula de escape obligatoria para asegurar avance lineal estricto
+            tokens.push(`UNKNOWN_${char.charCodeAt(0)}`);
+            index++;
+        }
+    }
+    return tokens;
+}
+PA-01-02-031: Compilación de Operaciones CPU-Bound Síncronas en Node.js
+Severidad: Alta
+Mapeo CWE: CWE-400 / CWE-1053
+Métricas Operacionales: Caída masiva de Throughput del servidor. Latencias concurrentes aumentan para todos los usuarios simultáneos.
+Código Vulnerable (JavaScript)
+JavaScript
+const crypto = require('crypto');
+function computeHeavyHashVulnerable(data) {
+    // Operación de hashing síncrona que secuestra por completo el Event Loop de Node.js
+    return crypto.pbkdf2Sync(data, 'salt', 100000, 64, 'sha512').toString('hex');
+}
+Código Optimizado (JavaScript)
+JavaScript
+const crypto = require('crypto');
+function computeHeavyHashOptimized(data) {
+    return new Promise((resolve, reject) => {
+        // Delegación de la tarea pesada a los hilos nativos de la Libuv (Worker Pool) de manera asíncrona
+        crypto.pbkdf2(data, 'salt', 100000, 64, 'sha512', (err, derivedKey) => {
+            if (err) reject(err);
+            else resolve(derivedKey.toString('hex'));
+        });
+    });
+}
+PA-01-02-032: Uso de Expresiones Regulares Complejas para Coincidencias de Texto Plano
+Severidad: Baja-Media
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Degradación incremental de velocidad innecesaria en operaciones cotidianas de strings.
+Código Vulnerable (Go)
+Go
+package main
+import "regexp"
+func IsValidActionVulnerable(action string) bool {
+    // Sobrecarga innecesaria del subsistema de expresiones regulares
+    matched, _ := regexp.MatchString("^CREATE$", action)
+    return matched
+}
+Código Optimizado (Go)
+Go
+package main
+func IsValidActionOptimized(action string) bool {
+    // Operación nativa binaria directa O(1) en comparación de cadenas
+    return action == "CREATE"
+}
+PA-01-02-033: Modificadores Case-Insensitive /i en Buffers Gigantescos de Entrada
+Severidad: Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Duplicación implícita de memoria por transformaciones de registros de caracteres en motores de expresiones regulares.
+Código Vulnerable (TypeScript)
+TypeScript
+function searchKeywordVulnerable(largeBuffer: string): boolean {
+    // Fuerte penalización en memoria al aplicar evaluaciones case-insensitive en strings multidimensionales
+    return /system-failure-logs-critical/i.test(largeBuffer);
+}
+Código Optimizado (TypeScript)
+TypeScript
+function searchKeywordOptimized(largeBuffer: string): boolean {
+    // Normalización de búsqueda por segmentos puntuales o uso de índices directos de texto sin mutación completa
+    return largeBuffer.toLowerCase().includes("system-failure-logs-critical");
+}
+PA-01-02-034: Rastreo Excesivo de Referencias Retroactivas (Backreferences)
+Severidad: Alta
+Mapeo CWE: CWE-1333
+Métricas Operacionales: Crecimiento exponencial de la memoria consumida por la pila de ejecución del autómata no determinista (NFA).
+Código Vulnerable (Python)
+Python
+import re
+# El uso de \1, \2, \3 fuerza al motor a recordar y emparejar dinámicamente contenidos pasados en runtime
+backreference_regex = re.compile(r"^([a-z]+)-\1-\2-\1$")
+def validate_pattern_vulnerable(data):
+    return bool(backreference_regex.match(data))
+Código Optimizado (Python)
+Python
+def validate_pattern_optimized(data):
+    # Separación estructural explícita y lógica booleana rápida
+    parts = data.split('-')
+    if len(parts) != 4:
+        return False
+    return parts[0] == parts[1] == parts[3] and parts[0].isalpha()
+PA-01-02-035: Recorrido Ineficiente de Estructuras de Árboles Sintácticos (AST) en Intérpretes
+Severidad: Alta
+Mapeo CWE: CWE-834 (Excessive Iteration)
+Métricas Operacionales: Complejidad temporal $O(N^2)$ al procesar archivos de configuración anidados.
+Código Vulnerable (TypeScript)
+TypeScript
+interface ASTNode { type: string; children: ASTNode[]; }
+function findTargetNodeVulnerable(root: ASTNode, targetType: string): ASTNode | null {
+    if (root.type === targetType) return root;
+    // Bucle ineficiente sin poda de ramas muertas o caminos previamente evaluados
+    for (let i = 0; i < root.children.length; i++) {
+        const found = findTargetNodeVulnerable(root.children[i], targetType);
+        if (found) return found;
+    }
+    return null;
+}
+Código Optimizado (TypeScript)
+TypeScript
+function findTargetNodeOptimized(root: ASTNode, targetType: string): ASTNode | null {
+    // Implementación BFS con cola explícita para evitar recursión profunda de pila y permitir salidas rápidas
+    const queue: ASTNode[] = [root];
+    while (queue.length > 0) {
+        const current = queue.shift()!;
+        if (current.type === targetType) return current;
+        const len = current.children.length;
+        for (let i = 0; i < len; i++) {
+            queue.push(current.children[i]);
+        }
+    }
+    return null;
+}
+PA-01-02-036: Transformaciones Iterativas de Matrices a Cadena dentro de Ciclos
+Severidad: Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Destrucción y creación constante de punteros en memoria.
+Código Vulnerable (JavaScript)
+JavaScript
+function serializeMatrixVulnerable(matrix) {
+    let output = "";
+    for (let i = 0; i < matrix.length; i++) {
+        // Lógica de casteo implícita que recrea objetos primitivos de manera descontrolada
+        output += matrix[i].toString() + ";"; 
+    }
+    return output;
+}
+Código Optimizado (JavaScript)
+JavaScript
+function serializeMatrixOptimized(matrix) {
+    const segments = new Array(matrix.length);
+    for (let i = 0; i < matrix.length; i++) {
+        segments[i] = matrix[i].join(",");
+    }
+    // Una sola operación de unión a nivel de motor C++ subyacente
+    return segments.join(";") + ";";
+}
+PA-01-02-037: Ausencia de Cláusulas de Escape Temprano (Early Exit) en Árboles de Decisión
+Severidad: Baja-Media
+Mapeo CWE: CWE-1073
+Métricas Operacionales: Ejecución innecesaria de bloques lógicos secuenciales a pesar de haber hallado el estado definitivo.
+Código Vulnerable (Python)
+Python
+def check_permissions_vulnerable(user_roles):
+    has_access = False
+    # Continúa iterando a través de todos los elementos aunque el primer rol ya otorgue superusuario
+    for role in user_roles:
+        if role == "ADMIN":
+            has_access = True
+        if role == "AUDITOR":
+            print("Audit log enabled")
+    return has_access
+Código Optimizado (Python)
+Python
+def check_permissions_optimized(user_roles):
+    # Salida inmediata tan pronto como se cumple la condición de control principal
+    if "ADMIN" in user_roles:
+        return True
+    if "AUDITOR" in user_roles:
+        print("Audit log enabled")
+    return False
+PA-01-02-038: Doble Evaluación por Efectos Secundarios en Operadores de Cortocircuito
+Severidad: Media
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Duplicación del consumo de vCPU en funciones matemáticas costosas.
+Código Vulnerable (TypeScript)
+TypeScript
+declare function calculateMetrics(): number;
+function processDataVulnerable() {
+    // calculateMetrics() se ejecuta dos veces si el primer valor cumple o no con la condición base
+    if (calculateMetrics() > 100 || calculateMetrics() === 50) {
+        console.log("Anomaly detected");
+    }
+}
+Código Optimizado (TypeScript)
+TypeScript
+declare function calculateMetrics(): number;
+function processDataOptimized() {
+    // Captura estática del valor en una sola variable local antes de la lógica condicional
+    const metricsScore = calculateMetrics();
+    if (metricsScore > 100 || metricsScore === 50) {
+        console.log("Anomaly detected");
+    }
+}
+PA-01-02-039: Iteradores Infinitos sin Límites Superiores de Salvaguarda
+Severidad: Alta
+Mapeo CWE: CWE-834
+Métricas Operacionales: Bloqueo permanente de hilos de trabajadores (Workers) de tareas secundarias.
+Código Vulnerable (Go)
+Go
+package main
+func StreamDataVulnerable(ch chan int) {
+    // Si el canal nunca se cierra por un error de red, el hilo se bloquea indefinidamente en consumo de CPU
+    for val := range ch {
+        println(val)
+    }
+}
+Código Optimizado (Go)
+Go
+package main
+import "time"
+func StreamDataOptimized(ch chan int, timeout time.Duration) {
+    for {
+        select {
+        case val, ok := <-ch:
+            if !ok {
+                return // Canal cerrado limpiamente
+            }
+            println(val)
+        case <-time.After(timeout):
+            println("Timeout de inactividad alcanzado. Rompiendo bucle de flujo.")
+            return // Salvaguarda obligatoria de salida por tiempo de espera
+        }
+    }
+}
+PA-01-02-040: Carga Total en Memoria de Payloads Grandes en lugar de Streaming Parsers
+Severidad: Crítica
+Mapeo CWE: CWE-789 (Memory Allocation with Excessive Size Value)
+Métricas Operacionales: Caídas del backend por errores de tipo Out-of-Memory (OOM) al recibir peticiones concurrentes con payloads de más de 50MB.
+Código Vulnerable (JavaScript / Node.js)
+JavaScript
+const fs = require('fs');
+function parseConfigurationVulnerable(filePath) {
+    // Carga por completo el archivo gigante en un string en RAM antes de iniciar el parseo
+    const data = fs.readFileSync(filePath, 'utf8'); 
+    return JSON.parse(data);
+}
+Código Optimizado (JavaScript / Node.js)
+JavaScript
+const fs = require('fs');
+const JSONStream = require('JSONStream'); // Requiere librería de procesamiento de flujos
+function parseConfigurationOptimized(filePath) {
+    // Procesamiento bajo demanda fragmento por fragmento (Chunk by Chunk), manteniendo la memoria plana
+    const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
+    stream.pipe(JSONStream.parse('rows.*')).on('data', (row) => {
+        // Procesar fila individual de manera aislada sin saturar el Heap
+        console.log(row);
+    });
+}

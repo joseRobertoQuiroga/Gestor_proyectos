@@ -1,0 +1,858 @@
+﻿DOMINIO 5: ARQUITECTURA DE RED, COMUNICACIONES Y SERVICIOS DISTRIBUIDOS
+Subdominio 5.8: Seguridad en Mallas de Servicios (Service Mesh), Gateways de API y Control de Tráfico Este-Oeste (Puntos 941 a 960)
+Contexto y Detalle Técnico General del Subdominio Este subdominio aborda la seguridad en mallas de servicios (como Istio o Linkerd) y gateways de API (como Kong, Envoy, Spring Cloud Gateway o APISIX), componentes clave en la orquestación de arquitecturas de microservicios. En estos ecosistemas, el tráfico Norte-Sur (del exterior al backend) y Este-Oeste (comunicación interna entre contenedores) suele estar expuesto a vectores de ataque sofisticados. Las vulnerabilidades críticas incluyen la falta de validación de cabeceras en el proxy de entrada (Header Smuggling), la delegación ciega de la validación de tokens JWT en servicios downstream sin firmas o filtros de sanitización, políticas laxas de control de acceso (mTLS permisivo), y la exposición accidental de telemetría, métricas o herramientas de documentación interna como Swagger. Para mitigar estos riesgos, es imprescindible implementar arquitecturas Zero Trust a través de identidades SPIFFE/SPIRE, control estricto de mTLS, políticas criptográficas robustas y un endurecimiento riguroso de la configuración de los proxies.
+PA-05-08-941: Evasión de Políticas de Autorización en API Gateways por Inconsistencia en Cabeceras (Header Smuggling)
+Severidad: Alta
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Messages)
+Métricas Operacionales: Bloquear peticiones manipuladas en el perímetro del clúster evitando que cabeceras de autorización internas (como X-User-Id o X-Roles) inyectadas por el cliente sean procesadas por los servicios downstream.
+Código Vulnerable (Configuración de Nginx Reverse Proxy / API Gateway)
+Nginx
+# MAL: El API Gateway recibe peticiones del cliente y no sanitiza ni sobrescribe de manera segura 
+# las cabeceras personalizadas de identidad antes de redirigir el tráfico al microservicio interno.
+server {
+    listen 80;
+    server_name api.mycorp.local;
+    location /orders {
+        # Vulnerable: Si el atacante envía "X-User-Id: 1" en la petición HTTP externa,
+        # el API Gateway la reenvía intacta al microservicio downstream de órdenes,
+        # permitiendo la suplantación de identidad del administrador.
+        proxy_pass http://orders-service.internal:8080;
+    }
+}
+Código Optimizado (Configuración de Nginx Reverse Proxy / API Gateway)
+Nginx
+# BIEN: Sanitizar y eliminar explícitamente todas las cabeceras internas críticas que provengan 
+# del exterior, y forzar que solo sean inyectadas de forma segura tras una autenticación válida.
+server {
+    listen 443 ssl;
+    server_name api.mycorp.com;
+    ssl_certificate /etc/ssl/certs/api.mycorp.com.crt;
+    ssl_certificate_key /etc/ssl/certs/api.mycorp.com.key;
+    location /orders {
+        # 1. Eliminar de forma explícita las cabeceras de control internas enviadas por el cliente
+        proxy_set_header X-User-Id "";
+        proxy_set_header X-Roles "";
+        # 2. Realizar autenticación en el Gateway (ej. validación de token JWT interna)
+        # Una vez validado el token, el gateway inyecta la identidad verificada de manera segura
+        # proxy_set_header X-User-Id $authenticated_user_id;
+        proxy_pass http://orders-service.internal:8080;
+        # Evitar el smuggling desactivando buffers si la especificación lo requiere, o forzando HTTP/1.1
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+    }
+}
+PA-05-08-942: Autorización Laxa en mTLS (Istio AuthorizationPolicy) entre Namespaces
+Severidad: Alta
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Garantizar que las políticas de autorización este-oeste no permitan conexiones arbitrarias, limitando la comunicación entre servicios a nombres de cuenta de servicio (ServiceAccounts) específicos.
+Código Vulnerable (Istio AuthorizationPolicy YAML)
+YAML
+# MAL: Esta política permite que cualquier servicio dentro del clúster (independientemente 
+# de su namespace o nivel de confianza) realice peticiones POST al microservicio de pagos.
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-all-to-payments
+  namespace: finance
+spec:
+  selector:
+    matchLabels:
+      app: payments-service
+  action: ALLOW
+  rules:
+  - from:
+    # Vulnerabilidad: Al dejar la sección "from" o los "principals" vacíos o con comodines,
+    # cualquier contenedor comprometido en el clúster puede comunicarse con el servicio de pagos.
+    - source:
+        principals: ["*"]
+Código Optimizado (Istio AuthorizationPolicy YAML)
+YAML
+# BIEN: Restringir de forma explícita el acceso basándose en identidades criptográficas mTLS
+# basadas en SPIFFE, permitiendo únicamente a la cuenta de servicio del checkout iniciar la conexión.
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: allow-checkout-to-payments
+  namespace: finance
+spec:
+  selector:
+    matchLabels:
+      app: payments-service
+  action: ALLOW
+  rules:
+  - from:
+    - source:
+        # BIEN: Solo se permite la conexión desde la cuenta de servicio específica del namespace de producción
+        principals: ["cluster.local/ns/prod-apps/sa/checkout-service-sa"]
+    to:
+    - operation:
+        methods: ["POST"]
+        paths: ["/v1/charge"]
+PA-05-08-943: Exposición de Métricas de Prometeo/Actuator sin Autenticación en la Malla
+Severidad: Media
+Mapeo CWE: CWE-306 (Missing Authentication for Critical Function)
+Métricas Operacionales: Restringir el acceso a los endpoints de telemetría y diagnóstico del sidecar o del API Gateway, evitando la divulgación de topología, IP internas y variables de entorno del sistema.
+Código Vulnerable (Spring Boot Application Properties / API Gateway)
+Properties
+# MAL: Exponer todos los endpoints del Actuator sin restricciones de seguridad en el puerto 
+# de escucha pública del API Gateway, exponiendo variables de entorno y métricas de red a atacantes.
+management.endpoints.web.exposure.include=*
+management.endpoint.health.show-details=always
+# Vulnerabilidad: Se mapea el actuator en el mismo puerto HTTP expuesto hacia internet (ej: 8080)
+Código Optimizado (Spring Boot Application Properties / API Gateway con Spring Security)
+Properties
+# BIEN: Cambiar el puerto de gestión para aislarlo de la interfaz pública, exponiendo
+# únicamente métricas seleccionadas en una interfaz de red interna no accesible desde internet.
+management.server.port=9001
+management.server.address=127.0.0.1
+management.endpoints.web.exposure.include=health,prometheus
+management.endpoint.health.show-details=when_authorized
+management.endpoint.health.roles=MONITORING_AGENT
+Además de la propiedad, se añade la configuración de seguridad en el Gateway:
+Java
+@Bean
+public SecurityWebFilterChain securityWebFilterChain(ServerHttpSecurity http) {
+    return http
+        .authorizeExchange(exchanges -> exchanges
+            // Proteger explícitamente el puerto del actuator o sus endpoints si es compartido
+            .pathMatchers("/actuator/**").hasRole("ADMIN")
+            .anyExchange().permitAll()
+        )
+        .httpBasic(Customizer.withDefaults())
+        .build();
+}
+PA-05-08-944: Enrutamiento Malicioso por Manipulación de la Cabecera Host en API Gateways
+Severidad: Alta
+Mapeo CWE: CWE-20 (Improper Input Validation)
+Métricas Operacionales: Configurar el resolvedor de rutas de los proxies inversos para evitar que utilicen valores dinámicos y no sanitizados de la cabecera Host para determinar el backend de destino.
+Código Vulnerable (Configuración Nginx Dynamic Routing)
+Nginx
+# MAL: Nginx enruta dinámicamente las solicitudes hacia servidores internos utilizando 
+# de forma directa la cabecera Host proporcionada por el cliente, abriendo paso a ataques SSRF.
+server {
+    listen 80;
+    location /forward {
+        # Vulnerabilidad: Un atacante envía un Host "internal-malicious-server.local"
+        # y el proxy inverso enviará la petición a dicho host interno.
+        proxy_pass http://$http_host/api/v1;
+    }
+}
+Código Optimizado (Configuración Nginx Static Routing)
+Nginx
+# BIEN: Definir de manera estricta y estática los alias de red y bloques "upstream" seguros,
+# absteniéndose de usar variables de cabeceras dinámicas suministradas por el cliente para el direccionamiento.
+upstream payment_backend {
+    server payment-service-internal.prod.svc.cluster.local:8080;
+}
+server {
+    listen 443 ssl;
+    server_name api.mycorp.com;
+    location /forward {
+        # Bloquear cabeceras de host no autorizadas mediante lista blanca
+        if ($http_host !~* ^(api.mycorp.com)$ ) {
+            return 400;
+        }
+        # BIEN: Uso de upstream estático, seguro y aislado de inyecciones del cliente
+        proxy_pass http://payment_backend/api/v1;
+        proxy_set_header Host "payment-service-internal.prod.svc.cluster.local";
+    }
+}
+PA-05-08-945: SSRF a través de Filtros de Enrutamiento Dinámico en API Gateways
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Validar rigurosamente que los endpoints configurados dinámicamente o resueltos mediante variables del cliente no apunten a rangos de IP privadas (RFC 1918) o metadatos de la nube (169.254.169.254).
+Código Vulnerable (Java - Filtro Spring Cloud Gateway Custom)
+Java
+// MAL: El filtro personalizado recibe una URL en los parámetros de la petición 
+// para redirigir una imagen de avatar, sin validar el host destino del recurso.
+import org.springframework.cloud.gateway.filter.GatewayFilter;
+import org.springframework.cloud.gateway.filter.factory.AbstractGatewayFilterFactory;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.stereotype.Component;
+@Component
+public class DynamicRoutingFilterFactory extends AbstractGatewayFilterFactory<DynamicRoutingFilterFactory.Config> {
+    public static class Config {}
+    @Override
+    public GatewayFilter apply(Config config) {
+        return (exchange, chain) -> {
+            ServerHttpRequest request = exchange.getRequest();
+            String targetUrl = request.getQueryParams().getFirst("targetUrl"); 
+            // Vulnerabilidad: Si targetUrl=http://169.254.169.254/latest/meta-data/, 
+            // el gateway exfiltrará credenciales de rol IAM de la instancia cloud.
+            return chain.filter(exchange);
+        };
+    }
+}
+Código Optimizado (Java - Filtro Spring Cloud Gateway Custom)
+Java
+// BIEN: Implementar un validador estricto que analice la URL y detenga la petición 
+// si intenta resolver un host privado, IPs locales (loopback) o la dirección de metadatos de nube.
+import org.springframework.cloud.gateway.filter.GatewayFilter;
+import org.springframework.cloud.gateway.filter.factory.AbstractGatewayFilterFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
+import java.net.URI;
+import java.util.Set;
+@Component
+public class DynamicRoutingFilterFactorySecure extends AbstractGatewayFilterFactory<DynamicRoutingFilterFactorySecure.Config> {
+    // Lista blanca de dominios externos permitidos
+    private static final Set<String> ALLOWED_DOMAINS = Set.of("cdn.mycorp.com", "images.trustedpartner.com");
+    public static class Config {}
+    public DynamicRoutingFilterFactorySecure() {
+        super(Config.class);
+    }
+    @Override
+    public GatewayFilter apply(Config config) {
+        return (exchange, chain) -> {
+            String targetUrl = exchange.getRequest().getQueryParams().getFirst("targetUrl");
+            if (targetUrl == null) {
+                exchange.getResponse().setStatusCode(HttpStatus.BAD_REQUEST);
+                return exchange.getResponse().setComplete();
+            }
+            try {
+                URI uri = new URI(targetUrl);
+                String host = uri.getHost();
+                // Validar contra lista blanca estricta de hosts
+                if (host == null || !ALLOWED_DOMAINS.contains(host)) {
+                    exchange.getResponse().setStatusCode(HttpStatus.FORBIDDEN);
+                    return exchange.getResponse().setComplete();
+                }
+                // Asegurar que solo se utilicen esquemas HTTPS
+                if (!"https".equalsIgnoreCase(uri.getScheme())) {
+                    exchange.getResponse().setStatusCode(HttpStatus.BAD_REQUEST);
+                    return exchange.getResponse().setComplete();
+                }
+            } catch (Exception e) {
+                exchange.getResponse().setStatusCode(HttpStatus.BAD_REQUEST);
+                return exchange.getResponse().setComplete();
+            }
+            return chain.filter(exchange);
+        };
+    }
+}
+PA-05-08-946: DoS en GraphQL Gateways por Falta de Límites en la Complejidad de Consultas (Query Depth)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Limitar la profundidad máxima y la complejidad de las consultas procesadas en el Gateway GraphQL para evitar el agotamiento de CPU y memoria mediante consultas recursivas maliciosas.
+Código Vulnerable (JavaScript - Apollo Server Gateway)
+JavaScript
+// MAL: Configuración estándar de Apollo Server Gateway que no define mecanismos 
+// de análisis de profundidad de las consultas, permitiendo un DoS por consultas anidadas.
+const { ApolloServer } = require('@apollo/server');
+const { startStandaloneServer } = require('@apollo/server/standalone');
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  // Vulnerable: Acepta cualquier nivel de recursión en las queries enviadas por el cliente
+});
+Código Optimizado (JavaScript - Apollo Server Gateway con GraphQL Depth Limit)
+JavaScript
+// BIEN: Utilizar validadores de reglas que limiten de forma proactiva la profundidad 
+// de la estructura de las queries entrantes a un máximo seguro (ej. 4 niveles).
+const { ApolloServer } = require('@apollo/server');
+const depthLimit = require('graphql-depth-limit');
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  validationRules: [
+    // BIEN: Limitar la profundidad de las consultas a un máximo de 4 niveles
+    depthLimit(4)
+  ]
+});
+PA-05-08-947: Inyección de Cabeceras JWT no Verificadas en Comunicaciones Downstream
+Severidad: Crítica
+Mapeo CWE: CWE-347 (Improper Verification of Cryptographic Signature)
+Métricas Operacionales: Asegurar que los microservicios downstream no acepten cabeceras JWT de forma "ciega" sin verificar la firma criptográfica o verificar que la petición proviene de la IP interna/mTLS del Gateway.
+Código Vulnerable (Python - Microservicio Downstream de órdenes)
+Python
+# MAL: El microservicio confía ciegamente en que la cabecera "X-JWT-Payload" fue inyectada 
+# de forma exclusiva por el Gateway, sin verificar la firma del emisor, permitiendo
+# a un atacante que se mueva lateralmente en la red inyectar identidades falsas.
+from flask import Flask, request, jsonify
+import base64
+import json
+app = Flask(__name__)
+@app.route('/orders', methods=['GET'])
+def get_orders():
+    jwt_payload = request.headers.get('X-JWT-Payload')
+    if not jwt_payload:
+        return jsonify({"error": "Unauthorized"}), 401
+    # Vulnerabilidad: Decodificar el JWT sin validar la firma criptográfica
+    decoded_payload = base64.b64decode(jwt_payload)
+    user_info = json.loads(decoded_payload)
+    return jsonify({"user": user_info["username"], "data": "orders_list"})
+Código Optimizado (Python - Microservicio Downstream de órdenes)
+Python
+# BIEN: El microservicio downstream siempre valida rigurosamente la firma criptográfica del JWT 
+# utilizando la clave pública expuesta por el servidor de autorización (JWKS) o un secreto compartido.
+from flask import Flask, request, jsonify
+import jwt
+app = Flask(__name__)
+PUBLIC_KEY = """-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0H7...
+-----END PUBLIC KEY-----"""
+@app.route('/orders', methods=['GET'])
+def get_orders_secure():
+    auth_header = request.headers.get('X-JWT-Payload')
+    if not auth_header:
+        return jsonify({"error": "Missing token"}), 401
+    try:
+        # Validar rigurosamente la firma, tiempo de expiración (exp) y audiencia (aud)
+        claims = jwt.decode(auth_header, PUBLIC_KEY, algorithms=['RS256'], audience="api://orders")
+        return jsonify({"user": claims["username"], "data": "orders_list"})
+    except jwt.ExpiredSignatureError:
+        return jsonify({"error": "Token has expired"}), 401
+    except jwt.InvalidTokenError:
+        return jsonify({"error": "Invalid token payload signature"}), 401
+PA-05-08-948: Rotación de Claves Criptográficas Inexistente en la Entidad Certificadora del Service Mesh
+Severidad: Alta
+Mapeo CWE: CWE-326 (Inadequate Encryption Strength)
+Métricas Operacionales: Configurar la entidad certificadora de Istio (Citadel/CA) para realizar rotación programada y automatizada de los certificados raíz e intermedios para reducir el impacto ante fugas de claves.
+Código Vulnerable (Kubernetes YAML - Certificado de Istio Estático)
+YAML
+# MAL: Crear un secreto manual que almacena las claves de CA de Istio de forma estática 
+# y perpetua en Kubernetes, sin vencimiento automatizado ni mecanismos de rotación activa.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cacerts
+  namespace: istio-system
+type: Opaque
+data:
+  # Claves criptográficas permanentes inyectadas manualmente y válidas por 10 años
+  ca-cert.pem: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t...
+  ca-key.pem: LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0t...
+Código Optimizado (Helm Configuration - Istio con HashiCorp Vault integration)
+YAML
+# BIEN: Integrar el Service Mesh con una CA externa gestionada como HashiCorp Vault 
+# o cert-manager utilizando SPIFFE/SPIRE para renovar y rotar automáticamente los certificados mTLS.
+apiVersion: install.istio.io/v1alpha1
+kind: IstioOperator
+metadata:
+  namespace: istio-system
+  name: istio-secure-ca
+spec:
+  values:
+    global:
+      # Habilitar integración externa de Certificaciones dinámicas
+      caAddress: cert-manager-istio-controller.cert-manager.svc:50051
+      # Forzar la rotación del certificado local de mTLS de forma diaria
+      secretDiscoveryService:
+        enabled: true
+PA-05-08-949: Divulgación de Endpoints Internos por Exposición Accidental de Swagger/OpenAPI en el Gateway
+Severidad: Media
+Mapeo CWE: CWE-200 (Exposure of Sensitive Information to an Unauthorized Actor)
+Métricas Operacionales: Configurar filtros específicos en el API Gateway que impidan el acceso externo a los endpoints de documentación técnica de la API en entornos de producción.
+Código Vulnerable (Spring Cloud Gateway Configuration)
+YAML
+# MAL: Mapear la ruta de Swagger-UI y documentación de OpenAPI del clúster de forma pública 
+# a través del Gateway, revelando la topología de servicios a cualquier usuario externo.
+spring:
+  cloud:
+    gateway:
+      routes:
+        - id: swagger-route
+          uri: lb://orders-service
+          predicates:
+            - Path=/swagger-ui/**, /v3/api-docs/**
+          # Vulnerabilidad: Se permite que usuarios externos mapeen y lean toda la documentación técnica
+Código Optimizado (Spring Cloud Gateway Configuration)
+YAML
+# BIEN: Retirar el mapeo público de las rutas de depuración de Swagger y OpenAPI en producción.
+# Si se requiere acceso, este debe restringirse estrictamente a rangos de IP VPN o mediante mTLS.
+spring:
+  cloud:
+    gateway:
+      routes:
+        - id: secure-swagger-route
+          uri: lb://orders-service
+          predicates:
+            - Path=/swagger-ui/**, /v3/api-docs/**
+            # BIEN: Exigir que la solicitud provenga estrictamente de una dirección de la intranet corporativa
+            - RemoteAddr=10.240.0.0/16
+          filters:
+            # Añadir un control de autenticación robusto mediante Basic Auth o un proveedor OIDC
+            - BasicAuth=internal_admin:SUPER_SECURE_PASSWORD
+PA-05-08-950: Falta de Aislamiento Este-Oeste por Políticas de mTLS Permisivas
+Severidad: Alta
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: Forzar de manera mandatoria el modo de seguridad estricto (STRICT mTLS) en el Service Mesh para impedir que servicios externos no autorizados o atacantes dentro de la red realicen conexiones en claro.
+Código Vulnerable (Istio PeerAuthentication YAML)
+YAML
+# MAL: Permitir mTLS en modo PERMISIVE. Este modo acepta tanto tráfico cifrado 
+# como en texto claro, debilitando el perímetro del Service Mesh frente a movimientos laterales.
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: prod-apps
+spec:
+  mtls:
+    # Vulnerabilidad: Un pod de un namespace sin inyección de proxy (Sidecar) puede interceptar
+    # o enviar mensajes no cifrados a las aplicaciones del namespace 'prod-apps'
+    mode: PERMISIVE
+Código Optimizado (Istio PeerAuthentication YAML)
+YAML
+# BIEN: Forzar de forma incondicional el cifrado y autenticación bidireccional estricta (STRICT) 
+# en la comunicación del clúster de producción para mitigar la intercepción de tráfico.
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: prod-apps
+spec:
+  mtls:
+    # BIEN: El modo STRICT obliga a que toda conexión entre servicios de la malla se cifre mediante TLS
+    mode: STRICT
+PA-05-08-951: Evasión de Rate Limiting Distribuido mediante Suplantación de Cabeceras IP
+Severidad: Alta
+Mapeo CWE: CWE-290 (Authentication Bypass by Spoofing)
+Métricas Operacionales: Configurar el API Gateway para confiar únicamente en la dirección IP obtenida de proxies perimetrales controlados y autenticados (como Cloudflare), rechazando IPs de la cabecera X-Forwarded-For no verificadas.
+Código Vulnerable (Java - Spring Cloud Gateway Rate Limiter Config)
+Java
+// MAL: El resolvedor de claves para el limitador de tasa toma de manera ciega el primer 
+// valor de la cabecera X-Forwarded-For enviada en la solicitud HTTP. Un atacante puede 
+// rotar arbitrariamente este valor para saltarse por completo el límite de peticiones.
+import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import reactor.core.publisher.Mono;
+@Configuration
+public class RateLimiterConfig {
+    @Bean
+    public KeyResolver ipKeyResolver() {
+        return exchange -> Mono.just(
+            // Vulnerabilidad: El atacante puede inyectar "X-Forwarded-For: 1.2.3.4" 
+            // e ir modificándolo secuencialmente para eludir el bloqueo.
+            exchange.getRequest().getHeaders().getFirst("X-Forwarded-For")
+        );
+    }
+}
+Código Optimizado (Java - Spring Cloud Gateway Rate Limiter Config)
+Java
+// BIEN: Obtener el host remoto verificado proporcionado por el socket de red TCP subyacente, 
+// o validar que la cabecera X-Forwarded-For provenga exclusivamente de un conjunto de proxies inversos confiables.
+import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import reactor.core.publisher.Mono;
+import java.net.InetSocketAddress;
+@Configuration
+public class RateLimiterConfigSecure {
+    @Bean
+    public KeyResolver ipKeyResolverSecure() {
+        return exchange -> {
+            InetSocketAddress remoteAddress = exchange.getRequest().getRemoteAddress();
+            if (remoteAddress != null) {
+                // BIEN: Extraer la dirección IP real de la conexión de red (Capa 4)
+                return Mono.just(remoteAddress.getAddress().getHostAddress());
+            }
+            // Alternativa: Si se utiliza un CDN/Proxy confiable, validar que el origen sea seguro 
+            // y extraer la IP validada en una cabecera inmutable inyectada por el CDN (ej. CF-Connecting-IP)
+            String verifiedIp = exchange.getRequest().getHeaders().getFirst("X-Real-IP");
+            if (verifiedIp != null && !verifiedIp.isEmpty()) {
+                return Mono.just(verifiedIp);
+            }
+            return Mono.just("anonymous-client");
+        };
+    }
+}
+PA-05-08-952: Contrabando de Peticiones HTTP (Request Smuggling) entre API Gateway y Backend
+Severidad: Crítica
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Messages)
+Métricas Operacionales: Mitigar el desalineamiento en el procesamiento de cabeceras HTTP (CL.TE / TE.CL) exigiendo el uso de HTTP/2 o forzando la normalización rigurosa de los saltos de línea y longitud de contenido.
+Código Vulnerable (Configuración Nginx Upstream con diferencias de Parser)
+Nginx
+# MAL: No se previene el procesamiento inconsistente de peticiones con ambas cabeceras 
+# Content-Length (CL) y Transfer-Encoding (TE) presentes, lo que permite envenenar el socket de red compartido.
+http {
+    # El proxy inverso no sanitiza adecuadamente las peticiones HTTP/1.1 sospechosas
+    server {
+        listen 80;
+        location / {
+            proxy_pass http://backend_upstream;
+            # No se fuerzan validaciones de HTTP/1.1 estricto ni normalización de cabeceras de tamaño
+        }
+    }
+}
+Código Optimizado (Configuración Nginx Upstream para prevención de Smuggling)
+Nginx
+# BIEN: Habilitar directivas que normalicen las cabeceras HTTP de forma estricta,
+# impidiendo el contrabando de peticiones descartando caracteres no válidos y forzando HTTP/2 en el proxy.
+http {
+    # Descartar cabeceras con nombres no válidos
+    ignore_invalid_headers on;
+    server {
+        # BIEN: Utilizar HTTP/2 de manera nativa para evitar desajustes de delimitación de tramas (frames)
+        listen 443 ssl http2;
+        server_name api.mycorp.com;
+        ssl_certificate /etc/ssl/certs/api.mycorp.com.crt;
+        ssl_certificate_key /etc/ssl/certs/api.mycorp.com.key;
+        location / {
+            # Deshabilitar mantener conexiones vivas si hay discrepancia en el parser (fallback)
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            # Bloquear peticiones duplicadas de Content-Length/Transfer-Encoding en el upstream
+            proxy_pass http://backend_upstream;
+        }
+    }
+}
+PA-05-08-953: Validación de Token OAuth2 Incompleta (Falta de Verificación de Audience y Scope) en el Gateway
+Severidad: Alta
+Mapeo CWE: CWE-287 (Improper Authentication)
+Métricas Operacionales: Garantizar que el API Gateway no solo verifique la validez criptográfica del token, sino que valide de forma activa que el token esté destinado a la API actual (aud) y posea los alcances necesarios (scope).
+Código Vulnerable (Java - Spring Cloud Gateway OIDC Filter)
+Java
+// MAL: El filtro valida únicamente la validez temporal y la firma del token JWT,
+// permitiendo que un token emitido para una aplicación diferente (ej. un portal de soporte)
+// sea utilizado para acceder a recursos altamente confidenciales de facturación.
+import org.springframework.cloud.gateway.filter.GatewayFilter;
+import org.springframework.cloud.gateway.filter.factory.AbstractGatewayFilterFactory;
+import org.springframework.stereotype.Component;
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.interfaces.DecodedJWT;
+@Component
+public class SimpleJwtFilterFactory extends AbstractGatewayFilterFactory<SimpleJwtFilterFactory.Config> {
+    public static class Config {}
+    @Override
+    public GatewayFilter apply(Config config) {
+        return (exchange, chain) -> {
+            String authHeader = exchange.getRequest().getHeaders().getFirst("Authorization");
+            if (authHeader != null && authHeader.startsWith("Bearer ")) {
+                String token = authHeader.substring(7);
+                // Vulnerabilidad: Se decodifica y evalúa la firma pero no se revisan 'aud' (audience) ni 'scope'
+                DecodedJWT jwt = JWT.decode(token);
+                if (jwt.getExpiresAt().before(new java.util.Date())) {
+                    throw new RuntimeException("Expired token");
+                }
+            }
+            return chain.filter(exchange);
+        };
+    }
+}
+Código Optimizado (Java - Spring Cloud Gateway OIDC Filter con Auditoría Completa)
+Java
+// BIEN: Implementar un validador completo que verifique la firma con un emisor de confianza (JWK Provider),
+// valide el emisor (iss), verifique la audiencia (aud) esperada de la API y garantice el scope requerido.
+import org.springframework.cloud.gateway.filter.GatewayFilter;
+import org.springframework.cloud.gateway.filter.factory.AbstractGatewayFilterFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
+import com.auth0.jwt.JWT;
+import com.auth0.jwt.algorithms.Algorithm;
+import com.auth0.jwt.exceptions.JWTVerificationException;
+import com.auth0.jwt.interfaces.JWTVerifier;
+import com.auth0.jwt.interfaces.DecodedJWT;
+import java.security.interfaces.RSAPublicKey;
+@Component
+public class SecureJwtFilterFactory extends AbstractGatewayFilterFactory<SecureJwtFilterFactory.Config> {
+    private final JWTVerifier verifier;
+    public static class Config {}
+    public SecureJwtFilterFactory(RSAPublicKey publicKey) {
+        super(Config.class);
+        // Configurar validador estricto con Audiencia y Emisor esperados
+        Algorithm algorithm = Algorithm.RSA256(publicKey, null);
+        this.verifier = JWT.require(algorithm)
+            .withIssuer("https://identity-provider.mycorp.com")
+            .withAudience("https://api.mycorp.com/v1") // BIEN: Restringe el token al contexto de la API
+            .build();
+    }
+    @Override
+    public GatewayFilter apply(Config config) {
+        return (exchange, chain) -> {
+            String authHeader = exchange.getRequest().getHeaders().getFirst("Authorization");
+            if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+                exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
+                return exchange.getResponse().setComplete();
+            }
+            String token = authHeader.substring(7);
+            try {
+                // Verificar firma, expiración y claims obligatorios
+                DecodedJWT jwt = verifier.verify(token);
+                // Verificar scopes requeridos (ej. scope 'write' para endpoints de modificación)
+                String scopes = jwt.getClaim("scope").asString();
+                if (scopes == null || !scopes.contains("api.write")) {
+                    exchange.getResponse().setStatusCode(HttpStatus.FORBIDDEN);
+                    return exchange.getResponse().setComplete();
+                }
+            } catch (JWTVerificationException exception) {
+                exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
+                return exchange.getResponse().setComplete();
+            }
+            return chain.filter(exchange);
+        };
+    }
+}
+PA-05-08-954: Vulnerabilidad de Redirección Abierta y SSRF en Filtros de Reescritura de URL
+Severidad: Alta
+Mapeo CWE: CWE-601 (URL Redirection to Untrusted Site)
+Métricas Operacionales: Limitar la reescritura dinámica de rutas (URL Rewrite) en el API Gateway a patrones estáticos rígidos, evitando que parámetros capturados del cliente redirijan el tráfico fuera de dominios de confianza.
+Código Vulnerable (Configuración de APISIX Router)
+JSON
+// MAL: El router de APISIX está configurado para tomar un parámetro dinámico de la URI 
+// ("redirect_uri") y realizar una redirección automática sin verificar si pertenece a un dominio legítimo.
+{
+  "uri": "/auth/redirect",
+  "plugins": {
+    "server-rewrite": {
+      "headers": {
+        "Location": "$arg_redirect_uri"
+      },
+      "status_code": 302
+    }
+  }
+}
+// Un atacante enviará /auth/redirect?redirect_uri=http://phishing.site.com robando tokens de sesión.
+Código Optimizado (Configuración de APISIX Router)
+JSON
+// BIEN: Reconfigurar el enrutador para forzar la reescritura hacia una ruta local estricta
+// y validar mediante expresiones regulares las redirecciones permitidas.
+{
+  "uri": "/auth/redirect",
+  "plugins": {
+    "server-rewrite": {
+      "regex_uri": ["^/auth/redirect\\?redirect_uri=https://(app\\.mycorp\\.com/.*)$", "/secure-landing/$1"],
+      "status_code": 302
+    }
+  }
+}
+PA-05-08-955: Exposición de Claves mTLS de Envoy por falta de Aislamiento del Pod (Kubernetes SecurityContext)
+Severidad: Alta
+Mapeo CWE: CWE-552 (Files or Directories Accessible to External Parties)
+Métricas Operacionales: Limitar el acceso al sistema de archivos local de los contenedores mediante políticas estrictas en el securityContext de Kubernetes para proteger los certificados de identidad mTLS efímeros generados en la ruta /etc/certs/.
+Código Vulnerable (Kubernetes Deployment YAML)
+YAML
+# MAL: El contenedor del microservicio se ejecuta como Root (Privilegiado) y comparte 
+# el volumen de certificados del sidecar Envoy, permitiendo que cualquier vulnerabilidad 
+# de lectura arbitraria en la app exponga la llave privada del certificado mTLS.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-app
+spec:
+  template:
+    spec:
+      containers:
+      - name: application
+        image: billing:v1
+        securityContext:
+          # Vulnerabilidad: Ejecución como usuario root permitiendo acceso total al sistema de archivos
+          runAsNonRoot: false
+          privileged: true
+Código Optimizado (Kubernetes Deployment YAML)
+YAML
+# BIEN: Implementar el principio de mínimo privilegio en el contenedor, denegando la escalada 
+# de privilegios y aislando los volúmenes del sistema de archivos mediante permisos de usuario no raíz.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-app
+spec:
+  template:
+    spec:
+      securityContext:
+        # BIEN: Asegurar la ejecución estricta bajo usuario no-root en todo el pod
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 3000
+        fsGroup: 2000
+      containers:
+      - name: application
+        image: billing:v1
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true # BIEN: Impedir la modificación o lectura maliciosa de directorios del sistema
+          capabilities:
+            drop:
+              - ALL
+PA-05-08-956: Configuración Insegura de CORS en el API Gateway permitiendo Credenciales con Comodines
+Severidad: Alta
+Mapeo CWE: CWE-942 (Permissive Cross-Domain Policy with Untrusted Domains)
+Métricas Operacionales: Prohibir la combinación de la directiva Access-Control-Allow-Origin: * junto a Access-Control-Allow-Credentials: true en el API Gateway para prevenir el robo de cookies de autenticación o tokens de sesión por sitios maliciosos de terceros.
+Código Vulnerable (Spring Cloud Gateway CORS configuration)
+YAML
+# MAL: Configuración de CORS sumamente permisiva que expone todas las rutas y acepta 
+# credenciales de sesión desde cualquier sitio web que realice la solicitud.
+spring:
+  cloud:
+    gateway:
+      globalcors:
+        cors-configurations:
+          '[/**]':
+            allowedOrigins: "*" # Vulnerabilidad crítica al combinarse con allowCredentials: true
+            allowedMethods:
+              - GET
+              - POST
+            allowCredentials: true
+Código Optimizado (Spring Cloud Gateway CORS configuration)
+YAML
+# BIEN: Especificar explícitamente los dominios legítimos permitidos de la organización 
+# que pueden realizar peticiones con el estado de credenciales habilitado.
+spring:
+  cloud:
+    gateway:
+      globalcors:
+        cors-configurations:
+          '[/api/v1/**]':
+            # BIEN: Limitar el origen solo a los dominios oficiales seguros
+            allowedOrigins: 
+              - "https://app.mycorp.com"
+              - "https://admin.mycorp.com"
+            allowedMethods:
+              - GET
+              - POST
+              - PUT
+              - DELETE
+            allowCredentials: true
+            maxAge: 3600
+PA-05-08-957: DoS en Envoy Proxy por Deshabilitación de Límites en Conexiones HTTP/2 (Max Concurrent Streams)
+Severidad: Alta
+Mapeo CWE: CWE-770 (Allocation of Resources Without Limits or Throttling)
+Métricas Operacionales: Limitar el número máximo de flujos concurrentes (Concurrent Streams) en las conexiones HTTP/2 que entran al Gateway Envoy para evitar el agotamiento de sockets libres y descriptores de archivos del proxy.
+Código Vulnerable (Envoy Proxy Bootstrap YAML)
+YAML
+# MAL: Configuración de listeners HTTP/2 en Envoy que no establece límites de streams paralelos,
+# abriendo la puerta a ataques DoS donde una sola conexión persistente satura los recursos del clúster.
+static_resources:
+  listeners:
+  - name: ingress_listener
+    address:
+      socket_address: { address: 0.0.0.0, port_value: 10000 }
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          # Vulnerabilidad: Se habilita HTTP/2 pero se omiten las limitaciones de concurrencia
+          http2_protocol_options: {} 
+Código Optimizado (Envoy Proxy Bootstrap YAML)
+YAML
+# BIEN: Configurar de forma estricta los parámetros de protección HTTP/2 para limitar
+# la concurrencia y mitigar ataques de agotamiento de recursos.
+static_resources:
+  listeners:
+  - name: ingress_listener
+    address:
+      socket_address: { address: 0.0.0.0, port_value: 10000 }
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          http2_protocol_options:
+            # BIEN: Limitar el número máximo de flujos concurrentes activos por conexión (estándar seguro: 100)
+            max_concurrent_streams: 100
+            # Establecer el límite de bytes del buffer de conexión para prevenir inundaciones (flood)
+            initial_connection_window_size: 1048576 # 1MB
+PA-05-08-958: Fuga de Tokens de Autenticación Downstream hacia APIs Externas
+Severidad: Alta
+Mapeo CWE: CWE-201 (Insertion of Sensitive Information Into Sentinel Nodes)
+Métricas Operacionales: Asegurar que el API Gateway elimine de manera explícita las cabeceras de autorización internas (ej. Authorization o X-User-Token) cuando una regla de enrutamiento redirige el tráfico hacia una API o servicio de terceros fuera de la organización.
+Código Vulnerable (Spring Cloud Gateway Outbound Routing)
+YAML
+# MAL: El API Gateway recibe la petición de un usuario y redirige el tráfico a un servicio 
+# externo de analíticas, propagando el token de portador (Bearer Token) del usuario a un tercero.
+spring:
+  cloud:
+    gateway:
+      routes:
+        - id: third-party-analytics
+          uri: https://api.external-analytics.com/v1
+          predicates:
+            - Path=/analytics/**
+          # Vulnerabilidad: El token de sesión de la cabecera "Authorization" viaja intacto hacia la API externa
+Código Optimizado (Spring Cloud Gateway Outbound Routing)
+YAML
+# BIEN: Aplicar filtros de sanitización que eliminen de manera explícita las cabeceras sensibles 
+# antes de reenviar el tráfico al exterior, reemplazándolas si es necesario con un token de aplicación estático.
+spring:
+  cloud:
+    gateway:
+      routes:
+        - id: third-party-analytics-secure
+          uri: https://api.external-analytics.com/v1
+          predicates:
+            - Path=/analytics/**
+          filters:
+            # BIEN: Remover la cabecera de autenticación del usuario para proteger su privacidad y tokens de sesión
+            - RemoveRequestHeader=Authorization
+            - RemoveRequestHeader=Cookie
+            - RemoveRequestHeader=X-User-Id
+PA-05-08-959: Divulgación de Arquitectura Interna mediante Cabeceras de Depuración del Proxy (Envoy)
+Severidad: Media
+Mapeo CWE: CWE-200 (Exposure of Sensitive Information to an Unauthorized Actor)
+Métricas Operacionales: Desactivar o sanitizar las cabeceras de metadatos internos añadidas por los proxies del Service Mesh (ej. X-Envoy-Upstream-Service-Time o X-Powered-By), que revelan el nombre del clúster, tiempos de respuesta internos y microservicios implicados en el procesamiento de la llamada.
+Código Vulnerable (Nginx Gateway Config)
+Nginx
+# MAL: Nginx permite la propagación de cabeceras añadidas por los servicios internos,
+# exponiendo datos como la tecnología y el sistema operativo de las bases de datos o apps.
+http {
+    # No se modifican ni se filtran las cabeceras informativas de las respuestas
+    server {
+        listen 80;
+        location / {
+            proxy_pass http://backend_upstream;
+        }
+    }
+}
+Código Optimizado (Nginx Gateway Config)
+Nginx
+# BIEN: Configurar el proxy perimetral para eliminar de forma proactiva todas las cabeceras 
+# que divulguen detalles técnicos internos antes de devolver la respuesta al cliente.
+http {
+    # Desactivar la cabecera predeterminada de firma de Nginx
+    server_tokens off;
+    server {
+        listen 443 ssl;
+        server_name api.mycorp.com;
+        location / {
+            proxy_pass http://backend_upstream;
+            # BIEN: Eliminar cabeceras de metadatos y depuración que revelan la arquitectura interna
+            proxy_hide_header X-Powered-By;
+            proxy_hide_header X-AspNet-Version;
+            proxy_hide_header X-Envoy-Upstream-Service-Time;
+            proxy_hide_header X-Envoy-Decorator-Operation;
+            proxy_hide_header Server; # Ocultar detalles del servidor web del backend
+        }
+    }
+}
+PA-05-08-960: Secuestro de Subdominio (Subdomain Takeover) por CNAMEs Huérfanos de Balanceadores de Carga
+Severidad: Alta
+Mapeo CWE: CWE-15 (External Control of System or Configuration Setting)
+Métricas Operacionales: Garantizar que los registros DNS del API Gateway e infraestructura perimetral se eliminen o actualicen inmediatamente tras la baja o destrucción de un recurso de nube (como un Application Load Balancer en AWS) para evitar que un atacante registre el subdominio huérfano.
+Código Vulnerable (Terraform - Eliminación Parcial de Recursos de AWS Route53)
+Terraform
+# MAL: Se crea de manera desacoplada la definición de un balanceador de carga público 
+# y su correspondiente registro CNAME en Route53, pero si el balanceador es destruido 
+# o recreado manualmente, el registro DNS sigue apuntando a un nombre canónico libre para ser reclamado.
+resource "aws_route53_record" "api_dns" {
+  zone_id = "Z3M3L1A2B3C4D5"
+  name    = "api.mycorp.com"
+  type    = "CNAME"
+  ttl     = "300"
+  # Vulnerabilidad: Un puntero estático a un balanceador temporal de AWS que, tras ser liberado,
+  # puede ser recreado por otra cuenta de AWS y suplantar el tráfico de api.mycorp.com.
+  records = ["my-load-balancer-123456789.us-east-1.elb.amazonaws.com"]
+}
+Código Optimizado (Terraform - Vinculación de Alias Segura y Automatizada)
+Terraform
+# BIEN: Utilizar registros de tipo "Alias" nativos de AWS Route53 en lugar de CNAMEs estándar.
+# El tipo Alias se encuentra vinculado criptográficamente y de manera directa a la vida útil 
+# del recurso enlazado, previniendo secuestros de subdominios.
+resource "aws_lb" "api_alb" {
+  name               = "api-secure-alb"
+  internal           = false
+  load_balancer_type = "application"
+  subnets            = ["subnet-12345", "subnet-67890"]
+}
+resource "aws_route53_record" "api_dns_secure" {
+  zone_id = "Z3M3L1A2B3C4D5"
+  name    = "api.mycorp.com"
+  type    = "A" # Se mapea como alias de dirección IPv4 directamente
+  alias {
+    # BIEN: El registro de tipo Alias vincula el DNS directamente al ciclo de vida del ALB
+    name                   = aws_lb.api_alb.dns_name
+    zone_id                = aws_lb.api_alb.zone_id
+    evaluate_target_health = true
+  }
+}

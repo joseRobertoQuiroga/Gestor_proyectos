@@ -1,0 +1,263 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 6: VALIDACIÓN DE DATOS, SANITIZACIÓN Y MANEJO DE ENTRADAS DE USUARIO
+Subdominio 6.7: Manipulación de Archivos Insegura, Carga de Archivos (File Upload) y Path Traversal (Puntos 1121 a 1140)
+Contexto y Detalle Técnico General del Subdominio
+La gestión insegura de archivos es uno de los vectores de ataque más críticos en aplicaciones web. Permite a un atacante ejecutar código malicioso mediante la subida de "web shells", sobreescribir archivos críticos del sistema operativo, exponer datos confidenciales a través de vulnerabilidades de Path Traversal (o Directory Traversal) o realizar ataques de denegación de servicio (DoS) mediante la carga de archivos masivos. La gobernanza técnica exige que el almacenamiento de archivos sea externalizado a servicios de almacenamiento de objetos (tipo S3), que el nombre del archivo no dependa de la entrada del usuario, y que los tipos MIME y contenido sean validados mediante análisis de firma real (magic bytes) y no solo por la extensión del archivo.
+PA-06-07-1121: Validación insuficiente de extensiones de archivos
+Severidad: Crítica
+Mapeo CWE: CWE-434 (Unrestricted Upload of File with Dangerous Type)
+Métricas Operacionales: 100% de rechazo de archivos ejecutables (PHP, JSP, ASP, EXE, SH, JS) mediante lista blanca estricta.
+Código Vulnerable (PHP)
+PHP
+// MAL: Validación basada únicamente en la extensión, fácil de evadir (ej: imagen.php.jpg)
+$ext = pathinfo($_FILES['file']['name'], PATHINFO_EXTENSION);
+if ($ext !== 'jpg') { die("Solo imágenes"); }
+move_uploaded_file($_FILES['file']['tmp_name'], "/var/www/uploads/" . $_FILES['file']['name']);
+Código Optimizado (PHP)
+PHP
+// BIEN: Validación de lista blanca y renombrado obligatorio del archivo para prevenir ejecución.
+$allowed = ['jpg', 'png', 'jpeg'];
+$ext = strtolower(pathinfo($_FILES['file']['name'], PATHINFO_EXTENSION));
+if (!in_array($ext, $allowed)) throw new Exception("Extensión no permitida.");
+// Generar nombre aleatorio y guardar fuera del raíz web (o en S3)
+$safeName = bin2hex(random_bytes(16)) . '.' . $ext;
+move_uploaded_file($_FILES['file']['tmp_name'], "/storage/uploads/" . $safeName);
+PA-06-07-1122: Vulnerabilidad de Path Traversal en descargas
+Severidad: Crítica
+Mapeo CWE: CWE-22 (Improper Limitation of a Pathname to a Restricted Directory)
+Métricas Operacionales: Bloqueo total de caracteres de control de directorio (.., /, \) en nombres de archivos solicitados.
+Código Vulnerable (Node.js)
+JavaScript
+// MAL: El parámetro 'file' permite navegar por el sistema de archivos (ej: ../../etc/passwd)
+app.get('/download', (req, res) => {
+  const filePath = path.join(__dirname, 'uploads', req.query.file);
+  res.sendFile(filePath);
+});
+Código Optimizado (Node.js)
+JavaScript
+// BIEN: Validar que el archivo resuelto esté contenido estrictamente dentro del directorio base.
+app.get('/download', (req, res) => {
+  const baseDir = path.resolve(__dirname, 'uploads');
+  const userPath = path.resolve(baseDir, req.query.file);
+  if (!userPath.startsWith(baseDir)) {
+    return res.status(403).send("Acceso denegado: Path Traversal detectado.");
+  }
+  res.sendFile(userPath);
+});
+PA-06-07-1123: Validación de tipo MIME por encabezado "Content-Type"
+Severidad: Alta
+Mapeo CWE: CWE-434
+Métricas Operacionales: Validación obligatoria mediante "Magic Bytes" (análisis del binario) del archivo cargado.
+Código Vulnerable (Python/Flask)
+Python
+# MAL: Confía en el header enviado por el cliente, el cual es trivialmente falsificable.
+file = request.files['file']
+if file.content_type == 'image/jpeg': # Falso: El atacante puede enviar un script con este header
+    file.save('/uploads/' + file.filename)
+Código Optimizado (Python)
+Python
+# BIEN: Utilizar librerías de inspección de tipos (como python-magic) para verificar el encabezado binario.
+import magic
+file_data = request.files['file'].read(2048) # Leer primeros bytes
+mime = magic.from_buffer(file_data, mime=True)
+if mime != 'image/jpeg':
+    raise SecurityException("Archivo inválido según firma binaria.")
+PA-06-07-1124: Ejecución de Web Shells por almacenamiento en directorio web
+Severidad: Crítica
+Mapeo CWE: CWE-434
+Métricas Operacionales: Asegurar que los directorios de subidas tengan deshabilitada la ejecución de scripts (por configuración de servidor web).
+Configuración Insegura (Apache)
+Apache
+# MAL: Permitir la ejecución de PHP en el directorio de subidas
+<Directory "/var/www/html/uploads">
+  AllowOverride All # Vulnerable: Permite .htaccess que habilite la ejecución
+</Directory>
+Configuración Segura (Apache)
+Apache
+# BIEN: Deshabilitar la ejecución de scripts y el manejo de handlers en el directorio de uploads
+<Directory "/var/www/html/uploads">
+  php_flag engine off
+  RemoveHandler .php .phtml .php3
+  RemoveType .php .phtml .php3
+  php_value engine off
+</Directory>
+PA-06-07-1125: Ataque de Denegación de Servicio (DoS) por carga ilimitada
+Severidad: Alta
+Mapeo CWE: CWE-770 (Allocation of Resources Without Limits)
+Métricas Operacionales: Configuración de límites estrictos de tamaño de archivo (maxFileSize) en nivel de framework y servidor.
+Código Vulnerable (Express.js)
+JavaScript
+// MAL: No se establece límite de carga; un atacante puede enviar un archivo de varios GB
+app.post('/upload', upload.any(), (req, res) => { ... });
+Código Optimizado (Express.js)
+JavaScript
+// BIEN: Limitar tamaño de archivo mediante middleware de multer
+const upload = multer({
+  limits: { fileSize: 5 * 1024 * 1024 } // Límite de 5MB
+});
+app.post('/upload', upload.single('file'), (req, res) => { ... });
+PA-06-07-1126: Sobrescritura de archivos críticos por nombres predecibles
+Severidad: Alta
+Mapeo CWE: CWE-22
+Métricas Operacionales: Garantizar la inmutabilidad de los nombres de archivo mediante hashing o generación de UUIDs.
+Código Vulnerable (Java)
+Java
+// MAL: El atacante controla el nombre del archivo; puede sobrescribir configuraciones del sistema
+File file = new File(uploadDir, userProvidedFileName);
+file.transferTo(dest);
+Código Optimizado (Java)
+Java
+// BIEN: Ignorar el nombre del usuario y usar UUID
+String extension = FilenameUtils.getExtension(originalName);
+String secureName = UUID.randomUUID().toString() + "." + extension;
+File dest = new File(uploadDir, secureName);
+PA-06-07-1127: Almacenamiento en /tmp con nombres predecibles (Symlink Attack)
+Severidad: Alta
+Mapeo CWE: CWE-377 (Insecure Temporary File)
+Métricas Operacionales: Prohibición de uso de directorios temporales compartidos del sistema para operaciones de usuario sin prefijos aleatorios.
+Código Vulnerable (C++)
+C++
+// MAL: fopen en /tmp con nombre predecible permite Race Condition mediante enlaces simbólicos
+FILE* fp = fopen("/tmp/app_upload.tmp", "w+");
+Código Optimizado (C++)
+C++
+// BIEN: Utilizar mkstemp para asegurar la creación atómica y única del archivo
+char template_path[] = "/tmp/app_upload_XXXXXX";
+int fd = mkstemp(template_path);
+PA-06-07-1128: Ausencia de escaneo antivirus en archivos cargados
+Severidad: Alta
+Mapeo CWE: CWE-506 (Embedded Malicious Code)
+Métricas Operacionales: Integración obligatoria de escáneres (ej: ClamAV) en el pipeline de procesamiento de subidas.
+Implementación Segura (Pseudo-código)
+JavaScript
+async function processUpload(file) {
+  // BIEN: Escanear buffer o archivo temporal antes de moverlo al almacenamiento persistente
+  const result = await antivirusScanner.scan(file.path);
+  if (result.isInfected) {
+    throw new SecurityException("Malware detectado.");
+  }
+  // Mover a S3 solo después de pasar el escaneo
+}
+PA-06-07-1129: Sobrescritura de archivos de sistema por Path Traversal
+Severidad: Crítica
+Mapeo CWE: CWE-22
+Métricas Operacionales: Validación de rutas mediante basename() o funciones de normalización de path antes de escribir.
+Código Vulnerable (C#)
+C#
+// MAL: El path combinado puede contener '..'
+string path = Path.Combine(rootPath, fileName);
+File.WriteAllBytes(path, data);
+Código Optimizado (C#)
+C#
+// BIEN: Extraer solo el nombre base, ignorando directorios incrustados
+string safeName = Path.GetFileName(fileName);
+string path = Path.Combine(rootPath, safeName);
+File.WriteAllBytes(path, data);
+PA-06-07-1130: Exposición de directorios (Directory Listing)
+Severidad: Media
+Mapeo CWE: CWE-548 (Information Exposure Through Directory Listing)
+Métricas Operacionales: Desactivación de indexación de directorios en todos los servidores de despliegue.
+Configuración Insegura (Nginx)
+Nginx
+# MAL: Nginx listará todos los archivos si no existe un index
+location /uploads/ {
+    autoindex on; # Vulnerable
+}
+Configuración Segura (Nginx)
+Nginx
+location /uploads/ {
+    autoindex off; # BIEN
+}
+PA-06-07-1131: Uso de fs.readFile con inputs no sanificados
+Severidad: Alta
+Mapeo CWE: CWE-22
+Métricas Operacionales: Validación mediante regex de inputs permitidos que no contengan secuencias de escape de directorio.
+Código Vulnerable (Node.js)
+JavaScript
+fs.readFile(userInput, (err, data) => { ... });
+Código Optimizado (Node.js)
+JavaScript
+// BIEN: Filtrar inputs; solo permitir caracteres alfanuméricos y extensiones permitidas
+if (!/^[a-zA-Z0-9]+\.txt$/.test(userInput)) {
+    throw new Error("Input inválido");
+}
+fs.readFile(path.join(baseDir, userInput), ...);
+PA-06-07-1132: Permisos de archivo excesivamente permisivos (777)
+Severidad: Media
+Mapeo CWE: CWE-276 (Incorrect Default File Permissions)
+Métricas Operacionales: Aplicar principio de menor privilegio (644 para archivos, 755 para carpetas).
+Mitigación (Linux/Script)
+Bash
+# BIEN: Corregir permisos tras la creación del archivo
+chmod 644 /var/www/uploads/*.jpg
+chown www-data:www-data /var/www/uploads/
+PA-06-07-1133: Inyección de entidades XML (XXE) vía carga de archivos
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Deshabilitar DTDs y resolución de entidades externas en todos los parsers XML.
+Código Optimizado (Java - DocumentBuilderFactory)
+Java
+DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+// BIEN: Deshabilitar explícitamente el procesamiento de entidades externas
+dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+PA-06-07-1134: Condición de carrera en procesamiento de archivos (TOCTOU)
+Severidad: Alta
+Mapeo CWE: CWE-367 (Time-of-check Time-of-use Race Condition)
+Métricas Operacionales: Uso de operaciones atómicas de sistema de archivos (rename en lugar de copy + delete).
+Código Optimizado (C/C++)
+C
+// BIEN: Usar funciones que operen sobre descriptores de archivos ya abiertos para evitar TOCTOU
+int fd = open(filename, O_CREAT | O_EXCL | O_WRONLY, 0600);
+if (fd < 0) { /* Manejar error */ }
+write(fd, buffer, size);
+close(fd);
+PA-06-07-1135: Inyección de byte nulo (%00) en nombres de archivo
+Severidad: Alta
+Mapeo CWE: CWE-158 (Improper Neutralization of Null Byte)
+Métricas Operacionales: Validar que los nombres de archivos no contengan caracteres de control.
+Código Optimizado (PHP)
+PHP
+// BIEN: Sanitizar el nombre del archivo eliminando bytes nulos
+$filename = str_replace(chr(0), '', $_FILES['file']['name']);
+PA-06-07-1136: Vulnerabilidades en librerías de procesamiento de imágenes
+Severidad: Alta
+Mapeo CWE: CWE-119 (Improper Restriction of Operations within the Bounds of a Memory Buffer)
+Métricas Operacionales: Actualización periódica de librerías dependientes (ImageMagick, GD, etc.) y ejecución en entornos aislados (Sandbox/Container).
+PA-06-07-1137: Fuga de archivos sensibles mediante Path Traversal en GET
+Severidad: Crítica
+Mapeo CWE: CWE-22
+Métricas Operacionales: Implementar una capa de abstracción de almacenamiento (ID del archivo en DB -> Path real) en lugar de exponer rutas directamente.
+PA-06-07-1138: Manipulación de claves en S3/Cloud Storage
+Severidad: Alta
+Mapeo CWE: CWE-22
+Métricas Operacionales: Impedir que el usuario defina prefijos en la clave (ej: user/id/folder/). El código debe prefijar siempre con user_id/ inmutable.
+Código Optimizado (Node.js/AWS SDK)
+JavaScript
+// BIEN: El sistema define la estructura de carpetas, el usuario solo define el nombre del archivo
+const key = `uploads/${userId}/${uuidv4()}_${originalName}`;
+await s3.putObject({ Bucket: 'mi-bucket', Key: key, ... }).promise();
+PA-06-07-1139: Fuga de paths del sistema en mensajes de error
+Severidad: Baja
+Mapeo CWE: CWE-209 (Information Exposure Through an Error Message)
+Métricas Operacionales: Sanitizar los mensajes de error de sistema de archivos antes de enviarlos al cliente.
+Código Optimizado (General)
+JavaScript
+// BIEN: Capturar errores de fs y retornar un mensaje genérico al cliente
+try {
+  await fs.readFile(path);
+} catch (e) {
+  logger.error(e); // Log interno detallado
+  res.status(500).send("Error interno del servidor."); // Respuesta genérica segura
+}
+PA-06-07-1140: Colisiones de nombres y falta de randomización
+Severidad: Media
+Mapeo CWE: CWE-330 (Use of Insufficiently Random Values)
+Métricas Operacionales: Uso de generadores de números aleatorios criptográficamente seguros para la creación de nombres de archivo.
+Código Optimizado (Java)
+Java
+// BIEN: Usar SecureRandom para generar nombres si no se prefiere UUID
+SecureRandom random = new SecureRandom();
+byte[] bytes = new byte[20];
+random.nextBytes(bytes);
+String secureName = Hex.encodeHexString(bytes);

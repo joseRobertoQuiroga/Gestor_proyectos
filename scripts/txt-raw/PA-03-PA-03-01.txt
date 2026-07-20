@@ -1,0 +1,104 @@
+﻿DOMINIO 3: CRIPTOGRAFÍA, PROTOCOLOS DE SEGURIDAD Y PRIVACIDAD DE DATOS (PA-03-01-401 a PA-03-10-600)
+Este dominio audita la robustez criptográfica, la seguridad de las comunicaciones, la gestión de secretos y la protección de la privacidad de la información procesada por la aplicación, mitigando vectores de ataque que explotan debilidades en la confidencialidad, integridad y autenticidad de los datos.
+Subdominio 3.1: Uso de Algoritmos Criptográficos Obsoletos o Vulnerables (PA-03-01-401 a PA-03-01-420)
+Este subdominio aborda las vulnerabilidades asociadas con la implementación de algoritmos de cifrado, funciones hash y esquemas de firma digital que han sido declarados obsoletos o inseguros por la comunidad criptográfica internacional (como NIST, OWASP).
+PA-03-01-401: Empleo de Cifrado Simétrico Débil por Bloques (DES / 3DES)
+Descripción: Uso persistente de DES (Data Encryption Standard) o su variante Triple DES (3DES) para cifrar datos en reposo o tránsito.
+Mecanismo de Fallo: DES utiliza una longitud de clave de 56 bits, vulnerable a ataques de fuerza bruta en cuestión de horas con hardware comercial. 3DES, aunque amplía el tamaño de la clave, utiliza bloques pequeños de 64 bits, exponiendo al sistema a colisiones de bloques y ataques de recuperación de texto plano (como el ataque Sweet32).
+Patrón de Detección: El análisis estático de código identifica instancias de inicialización criptográfica con transformaciones del tipo Cipher.getInstance("DES") o Cipher.getInstance("DESede").
+Mitigación: Reemplazar de forma integral por el algoritmo AES (Advanced Encryption Standard) con longitudes de clave seguras (mínimo AES-128, recomendado AES-256).
+PA-03-01-402: Uso de Funciones Hash Colisionables en Integridad de Datos (MD5)
+Descripción: Uso del algoritmo de hashing MD5 para verificar la integridad de archivos corporativos o transacciones críticas de negocio.
+Mecanismo de Fallo: MD5 no es resistente a colisiones; es computacionalmente viable generar dos conjuntos de datos completamente diferentes (p. ej., un archivo ejecutable malicioso y un documento legítimo) que produzcan exactamente el mismo hash de salida MD5, anulando cualquier garantía de integridad.
+Patrón de Detección: Firma digital o verificadores de integridad locales que invocan de manera explícita el algoritmo "MD5" a través de constructores o APIs de digestión de mensajes.
+Mitigación: Migrar el proceso de validación hacia funciones de hashing seguras de la familia SHA-2 (mínimo SHA-256) o SHA-3.
+PA-03-01-403: Cifrado por Flujo Inseguro mediante Algoritmo RC4
+Descripción: Implementación del cifrado de flujo RC4 en canales de comunicación propietarios o cifrado interno de payloads.
+Mecanismo de Fallo: RC4 sufre de sesgos estadísticos graves en los primeros bytes de su flujo de claves (keystream), permitiendo a un atacante pasivo interceptar múltiples payloads cifrados y reconstruir el texto plano original sin conocer la clave secreta.
+Patrón de Detección: Declaración de suites de cifrado que utilizan RC4 o llamadas explícitas a constructores del tipo Cipher.getInstance("RC4") en servicios heredados.
+Mitigación: Prohibir el uso de RC4 y adoptar algoritmos de cifrado simétrico modernos y robustos con modos de operación autenticados (como AES-GCM o ChaCha20-Poly1305).
+PA-03-01-404: Uso de Algoritmos Criptográficos Propietarios (Custom Cryptography)
+Descripción: Diseño e implementación de algoritmos de cifrado, ofuscación o hashing propios desarrollados internamente por el equipo de ingeniería.
+Mecanismo de Fallo: La seguridad por oscurantismo no es efectiva en criptografía. Los esquemas propietarios carecen del escrutinio matemático e independiente de la comunidad experta internacional, lo que invariablemente introduce vulnerabilidades graves de diseño que permiten el descifrado trivial del tráfico.
+Patrón de Detección: Código fuente que implementa operaciones bit a bit personalizadas (XORs consecutivos, rotaciones dinámicas de bits) para ocultar información sensible antes de transmitirla o guardarla.
+Mitigación: Eliminar todos los algoritmos "caseros" y adoptar de forma rigurosa estándares e implementaciones validadas de la biblioteca criptográfica nativa del lenguaje.
+PA-03-01-405: Vulnerabilidad por Uso del Modo de Operación Electrónico de Libro de Códigos (AES-ECB)
+Descripción: Configuración del algoritmo de cifrado AES utilizando el modo de operación inseguro ECB (Electronic Codebook).
+Mecanismo de Fallo: ECB cifra bloques idénticos de texto plano en bloques idénticos de texto cifrado utilizando la misma clave. Esto no oculta los patrones repetitivos de los datos subyacentes, lo que permite a un atacante deducir la estructura de la información original (p. ej., mapas de bits o estructuras JSON predecibles) sin necesidad de romper la clave de cifrado.
+Patrón de Detección: Uso de la cadena de inicialización de cifrado "AES/ECB/PKCS5Padding" en las clases encargadas de procesar la seguridad de la información.
+Mitigación: Configurar el algoritmo para usar modos de cifrado autenticados que aseguren confidencialidad e integridad (como AES-GCM o AES-CBC combinado de manera estricta con un vector de inicialización seguro).
+PA-03-01-406: Debilidad del Algoritmo SHA-1 en Firmas Digitales
+Descripción: Uso continuado del algoritmo de dispersión SHA-1 para la generación y validación de firmas criptográficas.
+Mecanismo de Fallo: Al igual que MD5, SHA-1 ya no ofrece resistencia robusta a colisiones debido a avances computacionales que permiten forzar duplicaciones de hashes de firma con presupuestos moderados, destruyendo el principio de no repudio.
+Patrón de Detección: Firmas XML, tokens personalizados o validadores de certificados que configuran explícitamente el algoritmo de digestión de firma como SHA1withRSA.
+Mitigación: Actualizar los sistemas de firma digital para que utilicen, como mínimo, la familia de funciones SHA-2 (p. ej., SHA256withRSA o esquemas de firma elíptica ECDSA).
+PA-03-01-407: Uso de Rellenos Criptográficos Vulnerables a Ataques de Oráculo (PKCS#1 v1.5 / PKCS#5)
+Descripción: Configuración del relleno (padding) de bloques utilizando esquemas antiguos en algoritmos de cifrado asimétrico o simétrico.
+Mecanismo de Fallo: El esquema PKCS#1 v1.5 para RSA es vulnerable a ataques de tipo oráculo de relleno (como el ataque Bleichenbacher), donde un atacante puede deducir el texto plano enviando payloads con variaciones de relleno estructuradas y observando las respuestas de error detalladas del servidor.
+Patrón de Detección: Implementación de cifrado RSA que utiliza la transformación por defecto o explícita de relleno "RSA/ECB/PKCS1Padding".
+Mitigación: Adoptar esquemas de relleno modernos y validados contra ataques de oráculo, como OAEP para cifrado asimétrico (p. ej., "RSA/ECB/OAEPWithSHA-256AndMGF1Padding") y esquemas de cifrado autenticado que no requieran relleno para el cifrado simétrico (como el modo GCM).
+PA-03-01-408: Longitudes de Clave Insuficientes en Cifrado Simétrico (AES-64 / 3DES de 2 llaves)
+Descripción: Configuración de claves simétricas con una longitud real inferior a los estándares mínimos de seguridad aceptados de 128 bits.
+Mecanismo de Fallo: El uso de claves simétricas cortas (p. ej., 64 o 112 bits efectivos) permite a atacantes con acceso a clústeres de cómputo en la nube realizar búsquedas exhaustivas por fuerza bruta de la clave de cifrado en plazos de tiempo económicamente factibles.
+Patrón de Detección: Inicialización de claves simétricas donde el tamaño del array de bytes asignado a la clave es inferior a 16 bytes (128 bits).
+Mitigación: Asegurar y validar que toda clave simétrica generada en la aplicación tenga una longitud mínima de 128 bits (o idealmente 256 bits).
+PA-03-01-409: Longitudes de Clave Insuficientes en Cifrado Asimétrico (RSA < 2048 bits)
+Descripción: Generación o aceptación de claves RSA públicas y privadas con longitudes de módulo inseguras, típicamente de 1024 bits o menores.
+Mecanismo de Fallo: Claves RSA de 1024 bits o inferiores son susceptibles de factorización matemática por parte de adversarios con recursos informáticos masivos, permitiendo reconstruir la clave privada a partir de la pública.
+Patrón de Detección: Inicializadores de generadores de pares de claves (KeyPairGenerator) configurados con tamaños explícitos del tipo generator.initialize(1024).
+Mitigación: Configurar el generador para emitir claves asimétricas RSA con una longitud mínima estricta de 2048 bits (recomendado de 3072 o 4096 bits), o migrar a criptografía de curvas elípticas (ECC) con longitudes mínimas de 256 bits.
+PA-03-01-410: Curvas Elípticas Débiles o Inseguras (ECC Curves < 224 bits o Curvas No Estándar)
+Descripción: Uso de curvas elípticas con longitudes de clave inadecuadas o parámetros matemáticos no estandarizados ni validados por el NIST u organizaciones homólogas.
+Mecanismo de Fallo: Curvas de baja longitud (como curvas de 160 bits) no ofrecen suficiente resistencia criptográfica frente a ataques modernos. De manera similar, curvas personalizadas o no estándar pueden contener vulnerabilidades matemáticas sutiles que debilitan críticamente el cifrado.
+Patrón de Detección: Claves elípticas generadas sobre especificaciones de baja resistencia o parámetros de curva arbitrarios sin validación rigurosa.
+Mitigación: Forzar el uso exclusivo de curvas de alta seguridad ampliamente validadas (p. ej., secp256r1, secp384r1 o Curve25519).
+PA-03-01-411: Uso de Parámetros de Intercambio Diffie-Hellman Cortos (< 2048 bits)
+Descripción: Negociación o configuración de grupos DH con un tamaño de módulo de primos débil en el intercambio de claves de red.
+Mecanismo de Fallo: Si los primos Diffie-Hellman utilizados para acordar la clave compartida son menores a 2048 bits (típicamente 1024 bits), se exponen a ataques de precomputación y descifrado pasivo (como el ataque Logjam).
+Patrón de Detección: Negociaciones TLS o de túneles SSH que aceptan el uso de grupos Diffie-Hellman débiles de 1024 bits en la fase de apretón de manos.
+Mitigación: Configurar el servidor y el cliente para exigir de forma estricta grupos DH efímeros (DHE) con módulos mínimos de 2048 bits (o pasar a esquemas ECDHE).
+PA-03-01-412: Uso de Algoritmos Criptográficos sin Resistencia Post-Cuántica en Datos de Larga Duración
+Descripción: Cifrado de datos altamente sensibles que requieren confidencialidad de muy largo plazo (varias décadas) utilizando algoritmos asimétricos convencionales vulnerables a futuros sistemas cuánticos.
+Mecanismo de Fallo: Algoritmos como RSA, DSA y curvas elípticas tradicionales serán completamente rotos por ordenadores cuánticos de gran escala utilizando el algoritmo de Shor. Los datos capturados hoy por actores hostiles podrían ser descifrados en el futuro utilizando esta tecnología ("Store Now, Decrypt Later").
+Patrón de Detección: Ausencia de arquitecturas híbridas o de algoritmos con resistencia post-cuántica en canales de firma y empaquetamiento de datos de alta confidencialidad y retención prolongada.
+Mitigación: Empezar a evaluar e integrar algoritmos post-cuánticos estandarizados por el NIST (como Kyber/ML-KEM para encapsulamiento de claves y Dilithium/ML-DSA para firmas digitales) en capas de seguridad críticas.
+PA-03-01-413: Uso del Algoritmo DSA para Firmas Criptográficas
+Descripción: Empleo del algoritmo de firma digital DSA (Digital Signature Algorithm) convencional.
+Mecanismo de Fallo: El estándar DSA original tiene severas limitaciones de tamaño y es altamente vulnerable a ataques si el nonce o número aleatorio utilizado en cada firma no es perfectamente aleatorio y único. Una mínima fuga de información del nonce permite calcular instantáneamente la clave privada.
+Patrón de Detección: Instancias de inicialización de firma criptográfica configuradas con el algoritmo heredado "SHA1withDSA".
+Mitigación: Migrar hacia alternativas de firma basadas en criptografía elíptica como Ed25519 (EdDSA) o esquemas RSA-PSS robustos.
+PA-03-01-414: Modos de Operación Simétricos No Autenticados (Modo CBC sin MAC)
+Descripción: Cifrado de datos sensibles en almacenamiento o bases de datos utilizando el modo CBC (Cipher Block Chaining) sin verificar la integridad del texto cifrado resultante mediante un código de autenticación de mensajes (como HMAC).
+Mecanismo de Fallo: El cifrado por sí mismo en modo CBC garantiza confidencialidad, pero no integridad ni autenticidad. Los atacantes con capacidad de modificar el texto cifrado pueden realizar ataques de oráculo de relleno o alterar bits específicos del texto plano descifrado de manera predecible (bit-flipping attacks).
+Patrón de Detección: Uso de "AES/CBC/PKCS5Padding" en el código de cifrado sin una posterior firma criptográfica de los datos encriptados.
+Mitigación: Utilizar modos de cifrado que integren autenticación de origen de manera nativa (AEAD), tales como AES-GCM.
+PA-03-01-415: Uso de la Función Hash SHA-0
+Descripción: Empleo de la versión original del estándar SHA (SHA-0) en validaciones de datos heredados.
+Mecanismo de Fallo: SHA-0 fue retirada por el NIST poco después de su publicación inicial debido a fallas estructurales graves que facilitaban enormemente el hallazgo de colisiones.
+Patrón de Detección: Configuración del proveedor de criptografía forzando firmas u hashes lógicos basados en el obsoleto estándar "SHA-0".
+Mitigación: Reemplazar por funciones hash de la familia SHA-2 o SHA-3 de forma inmediata.
+PA-03-01-416: Uso del Cifrado RC2
+Descripción: Empleo del cifrado por bloques antiguo RC2 para proteger datos de la aplicación.
+Mecanismo de Fallo: RC2 utiliza claves de tamaño pequeño o variable que son susceptibles a ataques de criptoanálisis diferencial con recursos de computación sumamente reducidos hoy en día.
+Patrón de Detección: Llamadas de inicialización del tipo Cipher.getInstance("RC2") o uso de librerías criptográficas de legado.
+Mitigación: Adoptar el cifrado por bloques estándar AES con claves seguras.
+PA-03-01-417: Uso de la Función de Derivación de Clave PBKDF1
+Descripción: Uso de la versión original de la función de derivación de claves basada en contraseñas (PBKDF1).
+Mecanismo de Fallo: PBKDF1 limita drásticamente la longitud máxima de la clave de salida derivada (a un máximo de 160 bits) e impone restricciones estructurales que la hacen vulnerable a colisiones rápidas.
+Patrón de Detección: Configuración de generadores de derivación que especifican de forma explícita el estándar antiguo "PBKDF1".
+Mitigación: Migrar a esquemas de derivación más modernos y parametrizables frente a ataques con GPU/ASIC, tales como PBKDF2, bcrypt, scrypt o, idealmente, Argon2id.
+PA-03-01-418: Uso de Blowfish con Bloques de 64 bits
+Descripción: Empleo de Blowfish para operaciones de cifrado de almacenamiento local de la aplicación.
+Mecanismo de Fallo: Blowfish utiliza un tamaño de bloque físico de 64 bits. Al igual que con 3DES, la manipulación de grandes volúmenes de información en modo CBC o similares bajo este algoritmo facilita enormemente los ataques de colisión de bloques.
+Patrón de Detección: Inicialización del algoritmo de cifrado pasándole como argumento "Blowfish".
+Mitigación: Adoptar de forma sistemática Twofish (sucesor de Blowfish de bloques de 128 bits) o preferiblemente AES-256.
+PA-03-01-419: Uso de Algoritmos de Codificación para Cifrar (Base64 / ROT13 como Cifrado)
+Descripción: Tratamiento erróneo de esquemas de codificación de caracteres o transformación de formato como si fuesen mecanismos legítimos de cifrado de confidencialidad.
+Mecanismo de Fallo: Métodos de codificación como Base64, ROT13 o codificaciones hexadecimales no implementan claves secretas ni proveen seguridad matemática. Cualquier atacante puede revertir de forma inmediata estas codificaciones y recuperar la información original en texto plano.
+Patrón de Detección: Variables lógicas que contienen datos "cifrados" pero que son procesadas simplemente llamando a funciones del tipo Base64.getDecoder().decode(payload).
+Mitigación: Limitar el uso de codificaciones únicamente a la serialización o transmisión de datos, y aplicar cifrado real con algoritmos seguros como AES para asegurar la confidencialidad de la información privada.
+PA-03-01-420: Uso del Proveedor Criptográfico por Defecto de Sun sin Control de Implementación (Non-FIPS Compliance)
+Descripción: Dependencia ciega del proveedor de servicios criptográficos por defecto de la máquina virtual o del sistema operativo en entornos regulados de alta seguridad sin validación estricta de implementaciones con certificación FIPS.
+Mecanismo de Fallo: El proveedor predeterminado puede recurrir a implementaciones criptográficas no validadas o que no respetan las restricciones normativas rígidas impuestas por entes financieros o de gobierno, lo que pone en riesgo el cumplimiento y expone la aplicación a comportamientos criptográficos no auditados en producción.
+Patrón de Detección: Ausencia de una configuración explícita que restrinja o encapsule el uso de proveedores criptográficos seguros y certificados en el arranque de la aplicación de producción.
+Mitigación: Registrar y priorizar un proveedor criptográfico certificado de alta reputación (como Bouncy Castle en su versión validada FIPS o proveedores criptográficos nativos del sistema con certificación FIPS 140-2/140-3).

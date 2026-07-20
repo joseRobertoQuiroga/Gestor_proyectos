@@ -1,0 +1,474 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 1: COMPLEJIDAD ALGORÍTMICA Y ANÁLISIS DE FLUJO DE CONTROL
+Subdominio 1.6: Control de Flujo Asíncrono Defectuoso, Starvation de Hilos/Event-Loop y Desalineación de Microtareas
+Este módulo detalla los puntos de control específicos para auditar la ejecución asíncrona, evitar el bloqueo de bucles de eventos fundamentales y corregir la degradación de rendimiento por la mala gestión de microtareas y callbacks.
+PA-01-06-101: Promesas Huérfanas (Unhandled Promise Rejections) sin Captura de Errores de Red
+Severidad: Alta
+Mapeo CWE: CWE-391 (Unchecked Error Condition)
+Métricas Operacionales: Caída silenciosa de hilos de ejecución o terminación abrupta del proceso del servidor en entornos Node.js estrictos.
+Código Vulnerable (JavaScript)
+JavaScript
+function fetchAnalyticsVulnerable(client) {
+    // Falla crítica: La promesa se dispara en segundo plano sin un bloque .catch() asociado
+    client.getRemoteData().then(data => {
+        processMetrics(data);
+    }); 
+    return { status: "Dispatched" };
+}
+Código Optimized (JavaScript)
+JavaScript
+function fetchAnalyticsOptimized(client) {
+    // Captura explícita de excepciones asíncronas para redirigirlas a la telemetría
+    client.getRemoteData()
+        .then(data => {
+            processMetrics(data);
+        })
+        .catch(err => {
+            logger.error("Failed to execute background analytics lookup", err);
+        });
+    return { status: "Dispatched safely" };
+}
+PA-01-06-102: Bloqueo del Event Loop por Cálculo de Claves Criptográficas Síncronas
+Severidad: Crítica
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Caída instantánea del Throughput global de la API a cero peticiones por segundo durante la ejecución del hash.
+Código Vulnerable (JavaScript / Node.js)
+JavaScript
+const crypto = require('crypto');
+function generateTokenVulnerable(password, salt) {
+    // Operación intensiva en CPU ejecutada de forma síncrona en el Event Loop monohilo
+    return crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
+}
+Código Optimized (JavaScript / Node.js)
+JavaScript
+const crypto = require('crypto');
+const util = require('util');
+const pbkdf2Async = util.promisify(crypto.pbkdf2);
+async function generateTokenOptimized(password, salt) {
+    // Delegación automática del cómputo pesado al pool de hilos de libuv, liberando el Event Loop
+    const derivedKey = await pbkdf2Async(password, salt, 100000, 64, 'sha512');
+    return derivedKey.toString('hex');
+}
+PA-01-06-103: Uso de setInterval sin Control de Desplazamiento Temporal (Drift) ni Cancelación
+Severidad: Media
+Mapeo CWE: CWE-400
+Métricas Operacionales: Superposición incontrolada de ejecuciones asíncronas si la tarea tarda más que el intervalo estipulado, colapsando la memoria.
+Código Vulnerable (TypeScript)
+TypeScript
+function startPollingVulnerable(manager: any) {
+    // Si manager.sync() tarda 15 segundos, se acumularán llamadas concurrentes cada 10 segundos
+    setInterval(async () => {
+        await manager.sync();
+    }, 10000);
+}
+Código Optimized (TypeScript)
+TypeScript
+function startPollingOptimized(manager: any) {
+    async function run() {
+        try {
+            await manager.sync();
+        } finally {
+            // Se programa la siguiente ejecución únicamente al finalizar la anterior (Recursive Timeout)
+            setTimeout(run, 10000);
+        }
+    }
+    setTimeout(run, 10000);
+}
+PA-01-06-104: Starvation del Pool de Hilos (Worker Pool Starvation) por Tareas de I/O de Larga Duración
+Severidad: Alta
+Mapeo CWE: CWE-834 (Excessive Iteration)
+Métricas Operacionales: Encolamiento masivo y timeouts generalizados en tareas internas concurrentes de la plataforma.
+Código Vulnerable (C#)
+C#
+public void ProcessJobsVulnerable(List<string> uris) {
+    foreach (var uri in uris) {
+        // Bloquea un hilo del ThreadPool global esperando una respuesta de red síncrona
+        Task.Run(() => {
+            var client = new System.Net.WebClient();
+            return client.DownloadString(uri);
+        });
+    }
+}
+Código Optimized (C#)
+C#
+using System.Net.Http;
+using System.Threading.Tasks;
+public async Task ProcessJobsOptimized(List<string> uris) {
+    using (var client = new HttpClient()) {
+        foreach (var uri in uris) {
+            // Uso de I/O asíncrona real basada en puertos de completitud (IOCP), sin secuestrar hilos
+            await client.GetStringAsync(uri);
+        }
+    }
+}
+PA-01-06-105: Desalineación de Microtareas Causando Inversión de Prioridades
+Severidad: Media
+Mapeo CWE: CWE-1073 (Non-Standard / Inefficient Control Flow)
+Métricas Operacionales: Retrasos severos en la ejecución de callbacks de temporizadores intermedios y operaciones de red.
+Código Vulnerable (JavaScript)
+JavaScript
+function deferActionVulnerable() {
+    // Almacena la tarea en la cola de microtareas de forma recursiva intermedia
+    process.nextTick(() => {
+        // Starvation de la cola de macrotareas (I/O, timers) al vaciar nextTick de forma prioritaria
+        deferActionVulnerable();
+    });
+}
+Código Optimized (JavaScript)
+JavaScript
+function deferActionOptimized() {
+    // Rompe el bucle de microtareas permitiendo al bucle de eventos procesar I/O antes del siguiente ciclo
+    setImmediate(() => {
+        deferActionOptimized();
+    });
+}
+PA-01-06-106: Patrón Antieficiente de Espera Activa (Busy Waiting) en Hilos Asíncronos
+Severidad: Alta
+Mapeo CWE: CWE-835 (Loop with Unreachable Exit Condition)
+Métricas Operacionales: Consumo innecesario del $100\%$ de CPU de un núcleo físico de ejecución mientras se espera un cambio de estado externo.
+Código Vulnerable (Python)
+Python
+import time
+def wait_for_flag_vulnerable(shared_state):
+    # Consume ciclos de reloj de manera ininterrumpida
+    while not shared_state.is_ready:
+        pass 
+    return shared_state.data
+Código Optimized (Python)
+Python
+import threading
+def wait_for_flag_optimized(shared_state_event: threading.Event, shared_state):
+    # Suspende el hilo de ejecución de forma nativa en el kernel del SO hasta recibir la señal
+    shared_state_event.wait() 
+    return shared_state.data
+PA-01-06-107: Fugas de Memoria en Streams por Omisión de Control de Contrapresión (Backpressure)
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Incremento exponencial del consumo de RAM al leer archivos a velocidades superiores a las que soporta el destino de escritura (ej. sockets lentos).
+Código Vulnerable (JavaScript / Node.js)
+JavaScript
+const fs = require('fs');
+function pipeDataVulnerable(sourcePath, responseSocket) {
+    const reader = fs.createReadStream(sourcePath);
+    // Forzar la lectura continua ignorando si el buffer del socket está saturado
+    reader.on('data', (chunk) => {
+        responseSocket.write(chunk); 
+    });
+}
+Código Optimized (JavaScript / Node.js)
+JavaScript
+const fs = require('fs');
+function pipeDataOptimized(sourcePath, responseSocket) {
+    const reader = fs.createReadStream(sourcePath);
+    // Gestiona automáticamente la contrapresión, pausando el lector si el canal se satura
+    reader.pipe(responseSocket);
+}
+PA-01-06-108: Mezcla Insegura de Callbacks Síncronos y Asíncronos (Liberar a "Zalgo")
+Severidad: Media-Alta
+Mapeo CWE: CWE-1073
+Métricas Operacionales: Comportamientos erráticos no deterministas y errores de temporización en la inicialización de variables de control de la app.
+Código Vulnerable (JavaScript)
+JavaScript
+const cache = new Map();
+function getProfileVulnerable(id, callback) {
+    if (cache.has(id)) {
+        // Ejecución síncrona inmediata si el dato está en caché
+        callback(cache.get(id)); 
+    } else {
+        // Ejecución asíncrona diferida si requiere consulta de red
+        db.fetch(id, res => { cache.set(id, res); callback(res); });
+    }
+}
+Código Optimized (JavaScript)
+JavaScript
+const cache = new Map();
+function getProfileOptimized(id, callback) {
+    if (cache.has(id)) {
+        // Garantiza que el comportamiento sea estrictamente asíncrono en todos los caminos de ejecución
+        queueMicrotask(() => callback(cache.get(id)));
+    } else {
+        db.fetch(id, res => { cache.set(id, res); callback(res); });
+    }
+}
+PA-01-06-109: Cancelación Incomplete de Operaciones de Red mediante Contextos
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Desperdicio de recursos de red y CPU por peticiones que continúan ejecutándose tras el abandono del usuario.
+Código Vulnerable (Go)
+Go
+package main
+import "net/http"
+func FetchExternalAPIVulnerable(w http.ResponseWriter, r *http.Request) {
+    // La petición externa ignora si el cliente original cuelga la llamada (r.Context())
+    resp, _ := http.Get("https://slow-api.com/data")
+    _ = resp.Write(w)
+}
+Código Optimized (Go)
+Go
+package main
+import "net/http"
+func FetchExternalAPIOptimized(w http.ResponseWriter, r *http.Request) {
+    // Vinculación explícita del ciclo de vida de la petición externa al contexto de la conexión del cliente
+    req, _ := http.NewRequestWithContext(r.Context(), "GET", "https://slow-api.com/data", nil)
+    resp, err := http.DefaultClient.Do(req)
+    if err != nil { return } // Aborta de inmediato si el cliente canceló la petición
+    _ = resp.Write(w)
+}
+PA-01-06-110: Ejecución Masiva de Promesas Concurrentes sin Limitadores de Tasa (Throttling)
+Severidad: Crítica
+Mapeo CWE: CWE-770 (Allocation of Resources Without Limits or Throttling)
+Métricas Operacionales: Agotamiento instantáneo de descriptores de sockets del sistema operativo (EMFILE: too many open files).
+Código Vulnerable (TypeScript)
+TypeScript
+async function processAllRequestsVulnerable(urls: string[]) {
+    // Dispara miles de conexiones HTTP en paralelo de manera descontrolada
+    return Promise.all(urls.map(url => fetch(url)));
+}
+Código Optimized (TypeScript)
+TypeScript
+import pLimit from 'p-limit';
+async function processAllRequestsOptimized(urls: string[]) {
+    // Concurrencia máxima acotada estrictamente a un umbral de seguridad operacional (ej: 25)
+    const limit = pLimit(25);
+    const tasks = urls.map(url => limit(() => fetch(url)));
+    return Promise.all(tasks);
+}
+PA-01-06-111: Bloqueo de Canales Asíncronos por Ausencia de Consumidores Activos
+Severidad: Alta
+Mapeo CWE: CWE-833 (Deadlock)
+Métricas Operacionales: Bloqueo permanente de rutinas de fondo encargadas de despachar eventos lógicos de auditoría.
+Código Vulnerable (Go)
+Go
+package main
+func DispatchEventVulnerable(ch chan int) {
+    // Canal sin buffer: Si no hay nadie ejecutando un receptor (<-ch), este hilo se bloquea indefinidamente
+    ch <- 42 
+}
+Código Optimized (Go)
+Go
+package main
+func DispatchEventOptimized(ch chan int) {
+    select {
+    case ch <- 42:
+        // Mensaje enviado con éxito si existía un receptor listo
+    default:
+        // Evita el bloqueo descartando el evento o derivándolo a una cola de contingencia (Drop pattern)
+    }
+}
+PA-01-06-112: Uso Indebido de async void en Métodos C#
+Severidad: Alta
+Mapeo CWE: CWE-391
+Métricas Operacionales: Caída forzada e impredecible del proceso del servidor web al no poder capturar excepciones en hilos desacoplados.
+Código Vulnerable (C#)
+C#
+public class NotificationManagerVulnerable {
+    // Las excepciones lanzadas aquí no pueden ser capturadas por el llamador, rompiendo el runtime
+    public async void SendNotificationVulnerable() {
+        await Task.Delay(1000);
+        throw new InvalidOperationException("Network lost");
+    }
+}
+Código Optimized (C#)
+Fragmento de código
+using System;
+using System.Threading.Tasks;
+public class NotificationManagerOptimized {
+    // Uso obligatorio de Task en lugar de void, lo que permite encapsular y gestionar excepciones
+    public async Task SendNotificationOptimized() {
+        await Task.Delay(1000);
+        throw new InvalidOperationException("Network lost");
+    }
+}
+PA-01-06-113: Fugas de Referencia por Registros de Promesas Globales de Larga Duración
+Severidad: Media
+Mapeo CWE: CWE-401 (Missing Release of Memory after Effective Lifetime)
+Métricas Operacionales: Crecimiento lento y sostenido de la memoria Heap del proceso, invisible en pruebas cortas de rendimiento.
+Código Vulnerable (TypeScript)
+TypeScript
+const globalPromiseRegistry = new Set<Promise<any>>();
+function trackExecutionVulnerable(promise: Promise<any>) {
+    // Guarda la referencia de la promesa de por vida, impidiendo su recolección de basura al finalizar
+    globalPromiseRegistry.add(promise);
+}
+Código Optimized (TypeScript)
+TypeScript
+const globalPromiseRegistryOptimized = new Set<Promise<any>>();
+function trackExecutionOptimized(promise: Promise<any>) {
+    globalPromiseRegistryOptimized.add(promise);
+    // Remoción obligatoria de la referencia una vez resuelta o rechazada la tarea
+    promise.finally(() => {
+        globalPromiseRegistryOptimized.delete(promise);
+    });
+}
+PA-01-06-114: Desincronización de Estados por Interrupción Prematura mediante Generadores
+Severidad: Media-Alta
+Mapeo CWE: CWE-1073
+Métricas Operacionales: Estados de datos intermedios inconsistentes o semibloqueados al abortar un iterador antes de su finalización.
+Código Vulnerable (JavaScript)
+JavaScript
+function* transactionPipelineVulnerable(account) {
+    account.lock();
+    yield "Step 1 Completed";
+    account.commit(); // Si el llamador invoca iterator.return() prematuramente, esta línea jamás se ejecuta
+}
+Código Optimized (JavaScript)
+JavaScript
+function* transactionPipelineOptimized(account) {
+    account.lock();
+    try {
+        yield "Step 1 Completed";
+    } finally {
+        // El bloque finally garantiza la ejecución de la limpieza estructural incluso ante interrupciones externas
+        account.commit(); 
+    }
+}
+PA-01-06-115: Monopolización del Planificador (Scheduler Monopolization) por Bucles Intensivos en CPU
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Congelamiento de corutinas paralelas que comparten el mismo contexto de ejecución física.
+Código Vulnerable (Go)
+Go
+package main
+func HeavyComputationVulnerable() {
+    // En versiones de Go antiguas o configuraciones específicas, un bucle denso sin llamadas a funciones bloquea el hilo
+    for {
+        // Procesamiento matemático continuo sin puntos de cooperatividad
+    }
+}
+Código Optimized (Go)
+Go
+package main
+import "runtime"
+func HeavyComputationOptimized() {
+    for {
+        // Cede voluntariamente el control al planificador de Go para permitir la ejecución de otras Goroutines
+        runtime.Gosched() 
+    }
+}
+PA-01-06-116: Falta de Sincronización en la Re-evaluación de Predicados de Condición en Wait Variables
+Severidad: Alta
+Mapeo CWE: CWE-362 (Concurrent Execution using Shared Resource with Improper Synchronization)
+Métricas Operacionales: Despertares espurios (Spurious Wakeups) que provocan la ejecución de tareas lógicas sin cumplir las precondiciones necesarias.
+Código Vulnerable (C++)
+C++
+#include <mutex>
+#include <condition_variable>
+std::mutex mtx;
+std::condition_variable cv;
+bool ready = false;
+void workerVulnerable() {
+    std::unique_lock<std::mutex> lck(mtx);
+    if (!ready) { 
+        cv.wait(lck); // Falla crítica: Un despertar espurio continuará la ejecución sin re-verificar 'ready'
+    }
+    // Procesar recurso propenso a corrupción
+}
+Código Optimized (C++)
+C++
+#include <mutex>
+#include <condition_variable>
+std::mutex mtx;
+std::condition_variable cv;
+bool ready = false;
+void workerOptimized() {
+    std::unique_lock<std::mutex> lck(mtx);
+    // Uso obligatorio de un bucle while o paso de predicado lambda para forzar la re-evaluación del estado
+    cv.wait(lck, []{ return ready; });
+    // Procesar recurso de forma segura
+}
+PA-01-06-117: Inundación de la Cola de Microtareas de JavaScript mediante Recursión de Promesas
+Severidad: Crítica
+Mapeo CWE: CWE-674 (Uncontrolled Recursion)
+Métricas Operacionales: Bloqueo completo de la interfaz de usuario o caída por falta de memoria RAM al desbordar el motor de microtareas.
+Código Vulnerable (JavaScript)
+JavaScript
+function floodQueueVulnerable() {
+    // Genera microtareas que se encadenan inmediatamente antes de ceder el control al motor gráfico
+    Promise.resolve().then(() => floodQueueVulnerable());
+}
+Código Optimized (JavaScript)
+JavaScript
+function avoidFloodOptimized() {
+    // Diferir la ejecución a la cola de macrotareas, permitiendo ciclos intermedios de renderizado y recolección
+    setTimeout(() => avoidFloodOptimized(), 0);
+}
+PA-01-06-118: Uso de Primitivas Asíncronas No Reentrantes en Controladores de Señales
+Severidad: Alta
+Mapeo CWE: CWE-479 (Signal Handler with Unexpected Behavior)
+Métricas Operacionales: Caídas catastróficas por corrupción de estructuras internas del sistema de asignación de memoria (malloc deadlock).
+Código Vulnerable (C)
+C
+#include <signal.h>
+#include <stdio.h>
+void handle_signal_vulnerable(int sig) {
+    // printf no es una función segura para hilos/señales (async-signal-safe)
+    printf("Signal %d intercepted\n", sig); 
+}
+Código Optimized (C)
+C
+#include <signal.h>
+#include <unistd.h>
+void handle_signal_optimized(int sig) {
+    // Uso estricto de llamadas al sistema directo de bajo nivel permitidas y asíncronas seguras
+    write(STDOUT_FILENO, "Signal intercepted\n", 20);
+}
+PA-01-06-119: Pérdida de Contexto de Trazabilidad Asíncrona en Fronteras de Red
+Severidad: Baja-Media
+Mapeo CWE: CWE-1053
+Métricas Operacionales: Pérdida total de correlación en sistemas distribuidos de observabilidad (APM/OpenTelemetry), imposibilitando la depuración de incidentes en producción.
+Código Vulnerable (TypeScript)
+TypeScript
+import { AsyncLocalStorage } from 'async_hooks';
+const asyncStorage = new AsyncLocalStorage();
+function processTransactionVulnerable() {
+    // Al delegar a un evento externo no controlado o biblioteca Legacy, se pierde el ID de trazabilidad
+    setTimeout(() => {
+        const traceId = asyncStorage.getStore(); // Retorna undefined
+        logger.info(`Processing node step with Trace: ${traceId}`);
+    }, 100);
+}
+Código Optimized (TypeScript)
+TypeScript
+import { AsyncLocalStorage } from 'async_hooks';
+const asyncStorage = new AsyncLocalStorage();
+function processTransactionOptimized() {
+    // Vinculación explícita del contexto actual al callback diferido mediante bind
+    const boundCallback = asyncStorage.bind(() => {
+        const traceId = asyncStorage.getStore();
+        logger.info(`Processing node step with Trace: ${traceId}`);
+    });
+    setTimeout(boundCallback, 100);
+}
+PA-01-06-120: Agotamiento de Recursos por Pooling Asíncrono de Corto Intervalo sin Back-off Exponencial
+Severidad: Alta
+Mapeo CWE: CWE-770
+Métricas Operacionales: Auto-denegación de servicio (Self-Inflicted DoS) sobre las bases de datos transaccionales al reconectar clústeres de microservicios tras una caída.
+Código Vulnerable (Python)
+Python
+import time
+import requests
+def poll_service_vulnerable():
+    while True:
+        try:
+            # Intento de reconexión continuo a intervalos fijos agresivos de 1 segundo
+            resp = requests.get("https://internal-service/health")
+            if resp.status_code == 200: break
+        except requests.RequestException:
+            pass
+        time.sleep(1)
+Código Optimized (Python)
+Python
+import time
+import requests
+def poll_service_optimized():
+    delay = 1
+    max_delay = 60
+    while True:
+        try:
+            resp = requests.get("https://internal-service/health")
+            if resp.status_code == 200: break
+        except requests.RequestException:
+            pass
+        # Incremento exponencial del tiempo de espera acotado con un límite superior de seguridad
+        time.sleep(delay)
+        delay = min(delay * 2, max_delay)

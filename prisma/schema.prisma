@@ -1,0 +1,119 @@
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model Workspace {
+  id        String    @id @default(uuid())
+  name      String
+  createdAt DateTime  @default(now())
+  projects  Project[]
+}
+
+model Project {
+  id              String           @id @default(uuid())
+  name            String
+  path            String
+  state           String           // "Discovered" | "Profiled" | "Reviewed" | "Governed" | "Evolving"
+  workspaceId     String
+  workspace       Workspace        @relation(fields: [workspaceId], references: [id])
+  digitalTwin     DigitalTwin?
+  healthBaselines HealthBaseline[]
+  recommendations Recommendation[]
+  decisions       Decision[]
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+}
+
+model DigitalTwin {
+  id            String   @id @default(uuid())
+  projectId     String   @unique
+  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  purpose       String
+  techStack     String   // JSON string representing detected technologies
+  modules       String   // JSON string representing detected modules/directories
+  fileStructure String   // JSON string representing files detected
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+model HealthBaseline {
+  id                 String   @id @default(uuid())
+  projectId          String
+  project            Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  overallScore       Int      // 0 to 100
+  architectureScore  Int      // 0 to 100
+  documentationScore Int      // 0 to 100
+  testingScore       Int      // 0 to 100
+  securityScore      Int      // 0 to 100
+  cicdScore          Int      // 0 to 100
+  observabilityScore Int      // 0 to 100
+  details            String   // JSON string representing detailed findings per dimension
+  createdAt          DateTime @default(now()) // Immutable timestamped baseline history
+}
+
+model Standard {
+  id              String           @id @default(uuid())
+  code            String           @unique // e.g., "DOC-0002", "TS-0001"
+  name            String
+  description     String
+  category        String           // "Documentation" | "Testing" | "Security" | "CI/CD" | "Observability"
+  checklist       String           // JSON string representing audit checks
+  createdAt       DateTime         @default(now())
+  recommendations Recommendation[]
+}
+
+model Recommendation {
+  id            String   @id @default(uuid())
+  projectId     String
+  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  standardId    String
+  standard      Standard @relation(fields: [standardId], references: [id])
+  status        String   // "Pending" | "Approved" | "Ignored"
+  auditFindings String   // JSON string representing compliance errors/passes
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([projectId, standardId])
+}
+
+model Decision {
+  id           String   @id @default(uuid())
+  projectId    String
+  project      Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  code         String   // e.g. "ADR-001"
+  title        String
+  status       String   // "Proposed" | "Accepted" | "Rejected" | "Superseded"
+  context      String
+  decision     String
+  consequences String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model ActivityLog {
+  id        String   @id @default(uuid())
+  projectId String?
+  action    String   // "PROJECT_ADOPTED", "STANDARD_APPROVED", "ADR_CREATED", "CONTEXT_GENERATED"
+  details   String   // Text description
+  timestamp DateTime @default(now())
+}
+
+model GovernanceRule {
+  id                 String   @id // e.g. "AUDIT-DB-ATOMIC-0001"
+  domainId           Int      // 1 to 12
+  subdomain          String
+  name               String
+  priority           String   // "Indispensable" | "Casual" | "Ocasional"
+  targetLanguage     String   // e.g. "TypeScript,JavaScript" or JSON string
+  targetComponent    String   // "repository" | "controller" | "view" | "config"
+  context            String   // Semantic description for embeddings / hybrid search
+  ruleAstdPattern    String?  // Regex pattern or AST checker identifier
+  mitigationTemplate String   // Code fix snippet or advice template
+  createdAt          DateTime @default(now())
+}
+

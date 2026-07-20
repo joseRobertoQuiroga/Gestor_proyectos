@@ -1,0 +1,13 @@
+{
+  "$schema": "https://opencode.ai/config.schema.json",
+  "mcpServers": {
+    "governance": {
+      "command": "node",
+      "args": ["-r", "ts-node/register", "platform/mcp-server.ts"],
+      "env": {
+        "NODE_ENV": "production",
+        "DATABASE_URL": "file:./prisma/dev.db"
+      }
+    }
+  }
+}

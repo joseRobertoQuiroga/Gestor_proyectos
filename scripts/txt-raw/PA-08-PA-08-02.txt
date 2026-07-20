@@ -1,0 +1,687 @@
+﻿Investigaciones de Gobernanza Técnica — Lote 08: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+Este documento detalla la especificación técnica de auditoría bajo la norma RULE-0001 para el Dominio 8 (Auditoría, Registro y Gestión de Excepciones Operacionales), enfocándose exclusivamente en el Subdominio 8.2: Fuga de Información Sensible y Exposición de Datos No Autorizados en Registros (Sensitive Data Exposure & Leakage in Logs). Abarca los puntos de control PA-08-02-1421 al PA-08-02-1440.
+PA-08-02-1421 (AUDIT-DATA-LEAK-0001) — Registro de Credenciales y Contraseñas en Texto Plano
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+El registro inadvertido de credenciales de usuario (como contraseñas, PINs o respuestas de seguridad) en archivos de log representa una de las vulnerabilidades más severas de exposición de datos. Ocurre comúnmente cuando los controladores de autenticación registran todo el cuerpo de la solicitud (req.body) ante un fallo de login o durante el registro de nuevos usuarios. Si los logs son indexados por un SIEM o visualizados por terceros, las identidades quedan totalmente comprometidas.
+2. Puntos Clave de Verificación (Checklist)
+Verificar que ningún flujo de login o registro de credenciales pase propiedades de contraseñas de forma explícita al logger.
+Asegurar que se filtren activamente campos de tipo password en los middlewares globales de interceptación de peticiones.
+Comprobar que las contraseñas entrantes se descarten del cuerpo del objeto de logging antes de su persistencia.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /\.(info|warn|error|log|debug)\(.*?(password|passwd|contrasena|contraseña|clave).*?\)/i (Detección de variables sospechosas pasadas a funciones de registro).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/api/v1/auth/login', (req, res) => {
+  // MAL: Se registra el objeto req.body completo, incluyendo la contraseña en texto plano
+  logger.info({ body: req.body }, 'Intento de inicio de sesión');
+  const { username, password } = req.body;
+  // ... lógica de autenticación
+  res.status(200).json({ ok: true });
+});
+Código Seguro (TypeScript):
+TypeScript
+app.post('/api/v1/auth/login', (req, res) => {
+  const { username, password } = req.body;
+  // BIEN: Se extraen y registran únicamente atributos no sensibles (ID de usuario o correo)
+  logger.info({ username: String(username || '') }, 'Intento de inicio de sesión');
+  // ... lógica de autenticación de forma segura
+  res.status(200).json({ ok: true });
+});
+PA-08-02-1422 (AUDIT-DATA-LEAK-0002) — Exposición de Tokens de Acceso, API Keys y Secrets
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Los tokens de sesión (JWT), las claves de API de terceros (ej. Stripe, AWS) y las firmas digitales de autenticación son credenciales de carácter efímero o estático de alta criticidad. El volcado de estas variables en canales de log (por ejemplo, al depurar conexiones salientes o almacenar excepciones de llamadas API) otorga a un atacante con acceso de lectura a los logs la capacidad inmediata de suplantar identidades de sistemas o usuarios legítimos.
+2. Puntos Clave de Verificación (Checklist)
+Prohibir el volcado completo de variables de entorno (process.env) en logs operativos.
+Implementar interceptores de red para enmascarar la cabecera Authorization de las peticiones salientes antes de registrarlas en sistemas de auditoría.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /bearer\s+[a-zA-Z0-9_\-\.]+|AIza[yI][-_a-zA-Z0-9]{35}/i (Detección de tokens JWT o API Keys de Google en variables de log).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import axios from 'axios';
+async function fetchExternalData() {
+  const apiKey = process.env.EXTERNAL_SERVICE_KEY;
+  try {
+    const res = await axios.get('https://api.external.com/data', {
+      headers: { 'Authorization': `Bearer ${apiKey}` }
+    });
+    return res.data;
+  } catch (error: any) {
+    // MAL: Se registra el error de Axios que incluye el objeto de configuración con el Token en texto plano
+    logger.error({ error }, 'Fallo al consultar API externa');
+    throw error;
+  }
+}
+Código Seguro (TypeScript):
+TypeScript
+import axios from 'axios';
+async function fetchExternalDataSecure() {
+  const apiKey = process.env.EXTERNAL_SERVICE_KEY;
+  try {
+    const res = await axios.get('https://api.external.com/data', {
+      headers: { 'Authorization': `Bearer ${apiKey}` }
+    });
+    return res.data;
+  } catch (error: any) {
+    // BIEN: Se registra información genérica del error y se omiten los metadatos de configuración sensibles
+    logger.error({
+      message: error.message,
+      status: error.response?.status,
+      url: 'https://api.external.com/data'
+    }, 'Fallo al consultar API externa');
+    throw new Error('External API failure');
+  }
+}
+PA-08-02-1423 (AUDIT-DATA-LEAK-0003) — Almacenamiento de Información de Tarjetas de Pago (PAN, CVV) sin Enmascaramiento
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+El almacenamiento del número primario de cuenta de tarjetas (PAN), la fecha de vencimiento o el código de verificación (CVV) viola flagrantemente el estándar global de seguridad de datos de la industria de tarjetas de pago (PCI-DSS). Si se produce una excepción en la pasarela de pagos o se registra descuidadamente el payload de la transacción, estos datos son impresos en los archivos físicos de trazas. Un atacante con acceso a las rutas físicas podría comprometer los datos financieros de miles de clientes.
+2. Puntos Clave de Verificación (Checklist)
+Garantizar que ningún dato de tarjeta bancaria sea persistido de forma legible en texto plano.
+Utilizar máscaras estrictas de sustitución de caracteres (ej. conservar únicamente los primeros 6 y últimos 4 dígitos del PAN, y ocultar el CVV por completo).
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})/g (Detección preliminar de números de tarjetas de crédito estructurados en flujos de datos).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/api/checkout', (req, res) => {
+  const { cardNumber, expiry, cvv, amount } = req.body;
+  // MAL: Se imprimen los datos íntegros del método de pago directo en las trazas de transacciones
+  logger.info({ cardNumber, cvv, amount }, 'Procesando checkout de cliente');
+  res.status(200).send('Processed');
+});
+Código Seguro (TypeScript):
+TypeScript
+function maskCardNumber(pan: string): string {
+  const cleaned = pan.replace(/\D/g, '');
+  if (cleaned.length < 10) return '************';
+  return `${cleaned.slice(0, 6)}******${cleaned.slice(-4)}`;
+}
+app.post('/api/checkout', (req, res) => {
+  const { cardNumber, expiry, cvv, amount } = req.body;
+  // BIEN: Enmascaramiento de tarjeta y descarte total del código CVV/CVC
+  logger.info({
+    maskedCard: maskCardNumber(String(cardNumber || '')),
+    amount: Number(amount),
+    event: 'TRANSACTION_START'
+  }, 'Procesando checkout de cliente de forma segura');
+  res.status(200).send('Processed');
+});
+PA-08-02-1424 (AUDIT-DATA-LEAK-0004) — Fuga de Datos de Identificación Personal (PII) de Tipo Identificadores Nacionales
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+El registro no controlado de Información de Identificación Personal (PII) como números de seguro social, cédulas de identidad, pasaportes, CURP o RFC expone a la organización a multas regulatorias masivas (como GDPR, CCPA o LGPD). El volcado directo de estos registros de identificación nacional en los canales de logs permite el rastreo ilegal y la explotación del robo de identidad mediante ataques de ingeniería social complejos.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar el uso de funciones de hashing de un solo sentido (e.g. SHA-256 con sal) o tokenizadores autorizados para registrar identificadores de usuario si su persistencia en trazas es indispensable para la trazabilidad operativa.
+Limpiar o suprimir atributos de registro civil y fiscal de los metadatos de las transacciones.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Analizar si las variables tipadas de identificación nacional (ej. curp, dni, ssn) son pasadas directamente a los métodos de Winston/Pino sin funciones correctoras asociadas.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/api/kyc', (req, res) => {
+  const { nationalId, fullName } = req.body;
+  // MAL: Impresión explícita de identificador nacional en texto legible
+  logger.info(`Validando KYC para: ${fullName} con identificador: ${nationalId}`);
+  res.status(200).send('Verified');
+});
+Código Seguro (TypeScript):
+TypeScript
+import crypto from 'crypto';
+function hashPII(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+app.post('/api/kyc', (req, res) => {
+  const { nationalId, fullName } = req.body;
+  // BIEN: Anonimización de la PII sensible usando firmas hash pseudo-anónimas
+  const secureIdHash = hashPII(String(nationalId || ''));
+  logger.info({
+    event: 'KYC_PROCESS',
+    secureIdHash
+  }, 'Procesando KYC del usuario');
+  res.status(200).send('Verified');
+});
+PA-08-02-1425 (AUDIT-DATA-LEAK-0005) — Exposición de Información de Salud Protegida (PHI/HIPAA)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Bajo regulaciones sanitarias y de privacidad como HIPAA o normativas equivalentes europeas, los datos clínicos, recetas, diagnósticos y registros médicos constituyen Información de Salud Protegida (PHI) altamente custodiada. Registrar strings que vinculen identidades con estados clínicos (ej: "Usuario admin@mail.com diagnosticado con enfermedad X") directamente en el archivo /var/log constituye una brecha grave de conformidad de seguridad y de derechos del paciente.
+2. Puntos Clave de Verificación (Checklist)
+Auditar que la salida del log de transacciones clínicas reemplace los diagnósticos de texto plano por identificadores numéricos codificados no inteligibles por terceros (ej. códigos ICD-10).
+Garantizar el desacoplamiento total del perfil de identidad del usuario de su diagnóstico clínico en los logs globales de trazas de las aplicaciones de salud.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar la presencia de variables de tipo diagnóstico médico o datos físicos del paciente concatenados en operaciones de logging.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+interface PatientRecord {
+  patientEmail: string;
+  diagnosisText: string;
+}
+function processConsultation(record: PatientRecord) {
+  // MAL: Se asocian datos confidenciales de salud e identidad del paciente de forma explícita en el log
+  logger.warn(`Consulta procesada para: ${record.patientEmail} - Diagnóstico: ${record.diagnosisText}`);
+}
+Código Seguro (TypeScript):
+TypeScript
+interface PatientRecordSecure {
+  patientId: string; // ID interno anonimizado
+  icd10Code: string; // Código de clasificación médica internacional estandarizado (ej: "U07.1")
+}
+function processConsultationSecure(record: PatientRecordSecure) {
+  // BIEN: Uso de metadatos anonimizados y códigos estándar para auditoría técnica
+  logger.warn({
+    event: 'CONSULTATION_PROCESSED',
+    patientRef: record.patientId,
+    code: record.icd10Code
+  }, 'Consulta médica registrada operativamente');
+}
+PA-08-02-1426 (AUDIT-DATA-LEAK-0006) — Registro Inseguro de Cabeceras HTTP Sensibles (Authorization, Cookie, Set-Cookie)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Los middlewares de registro de solicitudes HTTP (como Morgan o Express custom loggers) que capturan y guardan todas las cabeceras de red (req.headers) exponen accidentalmente credenciales activas. Cabeceras como Authorization (que transporta tokens Bearer), Cookie (con identificadores de sesión de estado de sesión), y Set-Cookie (que define nuevas credenciales de sesión en la respuesta) terminan escritas directamente en los ficheros de auditoría comunes.
+2. Puntos Clave de Verificación (Checklist)
+Configurar de forma explícita listas negras de cabeceras en todos los middlewares de registro de tráfico HTTP.
+Enmascarar o suprimir el contenido de cookie, authorization, x-api-key, proxy-authorization y set-cookie.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar instanciaciones de middlewares de red que exporten el objeto completo req.headers sin filtrado previo.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript / Express Middleware):
+TypeScript
+app.use((req, res, next) => {
+  // MAL: Se registran las cabeceras completas de la petición del cliente sin discriminar campos de seguridad
+  logger.info({ headers: req.headers }, 'Incoming HTTP Request');
+  next();
+});
+Código Seguro (TypeScript / Express Middleware):
+TypeScript
+app.use((req, res, next) => {
+  const safeHeaders = { ...req.headers };
+  const sensitiveHeaders = ['authorization', 'cookie', 'set-cookie', 'x-api-key'];
+  // BIEN: Filtrado activo y enmascaramiento de cabeceras de red críticas
+  sensitiveHeaders.forEach(header => {
+    if (safeHeaders[header]) {
+      safeHeaders[header] = '[REDACTED]';
+    }
+  });
+  logger.info({
+    method: req.method,
+    url: req.url,
+    headers: safeHeaders
+  }, 'Incoming HTTP Request');
+  next();
+});
+PA-08-02-1427 (AUDIT-DATA-LEAK-0007) — Volcado Completo de Objetos de Solicitud (req / request) en Trazas de Error
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Cuando ocurre una excepción interna no controlada, los desarrolladores a menudo registran el objeto completo de la solicitud de red (ej. req en Express) para contar con el máximo contexto de depuración. Sin embargo, este objeto aloja internamente no sólo buffers binarios de red, credenciales crudas y parámetros de sesión en memoria, sino también variables internas del propio engine del servidor. Este volcado masivo satura los logs y expone un abanico desproporcionado de datos confidenciales.
+2. Puntos Clave de Verificación (Checklist)
+Garantizar que los controladores de errores (Error Handlers) solo extraigan propiedades atómicas del objeto req (ej: req.method, req.originalUrl).
+Validar que no se serialicen objetos circulares del runtime del servidor.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar la presencia de llamadas de logger (logger.error(req)) donde el objeto completo req o request sea suministrado de forma directa.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript / Error Handler):
+TypeScript
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  // MAL: Registrar el objeto req completo expone cookies, variables de middleware, internals de Node, etc.
+  logger.error({ req, error: err.message }, 'Unexpected system error');
+  res.status(500).send('Internal Server Error');
+});
+Código Seguro (TypeScript / Error Handler):
+TypeScript
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  // BIEN: Registro estructurado con la extracción exclusiva de atributos no confidenciales
+  logger.error({
+    error: err.message,
+    stack: err.stack,
+    requestDetails: {
+      method: req.method,
+      path: req.originalUrl,
+      ip: req.ip
+    }
+  }, 'Unexpected system error');
+  res.status(500).send('Internal Server Error');
+});
+PA-08-02-1428 (AUDIT-DATA-LEAK-0008) — Exposición de Trazas de Pila (Stack Traces) de Base de Datos con Credenciales de Conexión
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las excepciones lanzadas por clientes de base de datos (como PostgreSQL, MongoDB, Sequelize, o Mongoose) contienen a menudo la cadena de conexión completa de origen (URI) en sus trazas de error cuando falla la resolución o autenticación inicial. Si la aplicación imprime la traza del error de inicialización cruda, las credenciales del administrador de la base de datos (ej. mongodb://admin:SuperSecretPassword123@db.prod...) se escribirán directamente en los logs de error globales.
+2. Puntos Clave de Verificación (Checklist)
+Verificar que los logs de fallos de conexión a bases de datos sean filtrados para remover parámetros que comiencen con patrones URI estándar (mongodb://, postgresql://, mysql://).
+Asegurar que se definan manejadores de excepciones customizados para los clientes de conexión a base de datos.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la ausencia de filtrado en bloques de inicialización y control de errores de base de datos (catch (dbError) { logger.error(dbError) }).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import { MongoClient } from 'mongodb';
+async function connectDatabase() {
+  const uri = process.env.DB_URI || '';
+  try {
+    const client = await MongoClient.connect(uri);
+    return client;
+  } catch (error: any) {
+    // MAL: Si la conexión falla, error.message puede incluir la URI con la contraseña en texto plano
+    logger.error({ err: error }, 'Fallo en la conexión a la base de datos');
+    throw error;
+  }
+}
+Código Seguro (TypeScript):
+TypeScript
+import { MongoClient } from 'mongodb';
+async function connectDatabaseSecure() {
+  const uri = process.env.DB_URI || '';
+  try {
+    const client = await MongoClient.connect(uri);
+    return client;
+  } catch (error: any) {
+    // BIEN: Se previene la fuga de la URI sanitizando el error o registrando un mensaje estático descriptivo
+    const safeErrorMessage = error.message.replace(/mongodb\+srv:\/\/.*@/g, 'mongodb+srv://[REDACTED_CREDENTIALS]@');
+    logger.error({
+      errorMessage: safeErrorMessage,
+      code: error.code
+    }, 'Fallo en la conexión a la base de datos de manera controlada');
+    throw new Error('Database connection failed');
+  }
+}
+PA-08-02-1429 (AUDIT-DATA-LEAK-0009) — Registro de Direcciones IP de Clientes y Datos de Geolocalización sin Anonimización
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las direcciones IP de origen (IPv4/IPv6) y los metadatos de geolocalización física exacta de un cliente se consideran identificadores personales según el marco de la GDPR y directrices asociadas. El almacenamiento de las direcciones IP completas sin un proceso previo de enmascaramiento o anonimización (truncamiento del último octeto para IPv4 o último grupo para IPv6) en logs operativos viola los principios de minimización de datos.
+2. Puntos Clave de Verificación (Checklist)
+Aplicar procesos de enmascaramiento a los logs de red que contengan IPs del cliente (ej. transformar 192.168.1.150 a 192.168.1.0).
+Limitar la precisión de las coordenadas de posicionamiento geográfico a niveles no identificables (ej. truncar decimales de longitud/latitud).
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b/g (Rastreo de IPs no anonimizadas o enmascaradas).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.get('/api/resource', (req, res) => {
+  const clientIp = req.ip;
+  // MAL: Almacena de manera legible e íntegra la dirección IP real del visitante
+  logger.info({ clientIp }, 'Recurso accedido por el usuario');
+  res.send('Done');
+});
+Código Seguro (TypeScript):
+TypeScript
+function anonymizeIP(ip: string): string {
+  if (!ip) return '0.0.0.0';
+  if (ip.includes(':')) {
+    // IPv6: Anonimiza los últimos bloques
+    return ip.split(':').slice(0, 3).join(':') + ':0000:0000:0000:0000:0000';
+  }
+  // IPv4: Enmascara el último octeto
+  const parts = ip.split('.');
+  if (parts.length !== 4) return '0.0.0.0';
+  return `${parts[0]}.${parts[1]}.${parts[2]}.0`;
+}
+app.get('/api/resource', (req, res) => {
+  const clientIp = String(req.ip || '0.0.0.0');
+  const safeIp = anonymizeIP(clientIp);
+  // BIEN: IP anonimizada preservando la capacidad de análisis geográfico amplio
+  logger.info({ clientIp: safeIp }, 'Recurso accedido por el usuario de forma anonimizada');
+  res.send('Done');
+});
+PA-08-02-1430 (AUDIT-DATA-LEAK-0010) — Ausencia de Enmascaramiento Automático en Serializadores de JSON (e.g. Pino Redact)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+El uso manual de funciones de sanitización por parte de los desarrolladores es propenso a errores de omisión. La falta de configuración de enmascaramiento centralizado (redaction) a nivel de biblioteca de logging (como pino({ redact: [...] })) permite que nuevos campos sensibles añadidos al modelo de negocio se registren en texto plano debido a olvidos de los desarrolladores.
+2. Puntos Clave de Verificación (Checklist)
+Exigir la configuración del objeto redact de forma global en el logger estructurado del proyecto.
+Declarar una lista negra de campos estándar (como *.password, *.token, *.cvv, *.cardNumber, *.ssn) que el logger enmascarará de forma automática en cualquier profundidad del objeto.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Comprobar la declaración del parámetro redact en la inicialización del motor de logging (ej. pino).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript / Pino sin Redact):
+TypeScript
+import pino from 'pino';
+// MAL: No se especifican campos de enmascaramiento por defecto. Toda propiedad se registrará sin filtros.
+const logger = pino();
+export default logger;
+Código Seguro (TypeScript / Pino con Redact):
+TypeScript
+import pino from 'pino';
+// BIEN: Configuración global automatizada de enmascaramiento para todas las trazas
+const logger = pino({
+  redact: {
+    paths: [
+      'password',
+      'user.password',
+      '*.token',
+      '*.cvv',
+      '*.creditCard',
+      'authorization',
+      'headers.cookie'
+    ],
+    censor: '[CONFIDENTIAL]'
+  }
+});
+export default logger;
+PA-08-02-1431 (AUDIT-DATA-LEAK-0011) — Fuga de Parámetros de Consulta (Query Strings) Sensibles en URLs de Peticiones
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Los parámetros de consulta HTTP (Query Strings) de tipo GET no deben ser utilizados jamás para enviar información sensible (tokens, credenciales, etc.). Si un endpoint hereda flujos de este tipo (ej. /api/v1/reset-password?token=abcdef123), los frameworks y servidores web de logs capturan la URL completa en las trazas de acceso por defecto. Esto almacena de manera residual credenciales de acceso de un único uso en los logs de balanceadores de carga y proxies inversos.
+2. Puntos Clave de Verificación (Checklist)
+Identificar y prohibir el procesamiento de secretos del negocio a través de parámetros de consulta (req.query).
+Limpiar o suprimir de las trazas los parámetros query críticos de las URLs mediante expresiones regulares antes de su volcado.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /[\?&](?:token|key|secret|pass)=([^&\s]+)/i (Detecta presencia de parámetros sensibles en cadenas de URL).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.get('/api/auth/reset', (req, res) => {
+  // MAL: Se almacena la URL completa que contiene el token confidencial de restablecimiento
+  logger.info(`Accediendo a ruta de restablecimiento: ${req.originalUrl}`);
+  res.send('Form displayed');
+});
+Código Seguro (TypeScript):
+TypeScript
+function sanitizeUrl(url: string): string {
+  // BIEN: Función de reemplazo activo para parámetros sensibles en la URL
+  return url.replace(/([\?&](?:token|key|secret|pass)=)[^&\s]+/ig, '$1[REDACTED]');
+}
+app.get('/api/auth/reset', (req, res) => {
+  const cleanUrl = sanitizeUrl(req.originalUrl);
+  // BIEN: URL saneada antes de escribirse en el canal de trazas
+  logger.info(`Accediendo a ruta de restablecimiento: ${cleanUrl}`);
+  res.send('Form displayed');
+});
+PA-08-02-1432 (AUDIT-DATA-LEAK-0012) — Exposición de Claves Criptográficas Privadas o Simétricas
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las claves privadas de cifrado asimétrico (ej. claves SSH o archivos .pem) y las claves de cifrado simétrico (como secretos para algoritmos AES-256) son los pilares de la seguridad criptográfica del sistema. Registrar accidentalmente estos secretos (durante procesos de depuración de flujos de firma o descifrado) invalida por completo el esquema de protección criptográfica y expone todos los datos cifrados históricamente de la base de datos a un descifrado offline.
+2. Puntos Clave de Verificación (Checklist)
+Validar que ningún archivo o variable que almacene material criptográfico sea pasado a los argumentos de logging.
+Bloquear el volcado de objetos que implementen firmas o interfaces de clave asimétrica (crypto.KeyObject).
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /-----BEGIN (RSA|EC|DSA)? PRIVATE KEY-----/i (Detección de cabeceras PEM de claves privadas en logs).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import crypto from 'crypto';
+function decryptPayload(encryptedData: string, keyPem: string) {
+  // MAL: Registro de la clave de descifrado PEM directa para análisis en depuración
+  logger.debug({ keyUsed: keyPem }, 'Iniciando proceso de descifrado');
+  const buffer = crypto.privateDecrypt(keyPem, Buffer.from(encryptedData, 'base64'));
+  return buffer.toString('utf8');
+}
+Código Seguro (TypeScript):
+TypeScript
+import crypto from 'crypto';
+function decryptPayloadSecure(encryptedData: string, keyPem: string) {
+  // BIEN: Se registra únicamente el identificador no confidencial del evento técnico
+  logger.debug({ event: 'CRYPTO_DECRYPT_START' }, 'Iniciando proceso de descifrado');
+  const buffer = crypto.privateDecrypt(keyPem, Buffer.from(encryptedData, 'base64'));
+  return buffer.toString('utf8');
+}
+PA-08-02-1433 (AUDIT-DATA-LEAK-0013) — Registro de Respuestas Completas de APIs Externas (Third-Party Webhooks)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las integraciones externas de tipo webhook o llamadas salientes a servicios de autenticación de terceros (OAuth) de forma regular retornan objetos masivos de configuración que contienen credenciales adicionales, datos PII no esperados de los clientes o secretos de API del proveedor. Escribir directamente la respuesta íntegra que se recibe de servicios de terceros introduce riesgos colaterales de inyección de datos y fuga accidental de secretos corporativos de los proveedores de servicios.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que las respuestas de llamadas a APIs externas sean validadas y parseadas para extraer únicamente propiedades funcionales.
+Descartar el almacenamiento de payloads arbitrarios en crudo de servidores externos.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar sentencias que almacenen objetos enteros provenientes de llamadas API externas (logger.info(apiResponse)) sin mapeo selectivo previo.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/webhooks/stripe', (req, res) => {
+  const stripeEvent = req.body;
+  // MAL: Se registra el webhook completo que expone balances financieros, nombres y cuentas bancarias del cliente
+  logger.info({ stripeEvent }, 'Stripe Webhook Received');
+  res.status(200).send('Received');
+});
+Código Seguro (TypeScript):
+TypeScript
+app.post('/webhooks/stripe', (req, res) => {
+  const { id, type } = req.body;
+  // BIEN: Extracción precisa y minimalista de la traza para auditoría operativa básica
+  logger.info({
+    webhookId: id,
+    eventType: type,
+    processedAt: new Date().toISOString()
+  }, 'Stripe Webhook Received securely');
+  res.status(200).send('Received');
+});
+PA-08-02-1434 (AUDIT-DATA-LEAK-0014) — Uso de Serializadores Circulares Inseguros que Exponen Contextos Internos del Runtime (V8 Internals)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+En Node.js, serializar objetos complejos que posean referencias circulares (como el contexto global, process o referencias recursivas de modelos de ORMs como Sequelize) utilizando codificadores inadecuados o laxos puede forzar al motor de persistencia a expandir en cascada cientos de niveles de datos. Esto genera logs masivos que exponen rutas locales, handles del runtime de V8, hilos internos del sistema operativo y buffers de sockets de red.
+2. Puntos Clave de Verificación (Checklist)
+Utilizar serializadores controlados (ej: safe-json-stringify o los serializadores nativos de Pino) que corten recursividades y limiten la profundidad del árbol.
+Impedir el almacenamiento de objetos de alcance global de Node.js.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar el uso de JSON.stringify nativo o funciones laxas acopladas directamente al almacenamiento de logs.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.get('/status', (req, res) => {
+  // MAL: Registrar el objeto 'process' expone variables del sistema operativo, configuraciones y memoria
+  logger.info({ systemProcess: process }, 'Volcado de diagnóstico operativo');
+  res.send('OK');
+});
+Código Seguro (TypeScript):
+TypeScript
+app.get('/status', (req, res) => {
+  // BIEN: Selección explícita de atributos seguros no relacionados con internals del runtime de Node.js
+  logger.info({
+    uptime: process.uptime(),
+    memoryUsage: process.memoryUsage().heapUsed,
+    nodeVersion: process.version
+  }, 'Volcado de diagnóstico operativo seguro');
+  res.send('OK');
+});
+PA-08-02-1435 (AUDIT-DATA-LEAK-0015) — Ausencia de Políticas de Retención y Rotación de Archivos con Datos Sensibles
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+El almacenamiento perpetuo de archivos de registro local en el servidor sin políticas de retención limitada, rotación cifrada y eliminación segura es un vector crítico de explotación post-compromiso. Si un servidor es atacado, el atacante recopilará con rapidez los archivos de logs de años anteriores. Estos registros suelen conservar datos PII e históricos operacionales obsoletos que la organización ya no debería retener bajo el principio de "derecho al olvido".
+2. Puntos Clave de Verificación (Checklist)
+Garantizar el uso de herramientas del sistema (ej: logrotate) o configuraciones de transporte (ej: winston-daily-rotate-file) configurados para un tiempo de expiración estricto (ej: 30 días).
+Aplicar destrucción criptográfica (Shredding/Purging) en lugar del simple borrado de archivos si los logs manejan datos regulados por leyes de privacidad.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Analizar archivos de configuración de Winston o transportes de almacenamiento físico y corroborar si se definen los parámetros maxFiles o maxSize de rotación.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript / Winston sin Rotación):
+TypeScript
+import winston from 'winston';
+// MAL: Almacena de manera infinita en un único archivo plano sin límite de tamaño, retención ni rotación
+const logger = winston.createLogger({
+  transports: [
+    new winston.transports.File({ filename: '/var/log/app/combined.log' })
+  ]
+});
+Código Seguro (TypeScript / Winston con Daily Rotate File):
+TypeScript
+import winston from 'winston';
+import 'winston-daily-rotate-file';
+// BIEN: Configuración explícita de rotación diaria, límite de tamaño por archivo y políticas de borrado seguro
+const transport = new winston.transports.DailyRotateFile({
+  filename: '/var/log/app/application-%DATE%.log',
+  datePattern: 'YYYY-MM-DD',
+  zippedArchive: true,      // Comprime logs antiguos para evitar accesos de lectura directa triviales
+  maxSize: '20m',           // Evita desbordamiento de disco
+  maxFiles: '14d'           // Retención estricta de 14 días. Los logs más antiguos son destruidos automáticamente
+});
+const logger = winston.createLogger({
+  transports: [transport]
+});
+PA-08-02-1436 (AUDIT-DATA-LEAK-0016) — Registro de Respuestas de Autenticación de Doble Factor (MFA OTP, Backup Codes)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las respuestas de segundo factor de autenticación (como contraseñas de un solo uso o códigos OTP SMS/TOTP de 6 dígitos) o los códigos de respaldo de emergencia (backup codes) de recuperación son claves críticas para burlar mecanismos de protección de acceso. El registro de estos códigos en los archivos de logs de auditoría durante la verificación o generación permite la intercepción de accesos en tiempo real por atacantes que monitoricen pasivamente las trazas del servidor.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que los endpoints de verificación de MFA (/api/mfa/verify) descarten explícitamente los campos del token OTP de los registros del logger.
+Verificar que los códigos de recuperación generados para visualización por única vez se marquen como confidenciales y se omitan de las salidas del logger.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /(otp|totp|backup_code|mfa_code)\b/i (Detección de variables de flujo de doble factor en trazas de logging).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/api/v1/mfa/verify', (req, res) => {
+  const { userId, code } = req.body;
+  // MAL: Registro del código OTP activo de doble factor introducido por el usuario
+  logger.info(`Verificando código TOTP: ${code} para el usuario: ${userId}`);
+  res.status(200).json({ valid: true });
+});
+Código Seguro (TypeScript):
+TypeScript
+app.post('/api/v1/mfa/verify', (req, res) => {
+  const { userId, code } = req.body;
+  // BIEN: Se registra el evento semántico de verificación sin exponer el código temporal de acceso en sí
+  logger.info({
+    event: 'MFA_VERIFICATION_ATTEMPT',
+    userId: String(userId || '')
+  }, 'Procesando verificación de doble factor');
+  res.status(200).json({ valid: true });
+});
+PA-08-02-1437 (AUDIT-DATA-LEAK-0017) — Exposición de Rutas Locales y Variables de Entorno en Trazas Operacionales
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Cuando ocurren errores de importación o carga física del servidor, es común encontrar trazas que exponen las rutas absolutas del sistema de archivos (ej. /home/deploy/app/production/private_config/.env). Esta fuga de información proporciona a los atacantes un conocimiento exacto de la estructura de directorios del sistema operativo del servidor, facilitando la construcción de ataques precisos de inyección y lectura remota de archivos (LFI).
+2. Puntos Clave de Verificación (Checklist)
+Filtrar y normalizar rutas del sistema de archivos interno de la organización reemplazándolas por rutas relativas genéricas o descriptores simbólicos.
+Impedir el listado en logs de variables del sistema como process.cwd() o __dirname.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Analizar si las variables o constantes de entorno se concatenan de forma indiscriminada en trazas críticas del sistema.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import path from 'path';
+function loadConfiguration() {
+  const targetPath = path.resolve(__dirname, '../../config/secrets.json');
+  try {
+    // ... carga de configuración
+  } catch (err: any) {
+    // MAL: El mensaje de error puede exponer la ruta física exacta del servidor de producción
+    logger.error(`Fallo crítico cargando secretos de configuración en la ruta: ${targetPath}`);
+    throw err;
+  }
+}
+Código Seguro (TypeScript):
+TypeScript
+import path from 'path';
+function loadConfigurationSecure() {
+  try {
+    // ... carga de configuración
+  } catch (err: any) {
+    // BIEN: Uso de identificador relativo y conceptual en lugar de la ruta absoluta del sistema de archivos
+    logger.error({
+      event: 'CONFIG_LOAD_FAILURE',
+      component: 'secrets.json' // Información conceptual genérica suficiente para auditoría interna
+    }, 'Fallo crítico cargando configuración');
+    throw new Error('Configuration load failed');
+  }
+}
+PA-08-02-1438 (AUDIT-DATA-LEAK-0018) — Almacenamiento Inseguro de Logs en Directorios Globalmente Accesibles
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+El almacenamiento físico de los archivos de logs en carpetas públicas o compartidas con el sistema operativo (ej: /tmp, /var/tmp o directorios estáticos de servidores web públicos como /public/logs) representa un fallo grave de control de acceso. En sistemas de alojamiento compartidos o entornos donde otros procesos del servidor no privilegiados posean acceso de lectura global, un atacante local puede leer la información de auditoría sin privilegios elevados.
+2. Puntos Clave de Verificación (Checklist)
+Comprobar que los directorios donde se almacenan las trazas físicas apliquen de manera rigurosa la restricción de privilegios (ej. permisos de Linux chown root:root o chmod 600 / 640).
+Impedir categóricamente que la ruta de logs resida en subcarpetas de visualización directa del servidor estático público.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Analizar si la ruta de destino de escritura física en archivos de transportes del logger de la aplicación utiliza rutas que contengan /tmp, /public o directorios de assets web.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+const logPath = '/var/www/html/public/assets/debug.log'; 
+// MAL: El log es escrito en un directorio servido estáticamente por el servidor web.
+// Cualquier persona en Internet puede acceder a http://dominio.com/assets/debug.log
+const fileTransport = new winston.transports.File({ filename: logPath });
+Código Seguro (TypeScript):
+TypeScript
+// BIEN: El archivo se almacena en un directorio del sistema dedicado y aislado (/var/log) 
+// donde solo el usuario del demonio de Node y el administrador poseen permisos de lectura
+const secureLogPath = '/var/log/my-app/app_secure.log'; 
+const secureFileTransport = new winston.transports.File({ filename: secureLogPath });
+PA-08-02-1439 (AUDIT-DATA-LEAK-0019) — Fuga de Identificadores de Sesión en Cabeceras y Parámetros
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Los identificadores de sesión (tales como la cookie de Express-session connect.sid o las sesiones de persistencia en Redis) deben tratarse con la misma criticidad que las claves privadas de un usuario. Si una llamada de auditoría o de middleware de registro vuelca el contenido de estas variables (por ejemplo, para relacionar llamadas de red), un atacante local con acceso de lectura puede clonar las sesiones activas en un navegador externo y asumir el control total de las identidades de los usuarios mediante el secuestro de sesión (Session Hijacking).
+2. Puntos Clave de Verificación (Checklist)
+Aplicar exclusión sistemática del valor de cookies de sesión dentro de la serialización del log.
+No permitir el registro de hashes de identificadores de sesión sin la aplicación previa de un hashing criptográfico fuerte de una sola vía.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /connect\.sid=[a-zA-Z0-9_\-\.%]+/g (Detección de cookies de sesión típicas de Express en volcados de cabeceras).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.use((req, res, next) => {
+  // MAL: Se registra el encabezado 'cookie' íntegro expuesto al secuestro inmediato de sesiones
+  logger.info({ cookies: req.headers.cookie }, 'Ruta de usuario consultada');
+  next();
+});
+Código Seguro (TypeScript):
+TypeScript
+import crypto from 'crypto';
+app.use((req, res, next) => {
+  const sessionCookie = req.cookies?.['connect.sid'];
+  let hashedSessionId = '[NO_SESSION]';
+  if (sessionCookie) {
+    // BIEN: Para asociar logs de la misma sesión, se registra una versión hash unívoca no reversible
+    hashedSessionId = crypto.createHash('sha256').update(sessionCookie).digest('hex');
+  }
+  logger.info({
+    sessionIdHash: hashedSessionId,
+    path: req.path
+  }, 'Ruta de usuario consultada de forma anonimizada');
+  next();
+});
+PA-08-02-1440 (AUDIT-DATA-LEAK-0020) — Ausencia de Clasificación y Aislamiento de Datos en Entornos Multi-Inquilino (Multi-Tenant)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+En arquitecturas de software multi-inquilino (Multi-Tenant), donde diversos clientes corporativos comparten la misma infraestructura lógica de servidores y base de datos, mezclar las trazas de todos los clientes en un único canal físico sin etiquetas de segregación estricta expone el sistema a fugas colaterales de datos cross-tenant. Un error en la consulta de logs de auditoría de un cliente por parte de la mesa de soporte puede revelar datos confidenciales de una organización ajena.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que toda traza operativa inyecte explícitamente el identificador único del inquilino (tenantId) como propiedad principal del metadato del log estructurado.
+Forzar a que los agregadores o visores de logs de auditoría apliquen filtros obligatorios basados en el rol y el tenantId de la cuenta de soporte que consulta la información.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la definición de flujos de registro en microservicios multi-tenant donde se omita la inyección sistemática de un identificador de tenant o scope.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/api/v1/tenant/update-data', (req, res) => {
+  const { dataToUpdate } = req.body;
+  // MAL: Se registra el evento de actualización sin categorizar el inquilino o cliente propietario de la transacción
+  logger.info({ payload: dataToUpdate }, 'Actualización de datos empresariales');
+  res.status(200).send('Updated');
+});
+Código Seguro (TypeScript):
+TypeScript
+app.post('/api/v1/tenant/update-data', (req, res) => {
+  const { dataToUpdate } = req.body;
+  const tenantId = req.headers['x-tenant-id']; // Asignado de forma inmutable por middleware de autenticación
+  // BIEN: Forzar la inserción explícita de metadatos de segregación multi-inquilino para el SIEM
+  logger.info({
+    tenantContext: {
+      tenantId: String(tenantId || 'GLOBAL'),
+      module: 'FINANCIAL_UPDATE'
+    },
+    action: 'UPDATE_DATA',
+    success: true
+  }, 'Actualización de datos empresariales de forma aislada');
+  res.status(200).send('Updated');
+});

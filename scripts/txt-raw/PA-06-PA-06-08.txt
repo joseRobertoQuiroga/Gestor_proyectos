@@ -1,0 +1,174 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 6: VALIDACIÓN DE DATOS, SANITIZACIÓN Y MANEJO DE ENTRADAS DE USUARIO
+Subdominio 6.8: Prevención de Cross-Site Scripting (XSS) y Contextual Output Encoding (Puntos 1141 a 1160)
+Contexto y Detalle Técnico General del Subdominio
+El Cross-Site Scripting (XSS) ocurre cuando una aplicación incluye datos no confiables en una página web sin la validación o codificación adecuada. Esto permite a un atacante ejecutar scripts arbitrarios en el contexto del navegador de la víctima. La gobernanza técnica exige un enfoque de "defensa en profundidad": prohibir el uso de funciones que inyecten HTML directamente, implementar una Content Security Policy (CSP) estricta, y aplicar codificación de salida contextual (HTML, Atributo, JavaScript, CSS) dependiendo de dónde se inserte el dato.
+PA-06-08-1141: Inyección de datos no sanitizados en innerHTML (DOM XSS)
+Severidad: Crítica
+Mapeo CWE: CWE-79 (Cross-site Scripting)
+Métricas Operacionales: Eliminación del uso de innerHTML o funciones equivalentes en el frontend.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: El contenido del usuario se inserta crudo, permitiendo inyectar <img src=x onerror=alert(1)>
+const userInput = new URLSearchParams(window.location.search).get("name");
+document.getElementById("greeting").innerHTML = "Hola, " + userInput;
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Utilizar textContent para asegurar que el navegador trate la entrada como texto plano, no HTML.
+const userInput = new URLSearchParams(window.location.search).get("name");
+document.getElementById("greeting").textContent = "Hola, " + userInput;
+PA-06-08-1142: Inyección de carga útil mediante atributos HTML (Attribute Injection)
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Codificación obligatoria de caracteres especiales (", ', <, >, &) en atributos.
+Código Vulnerable (HTML/Template)
+HTML
+<input type="text" value="USER_INPUT">
+Código Optimizado (Template Engine)
+HTML
+<input type="text" value="<%= encodeURIComponent(userInput) %>">
+PA-06-08-1143: Uso inseguro de dangerouslySetInnerHTML en React
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Prohibición absoluta de esta propiedad sin un proceso de sanitización previo.
+Código Vulnerable (React)
+JavaScript
+// MAL: Inyecta HTML crudo controlado por el usuario
+<div dangerouslySetInnerHTML={{ __html: userContent }} />
+Código Optimizado (React)
+JavaScript
+// BIEN: Sanitizar el HTML usando DOMPurify antes de renderizar
+import DOMPurify from 'dompurify';
+<div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(userContent) }} />
+PA-06-08-1144: Protocolo javascript: en enlaces dinámicos
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Validación de esquemas (protocolos) en URLs.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: Permite enlaces como "javascript:alert('XSS')"
+const userUrl = getUserUrl(); 
+element.setAttribute('href', userUrl);
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Permitir solo protocolos seguros
+const userUrl = getUserUrl();
+if (/^https?:\/\//.test(userUrl)) {
+    element.setAttribute('href', userUrl);
+} else {
+    element.setAttribute('href', '#');
+}
+PA-06-08-1145: Inyección de datos en tags <script> (JSON Injection)
+Severidad: Crítica
+Mapeo CWE: CWE-79
+Métricas Operacionales: Escapado de caracteres especiales JSON que pueden romper la etiqueta script.
+Código Vulnerable (Server-Side)
+HTML
+<script>
+  var data = "<%= userInput %>";
+</script>
+Código Optimizado (Server-Side)
+HTML
+<script>
+  var data = <%- JSON.stringify(userInput).replace(/</g, '\\u003c') %>;
+</script>
+PA-06-08-1146: Ausencia de Content Security Policy (CSP)
+Severidad: Media
+Mapeo CWE: CWE-693 (Protection Mechanism Failure)
+Métricas Operacionales: Implementación de CSP en todas las respuestas HTTP.
+Configuración Segura (Header HTTP)
+HTTP
+# BIEN: Previene la ejecución de scripts inline y fuentes no autorizadas
+Content-Security-Policy: default-src 'self'; script-src 'self'; object-src 'none';
+PA-06-08-1147: XSS a través de v-html en Vue.js
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Auditoría de uso de directivas que renderizan HTML crudo.
+Código Vulnerable (Vue)
+HTML
+<div v-html="userComment"></div>
+Código Optimizado (Vue)
+HTML
+<div>{{ userComment }}</div>
+PA-06-08-1148: Fuga de cookies de sesión (Falta de HttpOnly)
+Severidad: Media
+Mapeo CWE: CWE-614 (Sensitive Cookie in HTTPS Session Without 'Secure' Attribute)
+Métricas Operacionales: Obligatoriedad de flags HttpOnly y Secure.
+Código Optimizado (Node.js/Express)
+JavaScript
+// BIEN: Configurar sesión con protecciones de transporte y acceso
+app.use(session({
+  cookie: { httpOnly: true, secure: true, sameSite: 'strict' }
+}));
+PA-06-08-1149: XSS en manejadores de eventos (Inline Event Handlers)
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Prohibición de atributos on* (onclick, onerror, onload) en HTML.
+Código Vulnerable (HTML)
+HTML
+<img src="avatar.png" onerror="<%= userImageError %>">
+Código Optimizado (JS)
+JavaScript
+// BIEN: Asignar listeners en el JS del cliente
+const img = document.querySelector('img');
+img.addEventListener('error', () => { img.src = 'default.png'; });
+PA-06-08-1150: Sanitización post-parsing (DOMPurify) ausente
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Uso obligatorio de librerías de sanitización validadas para cualquier contenido HTML persistido.
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Sanitizar siempre antes de asignar al DOM
+const clean = DOMPurify.sanitize(dirtyHtml);
+div.innerHTML = clean;
+PA-06-08-1151: XSS en contextos de CSS (Style Injection)
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Bloqueo de URLs en propiedades url() de CSS y validación de atributos de estilo.
+Código Vulnerable
+HTML
+<div style="background-image: url('<%= userUrl %>')"></div>
+Código Optimizado
+JavaScript
+// BIEN: Validar que el valor sea una URL de origen confiable antes de inyectar en CSS
+const safeUrl = validateUrl(userUrl);
+element.style.backgroundImage = `url('${safeUrl}')`;
+PA-06-08-1152: Doble decodificación (Double Decoding)
+Severidad: Alta
+Mapeo CWE: CWE-180 (Incorrect Behavior Order: Validate Before Canonicalize)
+Métricas Operacionales: Validar la entrada después de que el framework haya realizado la decodificación final.
+PA-06-08-1153: XSS en librerías de templates (ej: EJS, Handlebars)
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Forzar el uso de etiquetas de salida con escape (<%= %> en EJS) vs. sin escape (<%- %>).
+PA-06-08-1154: Inyección en contextos de Web Workers
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Restricción de fuentes (script-src) en CSP para Workers.
+PA-06-08-1155: Manejo inseguro de document.write
+Severidad: Media
+Mapeo CWE: CWE-79
+Métricas Operacionales: Prohibición estática de document.write mediante linter (ESLint).
+PA-06-08-1156: Falla de codificación de salida en URL Parameters (Reflected)
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Todo dato obtenido de location.search o location.hash debe ser tratado como no confiable por defecto.
+PA-06-08-1157: Inyección en campos placeholder de inputs
+Severidad: Media
+Mapeo CWE: CWE-79
+Métricas Operacionales: Codificación de atributos HTML incluso en campos de configuración de UI.
+PA-06-08-1158: Fallo en la validación de srcdoc en iframes
+Severidad: Alta
+Mapeo CWE: CWE-79
+Métricas Operacionales: Sanitización de contenido asignado a srcdoc mediante DOMPurify.
+PA-06-08-1159: Inyección en mensajes de error generados por el servidor
+Severidad: Baja
+Mapeo CWE: CWE-79
+Métricas Operacionales: Los mensajes de error que reflejan entradas de usuario deben ser codificados en HTML antes de ser enviados en la respuesta HTTP.
+PA-06-08-1160: Uso de target="_blank" sin rel="noopener noreferrer"
+Severidad: Media
+Mapeo CWE: CWE-1022 (Use of Web-Based Attacks -> Tabnabbing)
+Métricas Operacionales: Auditoría de enlaces externos para evitar ataques de manipulación de contexto.
+Código Optimizado
+HTML
+<a href="https://externo.com" target="_blank" rel="noopener noreferrer">Enlace seguro</a>

@@ -1,0 +1,727 @@
+﻿Investigaciones de Gobernanza Técnica — Lote 09: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+Este documento detalla la especificación técnica de auditoría bajo la norma RULE-0001 para el Dominio 8 (Auditoría, Registro y Gestión de Excepciones Operacionales), enfocándose exclusivamente en el Subdominio 8.3: Gestión de Excepciones, Control de Errores Operacionales y Exposición de Trazas de Pila (Operational Exception Management, Error Control & Stack Trace Exposure). Abarca los puntos de control PA-08-03-1441 al PA-08-03-1460.
+PA-08-03-1441 (AUDIT-EXCEPT-0001) — Exposición de Stack Traces (Trazas de Pila) directas al Cliente
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+La devolución directa de la traza de pila de un error (err.stack) en la respuesta HTTP expone metadatos de diseño críticos a los clientes. Esto revela nombres de archivos, estructura de directorios del servidor, versiones de bibliotecas de terceros y la lógica interna de ejecución. Los atacantes aprovechan esta información para mapear vectores de ataque específicos (como vulnerabilidades conocidas en versiones concretas de paquetes npm).
+2. Puntos Clave de Verificación (Checklist)
+Comprobar que ninguna respuesta de API devuelva la propiedad .stack del objeto de error.
+Asegurar que las respuestas de error destinadas al cliente final utilicen mensajes genéricos y predecibles.
+Confirmar que la propiedad env o NODE_ENV determine el comportamiento de depuración únicamente en entornos locales seguros.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /\.send\(\s*\{\s*.*?stack.*?\s*\}\s*\)/i (Detección de envío de propiedades stack en respuestas Express).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  // MAL: Se envía el stack trace completo directo al cliente en producción
+  res.status(500).json({
+    success: false,
+    message: err.message,
+    stack: err.stack 
+  });
+});
+Código Seguro (TypeScript):
+TypeScript
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  // Registrar el error internamente de forma completa
+  logger.error({ err }, 'Excepción no controlada en el servidor');
+  const isDevelopment = process.env.NODE_ENV === 'development';
+  // BIEN: Exponer detalles solo en entornos locales y ocultar en producción
+  res.status(500).json({
+    success: false,
+    message: isDevelopment ? err.message : 'Ha ocurrido un error interno en el servidor.',
+    ...(isDevelopment && { stack: err.stack })
+  });
+});
+PA-08-03-1442 (AUDIT-EXCEPT-0002) — Captura Incompleta u Omisión de Bloques Catch (Silent Failures)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Dejar bloques catch vacíos o con comentarios informales (como // TODO: fix) silencia excepciones de infraestructura o base de datos. La aplicación continúa su ejecución en un estado de memoria inconsistente o "corrupto". Esto puede provocar que variables críticas no se inicialicen o que las conexiones de red queden colgadas de manera silenciosa, dificultando el diagnóstico post-mortem.
+2. Puntos Clave de Verificación (Checklist)
+Validar que todo bloque catch implemente al menos un registro de log o propague la excepción.
+Evitar el uso de bloques catch vacíos para controlar el flujo de llamadas normales de la app.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (AST): Analizar si el bloque del nodo CatchClause no contiene sentencias ejecutables o solo comentarios.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+async function processUserPayment(userId: string) {
+  try {
+    await paymentGateway.charge(userId);
+  } catch (error) {
+    // MAL: Error silenciado de forma absoluta. No se registra y el programa asume que continuó con éxito
+  }
+}
+Código Seguro (TypeScript):
+TypeScript
+async function processUserPaymentSecure(userId: string) {
+  try {
+    await paymentGateway.charge(userId);
+  } catch (error: any) {
+    // BIEN: El error se registra estructuradamente y se propaga o mitiga formalmente
+    logger.error({ userId, err: error }, 'Fallo en pasarela al procesar el pago');
+    throw new PaymentProcessingException('No se pudo procesar la transacción financiera', error);
+  }
+}
+PA-08-03-1443 (AUDIT-EXCEPT-0003) — Falta de Registro (Logging) en Capturas de Errores Críticos
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Un antipatrón común en la gestión de excepciones es responder un código de estado de error (ej: 500 Internal Server Error) al cliente pero omitir la escritura física del fallo en los registros de auditoría de la plataforma. Esto genera una "ceguera operativa": la telemetría del backend muestra una disponibilidad teórica del 100% mientras los clientes experimentan fallos constantes y no monitoreados en la interfaz de usuario.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que todos los bloques interceptores de excepciones de red ejecuten un comando del logger unificado.
+Verificar que el registro de la traza de error se realice con el nivel adecuado (error o fatal).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar métodos que devuelvan res.status(500) sin una invocación previa o paralela a un componente del logger en el mismo bloque contextual.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.get('/api/v1/export', async (req, res) => {
+  try {
+    const data = await dataService.exportLargeDataset();
+    res.json(data);
+  } catch (error) {
+    // MAL: Se retorna error al cliente pero no queda constancia de qué falló en los registros internos
+    res.status(500).send('Fallo al exportar datos');
+  }
+});
+Código Seguro (TypeScript):
+TypeScript
+app.get('/api/v1/export', async (req, res) => {
+  try {
+    const data = await dataService.exportLargeDataset();
+    res.json(data);
+  } catch (error: any) {
+    // BIEN: Error registrado con severidad alta y metadatos relevantes para su análisis
+    logger.error({ 
+      error: error.message, 
+      stack: error.stack,
+      route: '/api/v1/export'
+    }, 'Fallo durante la exportación de conjuntos de datos');
+    res.status(500).send('Error interno procesando su solicitud de exportación');
+  }
+});
+PA-08-03-1444 (AUDIT-EXCEPT-0004) — Uso de Excepciones Genéricas en lugar de Excepciones Tipadas
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Instanciar repetidamente la clase Error genérica para fallos de distinta naturaleza (como problemas de autenticación, fallos de conectividad, errores de validación de entradas) dificulta que las capas superiores de software tomen decisiones de recuperación inteligentes basadas en el tipo de excepción. Esto resulta en manejadores de errores genéricos que tratan incidentes leves de entrada de datos con el mismo nivel de pánico y reintentos que las caídas de infraestructura.
+2. Puntos Clave de Verificación (Checklist)
+Evaluar el uso de clases heredadas personalizadas (ej. DatabaseException, UnauthorizedException).
+Verificar que cada excepción personalizada extienda correctamente a la clase nativa Error preservando las propiedades nativas de traza de pila.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar ocurrencias de throw new Error(...) en las capas de servicios de negocio que requieran una categorización más robusta.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+function getUserBalance(userId: string) {
+  if (!userId) {
+    // MAL: Uso de error genérico para validación básica de entrada
+    throw new Error('User ID missing');
+  }
+  // ...
+}
+Código Seguro (TypeScript):
+TypeScript
+// BIEN: Creación de clases de dominio con semántica y metadatos específicos
+export class InvalidArgumentException extends Error {
+  constructor(message: string, public readonly parameterName: string) {
+    super(message);
+    this.name = 'InvalidArgumentException';
+    Object.setPrototypeOf(this, InvalidArgumentException.prototype);
+  }
+}
+function getUserBalanceSecure(userId: string) {
+  if (!userId) {
+    // BIEN: Excepción tipada para un tratamiento granular superior
+    throw new InvalidArgumentException('El identificador de usuario es requerido', 'userId');
+  }
+  // ...
+}
+PA-08-03-1445 (AUDIT-EXCEPT-0005) — Exposición de Errores por Defecto de Express (Default Handler Leak)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Express posee un middleware de error nativo por defecto que se activa si una solicitud falla y la aplicación no cuenta con un manejador de excepciones customizado al final de la cadena de rutas. Este manejador de Express escribe por defecto las trazas del error directamente en formato HTML en el cuerpo de la respuesta HTTP, vulnerando la privacidad de la infraestructura del backend en servidores expuestos a producción.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que el último middleware registrado en la aplicación Express sea un capturador global de errores personalizado con firma de 4 argumentos: (err, req, res, next).
+Comprobar que no exista ninguna ruta capaz de omitir dicho middleware de control.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Verificar en el archivo de inicialización del servidor la presencia de una sentencia de middleware que use una función callback con 4 argumentos como etapa terminal de la aplicación.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+const app = express();
+app.get('/api/data', (req, res) => {
+  throw new Error('Excepción oculta');
+});
+// MAL: No se define un manejador al final. El middleware nativo de Express expondrá el error en HTML
+app.listen(3000);
+Código Seguro (TypeScript):
+TypeScript
+const app = express();
+app.get('/api/data', (req, res) => {
+  throw new Error('Excepción oculta');
+});
+// BIEN: Middleware terminal de captura de errores que intercepta y formatea todas las excepciones sin control previo
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  logger.error({ err }, 'Error interceptado globalmente');
+  res.status(500).json({
+    success: false,
+    message: 'Servicio temporalmente no disponible'
+  });
+});
+app.listen(3000);
+PA-08-03-1446 (AUDIT-EXCEPT-0006) — Omisión de Manejo en Promesas Rechazadas No Capturadas (Unhandled Rejections)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+En entornos asíncronos (Node.js), cuando una promesa de JavaScript es rechazada y no existe un método .catch() o una instrucción de captura try-catch asociada, se dispara un evento de tipo unhandledRejection. Si no hay un listener global configurado para este evento, el servidor de aplicaciones entra en un estado inestable y, en versiones modernas de Node.js, puede forzar la parada abrupta del proceso principal de ejecución, interrumpiendo todas las peticiones concurrentes.
+2. Puntos Clave de Verificación (Checklist)
+Registrar un escuchador para el evento global process.on('unhandledRejection') en el script de arranque.
+Configurar un cierre ordenado de conexiones (Graceful Shutdown) en el manejador del evento para no dejar recursos colgados.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar en el código base de arranque (index.ts / server.ts) la llamada a process.on('unhandledRejection', ...) y validar que no esté ausente.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+// server.ts
+import express from 'express';
+const app = express();
+// MAL: No se define ningún escuchador para rechazos de promesas. Un fallo asíncrono tirará el proceso de Node.js
+app.listen(3000);
+Código Seguro (TypeScript):
+TypeScript
+// server.ts
+import express from 'express';
+const app = express();
+const server = app.listen(3000);
+// BIEN: Captura y gestión globalizada de promesas no controladas con apagado controlado del servicio
+process.on('unhandledRejection', (reason: any, promise: Promise<any>) => {
+  logger.fatal({ reason, promise }, 'Se detectó un rechazo de promesa no controlado (Unhandled Rejection)');
+  // Apagado ordenado permitiendo terminar peticiones existentes
+  server.close(() => {
+    process.exit(1);
+  });
+});
+PA-08-03-1447 (AUDIT-EXCEPT-0007) — Omisión de Manejo en Excepciones Síncronas No Controladas (Uncaught Exceptions)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las excepciones síncronas que no se capturan dentro de un try-catch suben por la pila de llamadas hasta llegar al runtime de Node.js, disparando el evento uncaughtException. Si este evento no tiene un manejador configurado, el hilo principal de Node.js muere instantáneamente. El servidor deja de responder inmediatamente a las solicitudes y, si no se cuenta con un orquestador que reinicie el proceso (ej: PM2, Docker, Kubernetes), la aplicación permanece fuera de servicio.
+2. Puntos Clave de Verificación (Checklist)
+Configurar de manera obligatoria un manejador global para el evento process.on('uncaughtException').
+Asegurar que el manejador de uncaughtException realice un volcado inmediato de trazas y fuerce la terminación segura (process.exit(1)) para evitar que el proceso se quede en un estado corrupto e inestable.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar en el código base del arranque la llamada a process.on('uncaughtException', ...) y verificar que implemente un cierre controlado de recursos.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+// server.ts
+// MAL: Al no existir un listener de uncaughtException, cualquier fallo de parseo síncrono apagará la aplicación sin logear
+console.log('Servidor iniciado');
+Código Seguro (TypeScript):
+TypeScript
+// server.ts
+import { dbConnection } from './db';
+// BIEN: Captura y logging de fallos síncronos graves en última instancia
+process.on('uncaughtException', (error: Error) => {
+  logger.fatal({ error: error.message, stack: error.stack }, 'Excepción no controlada crítica (Uncaught Exception)');
+  // Liberación segura de recursos y apagado seguro para evitar corrupción de memoria
+  dbConnection.close().then(() => {
+    process.exit(1);
+  }).catch(() => {
+    process.exit(1);
+  });
+});
+PA-08-03-1448 (AUDIT-EXCEPT-0008) — Mutación Insegura de Objetos de Error Globales (Error Prototype Pollution)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Modificar o adjuntar propiedades personalizadas directamente al prototipo nativo Error.prototype o mutar propiedades nativas de los objetos de error de forma compartida puede generar colisiones de nombres o comportamientos inesperados en las librerías del backend. Esta práctica expone a la aplicación a fallos colaterales difíciles de rastrear y debilita la seguridad al permitir que propiedades modificadas alteren los métodos de depuración de dependencias ajenas.
+2. Puntos Clave de Verificación (Checklist)
+Evitar terminantemente cualquier asignación sobre Error.prototype.*.
+Crear subclases específicas de errores para extender funcionalidad en lugar de mutar propiedades globales del motor de JS.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /Error\.prototype\.[a-zA-Z0-9_]+/i (Búsqueda de mutaciones en el prototipo base de Error).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+// MAL: Modificación del prototipo base de la clase Error de JS global
+(Error.prototype as any).toSafeJSON = function() {
+  return { message: this.message, code: 500 };
+};
+Código Seguro (TypeScript):
+TypeScript
+// BIEN: Uso de encapsulación y herencia orientada a objetos formalizada
+export class CustomAppError extends Error {
+  constructor(message: string, public readonly code: number) {
+    super(message);
+    this.name = 'CustomAppError';
+    Object.setPrototypeOf(this, CustomAppError.prototype);
+  }
+  public toSafeJSON() {
+    return {
+      message: this.message,
+      code: this.code
+    };
+  }
+}
+PA-08-03-1449 (AUDIT-EXCEPT-0009) — Exposición de Errores de la Base de Datos (Database Engine Leak)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las excepciones directas del motor de base de datos (PostgreSQL, MySQL, MongoDB, etc.) contienen frecuentemente el nombre exacto de las tablas, columnas, esquemas, tipos de datos y, en ocasiones, fragmentos de la consulta SQL fallida. Exponer estos mensajes al cliente final (como "relation users does not exist" o "unique constraint violation on field email") brinda a un atacante la información estructurada exacta para planificar y ejecutar ataques de inyección de datos (SQLi, NoSQLi).
+2. Puntos Clave de Verificación (Checklist)
+Validar que los manejadores de errores en las llamadas de base de datos intercepten las excepciones antes de que se envíen al controlador HTTP.
+Comprobar que los mensajes de error devueltos a las capas externas utilicen códigos semánticos genéricos independientes del motor de almacenamiento de persistencia de datos.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /(pg|mysql|mongo|sequelize|prisma)Error/i (Detección de tipos de error específicos de DB en bloques de respuesta de API).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/api/users', async (req, res) => {
+  try {
+    await database.query('INSERT INTO users (email) VALUES ($1)', [req.body.email]);
+    res.status(201).json({ ok: true });
+  } catch (error: any) {
+    // MAL: Se retorna el error nativo del driver PostgreSQL de forma directa en el payload HTTP
+    res.status(400).json({ error: error.message });
+  }
+});
+Código Seguro (TypeScript):
+TypeScript
+app.post('/api/users', async (req, res) => {
+  try {
+    await database.query('INSERT INTO users (email) VALUES ($1)', [req.body.email]);
+    res.status(201).json({ ok: true });
+  } catch (error: any) {
+    // Registrar el error detallado internamente
+    logger.error({ err: error, email: req.body.email }, 'Error al insertar usuario en DB');
+    // BIEN: Retornar un mensaje semántico neutral y seguro para consumo externo
+    if (error.code === '23505') { // Código estándar SQL para violación de restricción única
+       res.status(409).json({ error: 'La dirección de correo electrónico ya se encuentra registrada' });
+       return;
+    }
+    res.status(500).json({ error: 'Ha ocurrido un error inesperado al procesar el registro' });
+  }
+});
+PA-08-03-1450 (AUDIT-EXCEPT-0010) — Fuga de Recursos por Manejo Inadecuado de Errores en Streams o Sockets
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+En aplicaciones Node.js de alta transaccionalidad que procesan archivos o sockets a través de Streams, un error en la transmisión de datos (ej. desconexión del cliente, error de lectura del sistema de archivos) no cerrará automáticamente los hilos de red o de archivos subyacentes a menos que se asocie explícitamente un handler para el evento 'error'. Si se omiten estos handlers, se producen fugas de descriptores de archivos (File Descriptor Leaks), agotando rápidamente los límites del servidor del backend.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que todo pipeline o stream de lectura/escritura declare explícitamente un manejador de error o utilice la función estandarizada pipeline del módulo stream de Node.js.
+Verificar la liberación y el cierre explícito de descriptores físicos de archivos ante excepciones controladas.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar el uso de .pipe() sin una declaración paralela o terminal de .on('error', ...) o sin hacer uso del utilitario pipeline.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import fs from 'fs';
+app.get('/api/download', (req, res) => {
+  const fileStream = fs.createReadStream('/path/to/large/file.zip');
+  // MAL: Si se interrumpe la descarga o falla el archivo, el stream no se cierra de forma correcta, 
+  // dejando el socket y el file descriptor abiertos.
+  fileStream.pipe(res);
+});
+Código Seguro (TypeScript):
+TypeScript
+import fs from 'fs';
+import { pipeline } from 'stream';
+app.get('/api/download', (req, res) => {
+  const fileStream = fs.createReadStream('/path/to/large/file.zip');
+  // BIEN: pipeline gestiona automáticamente el ciclo de vida y la destrucción de todos los streams
+  // involucrados ante cualquier excepción o interrupción de red
+  pipeline(fileStream, res, (err) => {
+    if (err) {
+      logger.error({ err }, 'Error durante la transferencia del flujo del archivo');
+      if (!res.headersSent) {
+        res.status(500).send('Error durante la descarga del recurso');
+      }
+    }
+  });
+});
+PA-08-03-1451 (AUDIT-EXCEPT-0011) — Fuga de Rutas de Servidor en Mensajes de Rutinas de Archivos (I/O File System Leaks)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las excepciones devueltas por el módulo del sistema de archivos (fs o fs/promises) incluyen por defecto rutas absolutas donde ocurrió el fallo (ej. ENOENT: no such file or directory, open '/usr/src/app/private/data.json'). Si estos mensajes se inyectan sin saneamiento previo en las respuestas del sistema, revelan esquemas lógicos y detalles operativos del entorno interno del sistema operativo servidor.
+2. Puntos Clave de Verificación (Checklist)
+Comprobar que los mensajes de error I/O sean filtrados para remover componentes de rutas absolutas antes de ser expuestos en APIs.
+Enmascarar las rutas del sistema y transformarlas a rutas relativas lógicas si son requeridas estrictamente para depuración.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /(ENOENT|EACCES|EISDIR)/i (Rastreo de códigos de error de sistema de archivos devueltos en las respuestas HTTP).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import fs from 'fs/promises';
+app.get('/api/config', async (req, res) => {
+  try {
+    const config = await fs.readFile('/var/secret/app/config.json', 'utf-8');
+    res.json(JSON.parse(config));
+  } catch (error: any) {
+    // MAL: Se retorna el error crudo que revela la ruta exacta de la aplicación '/var/secret/app/config.json'
+    res.status(500).json({ error: error.message });
+  }
+});
+Código Seguro (TypeScript):
+TypeScript
+import fs from 'fs/promises';
+app.get('/api/config', async (req, res) => {
+  try {
+    const config = await fs.readFile('/var/secret/app/config.json', 'utf-8');
+    res.json(JSON.parse(config));
+  } catch (error: any) {
+    // Registrar la ruta exacta internamente en los logs de auditoría seguros del servidor
+    logger.error({ err: error, path: '/var/secret/app/config.json' }, 'Error leyendo archivo de configuración');
+    // BIEN: Mensaje estático seguro que no expone la estructura de directorios del sistema operativo
+    res.status(500).json({ error: 'No se pudo recuperar la configuración solicitada' });
+  }
+});
+PA-08-03-1452 (AUDIT-EXCEPT-0012) — Uso de console.log o console.error para Excepciones en Producción
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+En Node.js, console.log y console.error son operaciones síncronas cuando la salida estándar (stdout/stderr) está redirigida a archivos físicos o tuberías en sistemas Unix. En escenarios con picos de carga y alta ocurrencia de errores, el uso de estos métodos puede llegar a bloquear temporalmente el bucle de eventos (Event Loop), degradando significativamente la latencia global. Además, estas salidas estándar carecen de formato JSON estructurado estructurable para SIEMs (como Datadog o Splunk).
+2. Puntos Clave de Verificación (Checklist)
+Prohibir de forma sistemática mediante reglas de linter (no-console) el uso de console.log y console.error en código productivo.
+Forzar el uso exclusivo de librerías de logging asíncronas estructuradas (ej: Pino, Winston, Bunyan).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (ESLint): Comprobar violaciones de la regla no-console en todo el repositorio de código de la aplicación.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+function initService() {
+  try {
+    // ... inicialización
+  } catch (err) {
+    // MAL: Bloqueo potencial del Event Loop y formato no estructurado/plano para herramientas de monitoreo
+    console.error('Fallo grave en inicialización:', err);
+  }
+}
+Código Seguro (TypeScript):
+TypeScript
+import logger from './utils/logger'; // Envoltorio de Pino/Winston de alto rendimiento
+function initServiceSecure() {
+  try {
+    // ... inicialización
+  } catch (err: any) {
+    // BIEN: Operación asíncrona de alto rendimiento, estructurada en JSON y compatible con centralizadores
+    logger.error({ err }, 'Fallo grave en inicialización del componente de servicios');
+  }
+}
+PA-08-03-1453 (AUDIT-EXCEPT-0013) — Ausencia de Captura de Errores Asíncronos en Express 4.x
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+En Express v4 (la versión mayoritaria en producción), las rutas definidas como asíncronas (async/await) que lanzan una excepción dentro de su ejecución de flujo no la propagan automáticamente a los middlewares de error tradicionales de la aplicación. Esto provoca que la petición HTTP se quede suspendida (hung connection) de forma indefinida hasta agotar el tiempo de espera del navegador o cliente web, consumiendo paralelamente recursos del servidor.
+2. Puntos Clave de Verificación (Checklist)
+Comprobar que todas las rutas asíncronas utilicen un bloque try/catch y redirijan los errores al callback de finalización llamando explícitamente a next(error).
+De forma alternativa, validar la implementación global de utilitarios de envoltura tipo express-async-errors o adaptadores seguros de rutas.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar funciones de ruta asíncronas que no tengan una instrucción try { ... } catch que involucre de forma explícita al parámetro next de Express.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+// MAL: Si el método db.getUser falla, la excepción asíncrona se perderá y la petición quedará colgada indefinidamente
+app.get('/api/users/:id', async (req, res, next) => {
+  const user = await db.getUser(req.params.id);
+  res.json(user);
+});
+Código Seguro (TypeScript):
+TypeScript
+// Opción A: Captura y reenvío explícito con next
+app.get('/api/users/:id', async (req, res, next) => {
+  try {
+    const user = await db.getUser(req.params.id);
+    res.json(user);
+  } catch (error) {
+    // BIEN: Se propaga el error de forma segura al middleware unificado de control de excepciones
+    next(error);
+  }
+});
+// Opción B (Recomendada globalmente): Uso del módulo express-async-errors importado al inicio de la app
+import 'express-async-errors';
+app.get('/api/users-v2/:id', async (req, res) => {
+  // BIEN: Los fallos asíncronos en esta ruta se redirigen de forma automática a los middlewares globales de error
+  const user = await db.getUser(req.params.id);
+  res.json(user);
+});
+PA-08-03-1454 (AUDIT-EXCEPT-0014) — Exposición Detallada de Payloads de Validación de Esquemas (Zod/Joi Leak)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las bibliotecas de validación de esquemas (como Zod, Joi, o Yup) generan excepciones con detalles enriquecidos y estructurados de cada fallo de validación detectado en los payloads entrantes. Si el servidor devuelve este error detallado directamente, puede revelar no solo las reglas y formatos válidos del backend (ayudando a realizar ataques dirigidos), sino también parámetros confidenciales que no deberían ser impresos en la respuesta web.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que los mensajes de error de validación sean depurados y normalizados.
+Enmascarar nombres de campos internos y propiedades confidenciales en las respuestas del payload de validación fallido.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar respuestas que envíen directamente el error ZodError o JoiValidationError completo al cliente final.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import { z } from 'zod';
+const UserSchema = z.object({
+  email: z.string().email(),
+  password: z.string().min(12)
+});
+app.post('/api/register', (req, res) => {
+  const result = UserSchema.safeParse(req.body);
+  if (!result.success) {
+    // MAL: Se retorna el árbol completo de fallos del motor de Zod, el cual podría exponer detalles de la estructura interna
+    res.status(400).json({ error: result.error.format() });
+  }
+});
+Código Seguro (TypeScript):
+TypeScript
+import { z } from 'zod';
+app.post('/api/register', (req, res) => {
+  const result = UserSchema.safeParse(req.body);
+  if (!result.success) {
+    // Registrar el error estructural detallado internamente
+    logger.warn({ details: result.error.errors }, 'Fallo en la validación del payload de registro');
+    // BIEN: Retornar solo una lista limpia y simplificada de mensajes de validación legibles
+    const errorMessages = result.error.errors.map(err => ({
+      field: err.path.join('.'),
+      issue: err.message
+    }));
+    res.status(400).json({ 
+      error: 'Entrada inválida', 
+      details: errorMessages 
+    });
+  }
+});
+PA-08-03-1455 (AUDIT-EXCEPT-0015) — Ausencia de Identificador de Correlación (Correlation / Trace ID) en Errores de API
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Cuando un usuario experimenta un error genérico (ej. 500) en el backend, los equipos de soporte necesitan rastrear la causa raíz. Sin un identificador de correlación unívoco (Correlation ID / Trace ID) compartido de manera simultánea entre la respuesta de la API que recibe el usuario y los archivos físicos de logs, correlacionar la queja del usuario con la línea de error exacta en sistemas distribuidos de alto tráfico se vuelve extremadamente complejo.
+2. Puntos Clave de Verificación (Checklist)
+Comprobar que todas las respuestas HTTP de error devuelvan un identificador de correlación estructurado (ej. UUIDv4).
+Validar que el identificador de correlación se propague automáticamente a todas las llamadas del logger asociadas a esa solicitud específica.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Analizar si el middleware unificado de control de errores adjunta un parámetro correlationId o requestId en el payload de salida.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  logger.error({ err }, 'Error procesando transacción');
+  // MAL: Se devuelve un error genérico sin ninguna referencia útil para su rastreo en soporte
+  res.status(500).json({ error: 'Ha ocurrido un error inesperado.' });
+});
+Código Seguro (TypeScript):
+TypeScript
+import { v4 as uuidv4 } from 'uuid';
+app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+  // Generar u obtener el ID de correlación único asignado a la petición actual
+  const correlationId = req.headers['x-correlation-id'] || uuidv4();
+  // BIEN: Vincular el ID de correlación directamente al log del servidor
+  logger.error({ 
+    err, 
+    correlationId,
+    clientIP: req.ip 
+  }, 'Fallo durante el procesamiento de la solicitud');
+  // BIEN: Devolver el ID de correlación en la respuesta del cliente para referencia de soporte
+  res.status(500).json({ 
+    error: 'Ha ocurrido un error inesperado de procesamiento',
+    correlationId 
+  });
+});
+PA-08-03-1456 (AUDIT-EXCEPT-0016) — Ausencia de Mecanismos de Aislamiento de Fallas en Clientes de Terceros (Circuit Breaker)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las excepciones repetidas y recurrentes por timeouts provenientes de servicios de terceros (como pasarelas de pago externas o servicios de envío de correos) que se manejan secuencialmente sin aislamiento pueden colapsar el hilo de ejecución local. El servidor continúa realizando peticiones a una API caída, desperdiciando recursos y acumulando retrasos en cascada. La falta de un patrón de tolerancia a fallos (Circuit Breaker) amplifica el impacto de la caída de terceros en la aplicación propia.
+2. Puntos Clave de Verificación (Checklist)
+Comprobar la implementación de patrones de tipo Circuit Breaker (ej: utilizando bibliotecas como opossum) en integraciones externas críticas.
+Verificar que cuando el circuito esté abierto (Open State), la aplicación responda rápidamente con un fallback predeterminado seguro en lugar de reintentar llamadas destinadas al fracaso.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Identificar la ausencia de lógicas de aislamiento de llamadas externas mediante el análisis de código de las capas de servicios externos.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import axios from 'axios';
+async function fetchExternalRates() {
+  try {
+    // MAL: Si el servicio externo está caído, múltiples solicitudes simultáneas colgarán el backend esperando el timeout
+    const res = await axios.get('https://unreliable-rates.com/api', { timeout: 10000 });
+    return res.data;
+  } catch (error) {
+    logger.error('Fallo de cotizaciones externas');
+    throw error;
+  }
+}
+Código Seguro (TypeScript):
+TypeScript
+import CircuitBreaker from 'opossum';
+import axios from 'axios';
+const apiCall = async () => {
+  const response = await axios.get('https://unreliable-rates.com/api', { timeout: 3000 });
+  return response.data;
+};
+// BIEN: Configuración de un Circuit Breaker para aislar fallos del servicio externo
+const breaker = new CircuitBreaker(apiCall, {
+  timeout: 4000,
+  errorThresholdPercentage: 50, // Abre el circuito si el 50% de llamadas fallan
+  resetTimeout: 15000 // Espera 15 segundos antes de reintentar
+});
+// Fallback por defecto si el circuito está abierto
+breaker.fallback(() => ({ rate: 1.0, source: 'offline_fallback' }));
+async function fetchExternalRatesSecure() {
+  try {
+    return await breaker.fire();
+  } catch (error: any) {
+    logger.error({ err: error.message }, 'Excepción mitigada a través de Circuit Breaker');
+    return { rate: 1.0, source: 'offline_fallback' };
+  }
+}
+PA-08-03-1457 (AUDIT-EXCEPT-0017) — Lanzamiento de Excepciones con Credenciales Embebidas en el Mensaje (Error Context Leakage)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Construir cadenas de texto dinámicas para instanciar errores que concatenen credenciales o tokens de acceso (ej: throw new Error("Conexión fallida con token: " + inputToken)) introduce una vulnerabilidad grave de fuga de datos en sistemas de logging automatizados. Dado que los frameworks registran por defecto el .message de las excepciones capturadas de forma implícita, el secreto o token queda expuesto sin la posibilidad de que actúen los filtros de enmascaramiento tradicionales del logger.
+2. Puntos Clave de Verificación (Checklist)
+Prohibir la concatenación de variables que contengan claves de API, tokens de autenticación o contraseñas en los constructores de excepciones.
+Separar las variables de depuración del string del mensaje utilizando las propiedades de metadatos estructurados provistas por el logger.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /throw\s+new\s+\w*Error\(.*?(token|password|secret|key|pwd)\s*\+\s*.*?\)/i (Detecta concatenación de tokens o contraseñas en constructores de excepciones).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+function connectExternalProvider(apiKey: string) {
+  if (apiKey.length < 20) {
+    // MAL: Se concatena el secreto parcial o total en el mensaje del error que terminará impreso en consola
+    throw new Error(`API Key inválida proporcionada: ${apiKey}`);
+  }
+}
+Código Seguro (TypeScript):
+TypeScript
+function connectExternalProviderSecure(apiKey: string) {
+  if (apiKey.length < 20) {
+    // BIEN: El mensaje del error es estático y no contiene credenciales crudas expuestas
+    logger.warn({ event: 'API_KEY_VALIDATION_FAILURE' }, 'Se proporcionó una clave de API con longitud inválida');
+    throw new Error('API Key proporcionada es inválida o no cumple con los requisitos mínimos');
+  }
+}
+PA-08-03-1458 (AUDIT-EXCEPT-0018) — Uso de Excepciones para Controlar el Flujo de Negocio Común
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Utilizar el lanzamiento de excepciones (throw) para guiar o bifurcar el flujo lógico ordinario del negocio (por ejemplo, para indicar que un artículo no tiene stock o que una búsqueda de base de datos devolvió cero registros) genera un alto nivel de ruido en los sistemas de monitoreo de errores. Esto degrada el rendimiento de la aplicación por el costo computacional de generar la traza de pila de cada error, y enmascara problemas reales del sistema entre un mar de excepciones cotidianas.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que las excepciones se utilicen únicamente para escenarios excepcionales de infraestructura o fallas de validación graves, no para casos de uso comunes del negocio.
+Retornar tipos estructurados específicos (ej: patrones de tipo Result u objetos de estado) para flujos alternativos esperados en el negocio.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar métodos de búsqueda de base de datos que lancen excepciones en caso de no encontrar coincidencias, en lugar de retornar valores nulos u objetos de estado específicos.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+function findItem(itemId: string) {
+  const item = db.search(itemId);
+  if (!item) {
+    // MAL: Lanzar excepción para un resultado ordinario esperado (el ítem simplemente no existe)
+    throw new Error('ITEM_NOT_FOUND');
+  }
+  return item;
+}
+Código Seguro (TypeScript):
+TypeScript
+interface SearchResult<T> {
+  success: boolean;
+  data?: T;
+  reason?: 'NOT_FOUND' | 'OUT_OF_STOCK';
+}
+// BIEN: Retornar un tipo de respuesta estructurado para evitar el sobrecosto de lanzar excepciones
+function findItemSecure(itemId: string): SearchResult<any> {
+  const item = db.search(itemId);
+  if (!item) {
+    return { success: false, reason: 'NOT_FOUND' };
+  }
+  return { success: true, data: item };
+}
+PA-08-03-1459 (AUDIT-EXCEPT-0019) — Exposición de Mensajes de Errores de Importaciones Dinámicas de Módulos (LFI Clues)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las llamadas de carga dinámica de módulos (ej. import() o require()) que se basan en parámetros pasados por el usuario o configuraciones en tiempo de ejecución de bases de datos pueden lanzar excepciones severas si el archivo o paquete solicitado no existe. Si el mensaje de esta excepción no se sanea de forma robusta, revela la estructura interna de rutas de módulos de la aplicación en el servidor (Cannot find module '../../routes/admin_panel'), permitiendo mapear el sistema para ataques de inclusión de archivos locales (LFI).
+2. Puntos Clave de Verificación (Checklist)
+Validar que todo require dinámico o importación de submódulos dinámicos se realice contra una lista blanca fija predefinida.
+Capturar y normalizar de forma estricta los errores de carga dinámica de módulos de Node.js.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /require\s*\(\s*req\.(body|query|params)\b.*?\)/i (Detecta require directo de parámetros del usuario).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.get('/api/load-handler', async (req, res) => {
+  const { moduleName } = req.query;
+  try {
+    // MAL: Carga dinámica insegura basada en parámetros query expuesta a fugas del sistema de archivos interno
+    const handler = await import(`./handlers/${moduleName}`);
+    handler.execute(req, res);
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+Código Seguro (TypeScript):
+TypeScript
+const APPROVED_HANDLERS: Record<string, string> = {
+  payment: './handlers/payment',
+  shipping: './handlers/shipping'
+};
+app.get('/api/load-handler', async (req, res) => {
+  const moduleName = String(req.query.moduleName || '');
+  // BIEN: Validación rigurosa con lista blanca antes de realizar importaciones dinámicas
+  const securePath = APPROVED_HANDLERS[moduleName];
+  if (!securePath) {
+    res.status(400).json({ error: 'Módulo solicitado inválido o no autorizado' });
+    return;
+  }
+  try {
+    const handler = await import(securePath);
+    handler.execute(req, res);
+  } catch (error: any) {
+    // Registro interno seguro omitiendo detalles de la ruta
+    logger.error({ moduleName }, 'Fallo en la ejecución del handler aprobado');
+    res.status(500).json({ error: 'Ha ocurrido un error al procesar el módulo' });
+  }
+});
+PA-08-03-1460 (AUDIT-EXCEPT-0020) — Bloqueo de Conexiones por Omisión de Invocación de next() en Middlewares
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+En la arquitectura de frameworks basados en capas de intermediarios (como Express o Koa), un error controlado dentro de un middleware de filtrado (por ejemplo, validación de API Keys, autorización) debe obligatoriamente llamar a next(error) o finalizar la respuesta explícitamente (res.send()). Si el bloque catch de un middleware simplemente registra el error pero olvida redirigir el flujo, el canal TCP de la petición HTTP se queda en un limbo de ejecución indefinido, provocando la denegación de servicios local por agotamiento de conexiones activas concurrentes.
+2. Puntos Clave de Verificación (Checklist)
+Validar que todas las ramificaciones de los bloques try-catch dentro de los middlewares de la aplicación terminen en una llamada a next() o una función de respuesta como res.status().send().
+Evitar terminaciones silenciosas de la ejecución de middlewares sin retroalimentar al ciclo de vida de la petición de Express.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Identificar bloques de catch en middlewares que no utilicen el parámetro next para reenviar el error capturado o no ejecuten una llamada de respuesta HTTP en su cuerpo.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.use(async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    await authService.validateSession(req.headers.authorization);
+    next();
+  } catch (error) {
+    // MAL: Se logea la excepción pero el flujo de la petición queda en el limbo de forma indefinida 
+    // sin responder al cliente ni transferir el control al manejador global
+    logger.warn('Fallo en la validación de la sesión');
+  }
+});
+Código Seguro (TypeScript):
+TypeScript
+app.use(async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    await authService.validateSession(req.headers.authorization);
+    next();
+  } catch (error: any) {
+    logger.warn({ err: error.message }, 'Fallo en la validación de la sesión');
+    // BIEN: El error se redirige correctamente al capturador unificado para finalizar la solicitud de forma segura
+    next(new AuthenticationException('Credenciales inválidas o expiradas', error));
+  }
+});

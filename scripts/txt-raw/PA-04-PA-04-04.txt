@@ -1,0 +1,454 @@
+﻿Subdominio 4.4: Validación de Entradas, Saneamiento de Datos y Prevención de Inyecciones (PA-04-04-661 a 680)
+Este subdominio establece las especificaciones técnicas obligatorias de diseño, desarrollo y verificación para neutralizar cualquier vector de inyección de datos o manipulación sintáctica en las fronteras de la aplicación, garantizando el cumplimiento estricto del estándar de producción extrema (RULE-0001).
+PA-04-04-661: Inyección SQL (SQLi) mediante Concatenación de Parámetros en Consultas Dinámicas
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Reducción a 0% de las consultas a bases de datos relacionales estructuradas mediante cadenas sin parametrizar.
+1. Contexto y Detalle Técnico
+Las vulnerabilidades de inyección SQL ocurren cuando un intérprete de base de datos recibe datos de usuario sin saneamiento o parametrización previa, confundiéndolos con comandos lógicos de SQL. La mitigación mandatoria exige el uso exclusivo de consultas preparadas (Parameterized Queries) o interfaces de mapeo objeto-relacional (ORM) debidamente configuradas que aíslen el plano de datos del plano de control.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir de forma absoluta la concatenación de variables de entrada en strings de consulta SQL.
+[ ] Forzar el uso de placeholders estáticos (ej. ? o :param) en todas las consultas directas (Raw SQL).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / pg)
+JavaScript
+// MAL: El input 'req.query.id' se concatena directamente en la cadena SQL
+const query = `SELECT * FROM users WHERE id = ${req.query.id}`;
+const result = await db.query(query);
+Código Optimizado (Node.js / pg)
+JavaScript
+// BIEN: Uso de consultas parametrizadas nativas del driver de base de datos
+const query = 'SELECT * FROM users WHERE id = $1';
+const result = await db.query(query, [req.query.id]);
+PA-04-04-662: Inyección de Comandos del Sistema Operativo (OS Command Injection)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-78 (Improper Neutralization of Special Elements used in an OS Command)
+Métricas Operacionales: Bloqueo absoluto de ejecuciones arbitrarias de shells del sistema desde hilos lógicos de la aplicación.
+1. Contexto y Detalle Técnico
+Ocurre cuando la aplicación ejecuta binarios del sistema operativo enviando argumentos dinámicos concatenados directamente en el shell. Un atacante puede emplear delimitadores de comandos (como ;, &&, |) para anexionar instrucciones maliciosas que se ejecutarán con los privilegios del proceso del servidor.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar llamadas directas a funciones que invoquen shells (ej. system(), exec(), sh).
+[ ] Si la ejecución es indispensable, pasar los parámetros como arrays de argumentos estrictamente delimitados a funciones que no levanten shells de consola de manera implícita.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python)
+Python
+# MAL: Ejecuta el comando en una terminal (/bin/sh) concatenando el input directamente
+import os
+os.system(f"ping -c 1 {user_input}")
+Código Optimizado (Python)
+Python
+# BIEN: Se utiliza subprocess inhabilitando la terminal y pasando parámetros como un array seguro
+import subprocess
+# Al establecer shell=False, los caracteres de delimitación no se interpretarán lógicamente
+result = subprocess.run(["ping", "-c", "1", user_input], shell=False, capture_output=True)
+PA-04-04-663: Cross-Site Scripting Reflejado (Reflected XSS)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-79 (Improper Neutralization of Input During Web Page Generation)
+Métricas Operacionales: Neutralización del 100% de scripts maliciosos inyectados en flujos de respuesta HTTP inmediatos.
+1. Contexto y Detalle Técnico
+El XSS reflejado se genera cuando una aplicación toma datos de una solicitud HTTP y los incluye en la respuesta inmediata sin un proceso de codificación o escapado contextual adecuado. Esto permite la ejecución de scripts arbitrarios en el navegador de la víctima.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Codificar contextualmente todas las salidas dinámicas (HTML, Atributos, JavaScript, URL, CSS).
+[ ] Habilitar de forma obligatoria políticas de cabecera de seguridad de Content Security Policy (CSP).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java / Spring Boot)
+Java
+// MAL: El input se retorna en el cuerpo HTML sin saneamiento ni codificación
+@GetMapping("/welcome")
+@ResponseBody
+public String welcome(@RequestParam String name) {
+    return "<h1>Bienvenido: " + name + "</h1>";
+}
+Código Optimizado (Java / Spring Boot)
+Java
+// BIEN: Uso de librerías de codificación contextual como OWASP Java Encoder
+import org.owasp.encoder.Encode;
+@GetMapping("/welcome")
+@ResponseBody
+public String welcomeSecure(@RequestParam String name) {
+    // Codificación contextual de salida para evitar interpretaciones sintácticas HTML
+    String safeName = Encode.forHtml(name);
+    return "<h1>Bienvenido: " + safeName + "</h1>";
+}
+PA-04-04-664: Cross-Site Scripting Persistente (Stored XSS)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-79 (Improper Neutralization of Input During Web Page Generation)
+Métricas Operacionales: Sanitización forzosa de campos destinados a la persistencia y posterior renderización en múltiples sesiones de usuario.
+1. Contexto y Detalle Técnico
+El XSS almacenado ocurre cuando los datos inyectados maliciosos son guardados permanentemente en la base de datos y se renderizan posteriormente en las vistas de múltiples usuarios del sistema sin saneamiento.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar sanitizadores de HTML robustos con listas blancas estrictas si la aplicación requiere procesar fragmentos ricos de texto (Rich Text / HTML).
+[ ] Forzar el escapado automático por defecto en los motores de plantillas del backend.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / Express / EJS)
+HTML
+<!-- MAL: El motor de plantilla procesa el campo de forma cruda omitiendo el escapado -->
+<div><%- comment.text %></div>
+Código Optimizado (Node.js / Express / DOMPurify)
+JavaScript
+// BIEN: Sanitización del input en el guardado y uso de escapado en la plantilla (<%= %>)
+import DOMPurify from 'dompurify';
+import { JSDOM } from 'jsdom';
+const window = new JSDOM('').window;
+const purify = DOMPurify(window);
+function saveComment(rawText) {
+    // Sanitizar usando un parser DOM restrictivo
+    const cleanText = purify.sanitize(rawText);
+    db.save({ text: cleanText });
+}
+PA-04-04-665: Server-Side Request Forgery (SSRF) mediante Peticiones de Red Salientes Descontroladas
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Bloqueo de peticiones internas maliciosas hacia redes privadas corporativas o metadatos en la nube.
+1. Contexto y Detalle Técnico
+El SSRF permite a un atacante inducir al servidor web a realizar peticiones de red hacia recursos internos privados (tales como localhost, rangos 10.0.0.0/8, 192.168.0.0/16 o el endpoint de metadatos de AWS 169.254.169.254), exfiltrando datos sensibles o escaneando la infraestructura interna no expuesta a internet.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Resolver el DNS del input del usuario y validar la dirección IP resultante contra una lista negra de rangos de direcciones IP privadas/bucle local antes de emitir la petición.
+[ ] No pasar URLs crudas enviadas por el cliente a librerías de conexión de red sin validación previa.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python)
+Python
+# MAL: Realiza la petición directa a la URL suministrada por el usuario sin filtros de red
+import requests
+def fetch_user_avatar(url):
+    return requests.get(url).content
+Código Optimizado (Python)
+Python
+# BIEN: Validación de IP resuelta para descartar direccionamiento privado o de loopback
+import requests
+import socket
+from urllib.parse import urlparse
+def fetch_avatar_secure(url):
+    parsed_url = urlparse(url)
+    hostname = parsed_url.hostname
+    # 1. Resolver el DNS de forma explícita
+    ip_address = socket.gethostbyname(hostname)
+    # 2. Descartar rangos privados (ejemplos simplificados)
+    if (ip_address.startswith("127.") or 
+        ip_address.startswith("192.168.") or 
+        ip_address.startswith("10.") or 
+        ip_address == "169.254.169.254"):
+        raise ValueError("Acceso denegado a infraestructura interna.")
+    return requests.get(url).content
+PA-04-04-666: Inyección de Entidades Externas XML (XXE)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Deshabilitación absoluta del procesamiento de esquemas DTD externos en cualquier parser de ficheros XML.
+1. Contexto y Detalle Técnico
+Ocurre cuando un analizador XML acepta referencias a entidades externas declaradas en la definición de tipo de documento (DTD) del archivo XML. Esto permite a un atacante leer archivos locales del servidor, comprometer conexiones o provocar denegación de servicio.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar los parsers XML locales de forma que deshabiliten completamente la resolución de entidades DTD y esquemas externos de red de forma obligatoria.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java / DocumentBuilder)
+Java
+// MAL: El parser por defecto de DocumentBuilder de Java permite la resolución de DTDs
+import javax.xml.parsers.DocumentBuilderFactory;
+DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+Código Optimizado (Java / DocumentBuilder Configurado)
+Java
+// BIEN: Configuración explícita para rechazar entidades externas de forma exhaustiva
+import javax.xml.parsers.DocumentBuilderFactory;
+DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+try {
+    // Deshabilitar DTDs de manera completa
+    dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+    dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+    dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+} catch (Exception e) {
+    // Log de error de inicialización segura
+}
+PA-04-04-667: Inyección de Plantillas del Lado del Servidor (SSTI)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-1336 (Improper Neutralization of Special Elements Used in a Template Engine)
+Métricas Operacionales: Reducción a 0% de compilación de plantillas con fragmentos concatenados dinámicamente por inputs de cliente.
+1. Contexto y Detalle Técnico
+La inyección de plantillas ocurre cuando el input de usuario se inserta directamente en la cadena del template en lugar de pasarse como datos contextuales contextuales a los motores (como Jinja2, Thymeleaf, Freemarker). Esto permite al motor ejecutar expresiones lógicas en el servidor bajo el contexto de ejecución de la aplicación, alcanzando la ejecución de comandos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No concatenar entradas de usuario en strings de plantillas antes de renderizarlas.
+[ ] Pasar las entradas exclusivamente dentro del mapeo de datos o variables reservadas del motor de plantillas.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / Jinja2)
+Python
+# MAL: Se crea el template de forma dinámica concatenando el input de usuario directamente
+from flask import render_template_string
+template = "<h1>Hola " + user_input + "</h1>"
+render_template_string(template)
+Código Optimizado (Python / Jinja2)
+Python
+# BIEN: Se utiliza el contexto de variables nativo del motor de plantillas
+from flask import render_template_string
+template = "<h1>Hola {{ name }}</h1>"
+render_template_string(template, name=user_input)
+PA-04-04-668: Deserialización Insegura de Objetos de Datos (Insecure Deserialization)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Cierre hermético de flujos de recreación de objetos tipados dinámicos procedentes de orígenes remotos.
+1. Contexto y Detalle Técnico
+Ocurre cuando una aplicación deserializa datos que contienen información de clases u objetos proporcionados por el cliente sin validar que pertenezcan a esquemas autorizados. En lenguajes como C# o Java, esto permite instanciar constructores y clases internas maliciosas que derivan en ejecución remota de código (RCE).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar serializar formatos binarios específicos del lenguaje (como binarios de Java, de .NET o Pickles en Python) para el transporte público.
+[ ] Configurar restricciones estrictas de tipo (Type Limits) si se utilizan parsers JSON/XML polimórficos.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (C# / Newtonsoft JSON)
+C#
+// MAL: El formateador acepta deserializar tipos declarados dinámicamente en el JSON
+using Newtonsoft.Json;
+var settings = new JsonSerializerSettings { TypeNameHandling = TypeNameHandling.All };
+var obj = JsonConvert.DeserializeObject<MyClass>(jsonPayload, settings);
+Código Optimizado (C# / System.Text.Json)
+C#
+// BIEN: Uso de serializadores modernos y seguros que no procesan metadatos de tipos dinámicos
+using System.Text.Json;
+// System.Text.Json no soporta deserialización polimórfica sin declaraciones explícitas, mitigando RCEs comunes
+var obj = JsonSerializer.Deserialize<MyClass>(jsonPayload);
+PA-04-04-669: Salto de Directorio (Path Traversal / LFI) mediante Rutas de Archivos Relativas
+Severidad: ALTA (High)
+Mapeo CWE: CWE-22 (Improper Limitation of a Pathname to a Restricted Directory)
+Métricas Operacionales: Bloqueo de la exfiltración de archivos críticos del sistema operativo mediante manipulación de rutas.
+1. Contexto y Detalle Técnico
+El Path Traversal permite a un atacante acceder a archivos del sistema de archivos local de la aplicación mediante la manipulación de variables de ruta que contienen secuencias de retroceso de directorio (como ../ o ..\).
+2. Puntos Clave de Verificación (Checklist)
+[ ] No utilizar rutas enviadas por el usuario directamente en llamadas al sistema de archivos.
+[ ] Emplear una lista blanca de nombres de archivos autorizados o forzar la resolución absoluta de la ruta comprobando que pertenezca a la carpeta raíz designada.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js)
+JavaScript
+// MAL: Se lee el archivo utilizando la variable de ruta directa enviada por el cliente
+import fs from 'fs';
+const file = req.query.file;
+fs.readFileSync('/var/www/uploads/' + file);
+Código Optimizado (Node.js)
+JavaScript
+// BIEN: Validación de ruta absoluta resuelta contra el directorio base autorizado
+import fs from 'fs';
+import path from 'path';
+const BASE_DIR = path.resolve('/var/www/uploads/');
+const fileParam = req.query.file;
+// 1. Resolver la ruta absoluta
+const resolvedPath = path.resolve(BASE_DIR, fileParam);
+// 2. Comprobar de forma matemática que el path final comience exactamente con la ruta base
+if (!resolvedPath.startsWith(BASE_DIR)) {
+    throw new Error("Access Denied: Path Traversal Attempted.");
+}
+const data = fs.readFileSync(resolvedPath);
+PA-04-04-670: Inclusión Remota de Archivos (RFI)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-98 (Improper Control of Generation of Code Using a Location-Specifier)
+Métricas Operacionales: Deshabilitación de la inclusión remota de código en runtime para entornos web.
+1. Contexto y Detalle Técnico
+Inclusión Remota de Archivos (RFI) permite cargar y ejecutar scripts arbitrarios alojados en servidores externos controlados por el atacante. Este vector es común en PHP cuando la directiva allow_url_include se encuentra maliciosamente activada.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar el motor de ejecución web desactivando la inclusión o lectura remota en tiempo de configuración global del motor.
+[ ] No permitir que los parámetros de usuario seleccionen dinámicamente scripts de inclusión local o remota.
+3. Plantilla de Mitigación y Corrección
+Configuración de Mitigación (php.ini)
+Ini, TOML
+# BIEN: Deshabilitar la capacidad de incluir recursos externos vía URL
+allow_url_fopen = Off
+allow_url_include = Off
+PA-04-04-671: Inyección de Cabeceras HTTP / HTTP Response Splitting
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-113 (Improper Neutralization of Write-In of Line Feeds in HTTP Headers)
+Métricas Operacionales: Reducción a 0% del envenenamiento de caché o inyecciones de cabeceras arbitrarias de respuesta.
+1. Contexto y Detalle Técnico
+Ocurre cuando un input de usuario que contiene saltos de línea (como caracteres de control de retorno de carro y salto de línea: CRLF o %0d%0a) es insertado en cabeceras HTTP de respuesta. Esto permite partir la respuesta en dos e inyectar un cuerpo HTML alternativo controlado por el atacante.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Sanitizar o descartar cualquier carácter de tipo Carriage Return (\r) o Line Feed (\n) de los datos asignados a cabeceras HTTP.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Java / Servlet API 6.0)
+Java
+// BIEN: Filtrado robusto de caracteres de control de salto de línea en las respuestas
+public void addSecureHeader(HttpServletResponse response, String headerName, String headerValue) {
+    // Reemplazar saltos de línea y retornos de carro antes de establecer la cabecera
+    String sanitizedValue = headerValue.replaceAll("(\\r|\\n)", "");
+    response.setHeader(headerName, sanitizedValue);
+}
+PA-04-04-672: Inyección de Filtros LDAP (LDAP Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-90 (Improper Neutralization of Special Elements used in an LDAP Query)
+Métricas Operacionales: Bloqueo de consultas fraudulentas en la búsqueda de directores activos corporativos.
+1. Contexto y Detalle Técnico
+La inyección LDAP ocurre cuando inputs maliciosos modifican la estructura lógica de los filtros de búsqueda utilizados para interactuar con servidores de directorio (como Active Directory). Los atacantes pueden eludir la autenticación de usuarios o exfiltrar listados de personal.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Escapar caracteres de control especiales LDAP (*, (, ), &, |, =, !) de los strings de filtrado dinámicos.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (C# / DirectorySearcher)
+C#
+// BIEN: Uso de métodos de codificación robustos para evitar inyección en filtros
+using System.DirectoryServices;
+using Microsoft.Security.Application; // Contiene codificadores específicos
+public SearchResult SearchUser(string username)
+{
+    // Escapar caracteres problemáticos para filtros LDAP
+    string sanitizedUsername = Encoder.LdapFilterEncode(username);
+    using (DirectoryEntry entry = new DirectoryEntry("LDAP://dc=mycorp,dc=com"))
+    {
+        using (DirectorySearcher searcher = new DirectorySearcher(entry))
+        {
+            searcher.Filter = $"(&(objectClass=user)(sAMAccountName={sanitizedUsername}))";
+            return searcher.FindOne();
+        }
+    }
+}
+PA-04-04-673: Inyección NoSQL (NoSQLi)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in Data Query)
+Métricas Operacionales: Impedir la alteración lógica de filtros de base de datos relacionales orientados a documentos (MongoDB).
+1. Contexto y Detalle Técnico
+Las bases de datos NoSQL suelen utilizar objetos lógicos estructurados (JSON/BSON) para realizar consultas. Si la aplicación acepta objetos proporcionados por el cliente o cadenas de texto sin validar de manera estricta el tipo de dato recibido, un atacante puede inyectar operadores lógicos de comparación de MongoDB (como {"$ne": ""}) para eludir autenticaciones de acceso.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Sanitizar y forzar la conversión explícita del input a tipos de datos planos (como String, Number, Boolean) antes de procesarlos en consultas.
+[ ] Configurar validadores de esquema de esquemas (Mongoose, Zod).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / Express / MongoDB)
+JavaScript
+// MAL: req.body.password puede venir como un objeto {"$gt": ""} evadiendo la autenticación
+const user = await db.collection('users').findOne({ 
+    username: req.body.username, 
+    password: req.body.password 
+});
+Código Optimizado (Node.js / Express / MongoDB)
+JavaScript
+// BIEN: Forzar tipado estricto a través de un esquema (ej. Zod) y tipado string plano
+import { z } from 'zod';
+const LoginSchema = z.object({
+    username: z.string(),
+    password: z.string() // Forzar que sea un string primitivo de forma estricta
+});
+const credentials = LoginSchema.parse(req.body);
+const user = await db.collection('users').findOne({ 
+    username: credentials.username, 
+    password: credentials.password 
+});
+PA-04-04-674: Denegación de Servicio por Expresiones Regulares (ReDoS)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-1333 (Inefficient Regular Expression Complexity)
+Métricas Operacionales: Evitar el bloqueo de hilos por cálculos de backtracking catastrófico bajo peticiones masivas concurrentes.
+1. Contexto y Detalle Técnico
+El backtracking catastrófico ocurre cuando un motor de expresiones regulares evalúa cadenas ambiguas contra un patrón regex mal estructurado (como (a+)+), resultando en un tiempo de procesamiento exponencial que satura el hilo único del servidor web.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar el uso de cuantificadores anidados o agrupaciones complejas ambiguas en las expresiones regulares aplicadas sobre inputs de usuario.
+[ ] Implementar tiempos de espera (timeouts) en los motores de expresiones regulares.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: Regex vulnerable a backtracking exponencial ante entradas largas como "aaaaaaa..."
+const regex = /^([a-zA-Z]+)*$/;
+regex.test(req.query.input);
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Regex lineal simple y simplificado con limitación lógica de caracteres
+const regex = /^[a-zA-Z]{1,100}$/;
+if (req.query.input.length <= 100) {
+    regex.test(req.query.input);
+}
+PA-04-04-675: Inyección de Lenguaje de Consulta XML (XPath Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-643 (Improper Neutralization of Data-oriented Input in an XPath Query)
+Métricas Operacionales: Bloqueo de exfiltraciones en motores documentales estructurados en árbol XML.
+1. Contexto y Detalle Técnico
+Al igual que SQLi, ocurre cuando inputs de usuario son inyectados de forma directa en strings lógicos de consultas XPath encargadas de interrogar estructuras de árbol XML. Los atacantes pueden extraer información de toda la base documental.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar parámetros pre-compilados y APIs parametrizadas para consultas XPath en lugar de ensamblar la cadena manualmente.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / lxml con parametrización)
+Python
+# BIEN: Uso de consultas parametrizadas con soporte nativo de variables XPath
+from lxml import etree
+doc = etree.parse("users.xml")
+# Declarar la expresión XPath usando variables de sustitución
+xpath_query = "/users/user[username=$user and password=$pwd]"
+# Ejecutar pasando los valores de forma segura aislada de la instrucción
+result = doc.xpath(xpath_query, user=user_input, pwd=password_input)
+PA-04-04-676: Inyección de Logs (Log Injection / CWE-117)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-117 (Improper Output Sanitization for Logs)
+Métricas Operacionales: Mantener la integridad histórica del sistema de auditoría evitando manipulaciones visuales de trazas de logs.
+1. Contexto y Detalle Técnico
+Si los inputs proporcionados por los usuarios se escriben directamente en archivos de registro sin saneamiento, un atacante puede inyectar caracteres de nueva línea (\n, \r) acompañados de entradas falsificadas del sistema para confundir a los administradores de seguridad o desorientar los análisis forenses.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Reemplazar todos los caracteres de retorno de carro y saltos de línea de los parámetros antes de registrarlos en los logs de la aplicación.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Java / SLF4J con saneamiento)
+Java
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+public class LogSecure {
+    private static final Logger logger = LoggerFactory.getLogger(LogSecure.class);
+    public void logUserAction(String action) {
+        // Sanitizar caracteres de salto de línea para evitar desbordamiento del log
+        String safeAction = action.replaceAll("[\\r\\n]", "_");
+        logger.info("Acción de usuario: {}", safeAction);
+    }
+}
+PA-04-04-677: Inyección de Argumentos en Procesos Internos (Argument Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-88 (Improper Neutralization of Argument Delimiters in a Command)
+Métricas Operacionales: Garantizar que las llamadas de sistemas no ejecuten subrutinas o flags destructivos de comandos legítimos.
+1. Contexto y Detalle Técnico
+Incluso si se evita el shell de consola utilizando una matriz de parámetros (descartando OS Command Injection tradicional), un atacante puede inyectar banderas legítimas del comando (como -e, --exec, -o) como valores de argumento si no se valida de forma restrictiva la sintaxis esperada.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Validar que los parámetros no comiencen con guiones (- o --) o usar el limitador de final de banderas -- de los binarios UNIX si se admiten argumentos variables.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / child_process)
+JavaScript
+import { spawn } from 'child_process';
+const userFilename = req.query.filename;
+// BIEN: Forzar que el argumento comience con un formato estricto y no admita banderas
+if (userFilename.startsWith('-')) {
+    throw new Error("Opción de argumento inválida");
+}
+// El uso del limitador '--' indica al comando git que lo que sigue son archivos y no banderas
+const gitProcess = spawn('git', ['log', '--', userFilename]);
+PA-04-04-678: SSRF de Segunda Fase / Ciego (Blind SSRF) en Procesadores de Webhooks
+Severidad: ALTA (High)
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Control de conexiones HTTP programadas de manera asíncrona hacia destinos no autorizados.
+1. Contexto y Detalle Técnico
+Se genera cuando la aplicación expone registros de webhooks que se llamarán de forma posterior en base a eventos de negocio. Si no hay restricción de salida, los sistemas internos desencadenarán solicitudes a servicios restringidos de forma descontrolada desde colas de trabajos internas.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Canalizar de forma exclusiva todas las llamadas de webhooks a través de un proxy proxy de salida dedicado (egress proxy) con políticas de control y aislamiento de red en la VPC.
+3. Plantilla de Mitigación y Corrección
+Diseño Arquitectural de Mitigación
+[Servicio de Webhook Backend] --> [Proxy de Red Egress (ej. Squid)] --> [Webhooks de Cliente]
+                                         |
+                       (Valida listas de IP privadas y locales)
+PA-04-04-679: Desbordamiento de Enteros (Integer Overflow/Underflow) en Validaciones Numéricas
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-190 (Integer Overflow or Wraparound)
+Métricas Operacionales: Prevención de elusiones lógicas por alteraciones del rango binario entero matemático.
+1. Contexto y Detalle Técnico
+Ocurre cuando operaciones aritméticas en lenguajes fuertemente tipados desbordan los límites lógicos de memoria del tipo de datos numérico utilizado, provocando que valores grandes pasen a ser negativos o cero, eludiendo controles de límites lógicos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Validar explícitamente los límites máximos y mínimos admisibles de las variables de entrada numéricas antes de realizar cálculos aritméticos.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go)
+Go
+package main
+import "math"
+import "errors"
+func AddItemQuantity(current, incoming int) (int, error) {
+    // Validar preventivamente desbordamientos de enteros antes de procesar la suma
+    if incoming > 0 && current > math.MaxInt - incoming {
+        return 0, errors.New("Integer Overflow detectado")
+    }
+    return current + incoming, nil
+}
+PA-04-04-680: Contaminación de Parámetros HTTP (HTTP Parameter Pollution - HPP)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-235 (Improper Handling of Multiple Parameters with the Same Name)
+Métricas Operacionales: Impedir manipulaciones de comportamiento en el motor de enrutamiento por el envío de múltiples parámetros repetidos en la URL.
+1. Contexto y Detalle Técnico
+Ocurre cuando se envían múltiples parámetros con el mismo identificador en la cadena de consulta (por ejemplo, ?id=1&id=2). Dependiendo del framework utilizado, el valor puede procesarse como un único valor, una lista o dar lugar a comportamientos inesperados de elusión en los middlewares de seguridad.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que la aplicación convalide de forma explícita que las variables esperadas contengan únicamente una sola representación primitiva y no arrays de datos, a menos que el endpoint admita listas declaradas de forma consciente.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Express con Middleware HPP)
+TypeScript
+import express from 'express';
+import hpp from 'hpp';
+const app = express();
+// BIEN: Configuración global del middleware HPP para procesar un único valor en la cadena de query
+// Si detecta parámetros duplicados, el middleware descarta los valores adicionales protegiendo los endpoints.
+app.use(express.json());
+app.use(hpp()); // Limpieza automática de parámetros polucionados en req.query y req.body

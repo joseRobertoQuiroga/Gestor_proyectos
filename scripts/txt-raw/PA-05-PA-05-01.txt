@@ -1,0 +1,785 @@
+﻿DOMINIO 5: ARQUITECTURA DE RED, COMUNICACIONES Y SERVICIOS DISTRIBUIDOS
+Subdominio 5.1: Inyección de Encabezados HTTP y Ataques de Contrabando de Peticiones (HTTP Request Smuggling) (Puntos 801 a 820)
+Contexto y Detalle Técnico General del Subdominio Este subdominio aborda las vulnerabilidades estructurales en el procesamiento de protocolos de red, centrándose en el análisis de peticiones HTTP/1.1 y HTTP/2. El foco de auditoría se sitúa en la detección de fallos de sincronización entre proxies de frontera (reversos, balanceadores de carga, WAF) y servidores de aplicación backend, lo cual propaga vectores de secuestro de peticiones (Request Smuggling), envenenamiento de caché (Web Cache Poisoning) e inyección de respuestas directas (HTTP Response Splitting/CRLF Injection). El aseguramiento de estos puntos requiere la validación estricta de las directivas RFC 7230, la de-duplicación de metadatos de control físico (como Content-Length), y el filtrado absoluto de caracteres de control de saltos de línea (\r\n) en cualquier cabecera dinámica para garantizar la integridad transaccional del canal de transporte lógico.
+PA-05-01-801: Inyección de Saltos de Línea (CRLF Injection) en Encabezados HTTP Personalizados
+Severidad: Alta
+Mapeo CWE: CWE-113 (Improper Control of Generation of Code and Metadata)
+Métricas Operacionales: Reducción de inyecciones a cero al rechazar de forma determinista caracteres de salto de carro (\r / %0d) y salto de línea (\n / %0a) en cualquier parámetro que interactúe con el establecimiento de cabeceras HTTP de respuesta.
+Código Vulnerable (JavaScript/Node.js)
+JavaScript
+// MAL: El valor provisto por el usuario se concatena directamente en los encabezados.
+// Un atacante puede pasar 'Premium\r\nSet-Cookie: session=attacker_token' para secuestrar sesiones.
+const http = require('http');
+const server = http.createServer((req, res) => {
+    const userRole = req.headers['x-user-role-input'];
+    res.setHeader('X-User-Role', userRole); 
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('OK');
+});
+server.listen(3000);
+Código Optimizado (JavaScript/Node.js)
+JavaScript
+// BIEN: Validación de caracteres prohibidos y sanitización estricta antes de la asignación.
+const http = require('http');
+const server = http.createServer((req, res) => {
+    const rawRole = req.headers['x-user-role-input'] || 'Guest';
+    // Remover cualquier carácter de control CRLF u otros caracteres no imprimibles
+    const sanitizedRole = rawRole.replace(/[\r\n\t]/g, '').trim();
+    // Aplicar lista blanca estricta para garantizar un dominio de valores cerrado
+    const allowedRoles = ['Admin', 'User', 'Guest'];
+    const finalRole = allowedRoles.includes(sanitizedRole) ? sanitizedRole : 'Guest';
+    res.setHeader('X-User-Role', finalRole);
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('OK');
+});
+server.listen(3000);
+PA-05-01-802: Contrabando de Peticiones HTTP por Discrepancia CL.TE (Content-Length / Transfer-Encoding)
+Severidad: Crítica
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Requests)
+Métricas Operacionales: Bloqueo absoluto de peticiones desalineadas en el microservicio rechazando de forma inmediata cualquier paquete que posea simultáneamente las cabeceras Content-Length y Transfer-Encoding.
+Código Vulnerable (Node.js/TCP Socket Raw Server)
+JavaScript
+// MAL: El servidor procesa manualmente peticiones TCP y da prioridad a 'Transfer-Encoding: chunked'
+// si existe, pero no descarta o valida si el proxy anterior dependía de 'Content-Length'.
+const net = require('net');
+const server = net.createServer((socket) => {
+    socket.on('data', (data) => {
+        const requestStr = data.toString();
+        // Parsea y procesa de forma ingenua sin comprobar la coexistencia conflictiva
+        if (requestStr.includes('Transfer-Encoding: chunked') && requestStr.includes('Content-Length:')) {
+            // Procesa como chunked, permitiendo que un payload oculto quede en la cola del socket TCP
+            processChunkedRequest(requestStr, socket);
+        }
+    });
+});
+server.listen(8080);
+Código Optimizado (Node.js/HTTP Standard Server)
+JavaScript
+// BIEN: Utilizar el motor HTTP nativo de Node.js (con apego estricto a la RFC 7230) 
+// que rechaza automáticamente con "400 Bad Request" solicitudes híbridas CL.TE y cierra la conexión física.
+const http = require('http');
+const server = http.createServer((req, res) => {
+    // Si ambas cabeceras coexisten en la trama HTTP cruda, Node.js rechaza de fábrica la petición.
+    // Adicionalmente, forzamos de forma proactiva la consistencia en el controlador de la aplicación.
+    if (req.headers['content-length'] && req.headers['transfer-encoding']) {
+        res.writeHead(400, { 'Connection': 'close', 'Content-Type': 'text/plain' });
+        return res.end('Bad Request: Dual framing headers are prohibited.');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('Request processed securely.');
+});
+server.listen(8080);
+PA-05-01-803: Contrabando de Peticiones HTTP por Discrepancia TE.CL (Transfer-Encoding / Content-Length)
+Severidad: Crítica
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Requests)
+Métricas Operacionales: Mitigación de la evasión de firewalls forzando la consistencia donde el backend asume únicamente un formato de longitud explícito y rechaza variantes de codificación de transferencia no soportadas directamente.
+Código Vulnerable (Python/Flask WSGI)
+Python
+# MAL: Middleware WSGI que procesa el cuerpo basado en 'Content-Length' sin verificar 
+# si el proxy reverso procesó la petición usando 'Transfer-Encoding: chunked'.
+from flask import Flask, request, Response
+app = Flask(__name__)
+@app.route('/submit', methods=['POST'])
+def handle_submit():
+    # El servidor lee 'Content-Length' pero ignora que hay un chunk con un prefijo de petición contrabandeado
+    content_len = int(request.headers.get('Content-Length', 0))
+    body = request.stream.read(content_len)
+    return Response("Data received", status=200)
+Código Optimizado (Python/Flask WSGI)
+Python
+# BIEN: Interceptar activamente discrepancias de codificación a nivel del servidor de aplicaciones
+# y rechazar peticiones con malformaciones de transferencia híbridas de acuerdo a RFC 7230.
+from flask import Flask, request, abort
+app = Flask(__name__)
+@app.before_request
+def enforce_framing_integrity():
+    has_cl = 'Content-Length' in request.headers
+    has_te = 'Transfer-Encoding' in request.headers
+    if has_cl and has_te:
+        # RFC 7230 Sección 3.3.3: Si se reciben ambas, Transfer-Encoding debe prevalecer
+        # pero para evitar desincronización con proxies viejos, se debe rechazar con HTTP 400.
+        abort(400, "Ambiguous transmission framing (both Content-Length and Transfer-Encoding detected)")
+    if has_te and "chunked" not in request.headers.get('Transfer-Encoding', '').lower():
+        abort(400, "Unsupported transfer-encoding mechanism")
+@app.route('/submit', methods=['POST'])
+def handle_submit():
+    return "Data received securely", 200
+PA-05-01-804: Contrabando de Peticiones HTTP mediante Cabeceras Ofuscadas (TE.TE)
+Severidad: Crítica
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Requests)
+Métricas Operacionales: Impedir la evasión de firmas de proxy mediante variaciones exóticas de cabeceras de transferencia como Transfer-Encoding: \txchunked o saltos invisibles de espacio.
+Código Vulnerable (Go/Net HTTP Custom Parser)
+Go
+// MAL: El parseador manual busca la cabecera "Transfer-Encoding" mediante coincidencia exacta
+// ignorando que variantes como "Transfer-Encoding : chunked" (con espacio antes de los dos puntos)
+// o cabeceras duplicadas confunden al proxy intermedio pero son aceptadas por este backend.
+package main
+import (
+"net/http"
+"strings"
+)
+func handleRequestVulnerable(w http.ResponseWriter, r *http.Request) {
+teHeader := r.Header.Get("Transfer-Encoding")
+if strings.Contains(teHeader, "chunked") {
+// Procesa como chunked de manera indiscriminada
+}
+}
+Código Optimizado (Go/Net HTTP)
+Go
+// BIEN: Usar la estructura nativa y endurecida de parsing de Go que aplica de fábrica
+// el estándar estricto de RFC 7230, descartando peticiones con sintaxis de cabecera inválida.
+package main
+import (
+"net/http"
+)
+func handleRequestOptimized(w http.ResponseWriter, r *http.Request) {
+// Comprobar activamente duplicidades u ofuscaciones en los metadatos de codificación de transferencia
+teHeaders := r.Header["Transfer-Encoding"]
+if len(teHeaders) > 1 {
+http.Error(w, "Duplicate Transfer-Encoding headers are prohibited", http.StatusBadRequest)
+return
+}
+if len(teHeaders) == 1 {
+normalizedTE := r.Header.Get("Transfer-Encoding")
+// Si contiene una definición ambigua o de tipo alternativo que no sea estrictamente compatible
+if normalizedTE != "chunked" && normalizedTE != "identity" {
+http.Error(w, "Unrecognized Transfer-Encoding scheme", http.StatusBadRequest)
+return
+}
+}
+w.WriteHeader(http.StatusOK)
+w.Write([]byte("Request validated successfully"))
+}
+PA-05-01-805: Inyección de Cabeceras HTTP mediante Manipulación de X-Forwarded-For para Bypass de Controles
+Severidad: Alta
+Mapeo CWE: CWE-345 (Insufficient Verification of Data Authenticity)
+Métricas Operacionales: Bloquear la spoofing de IPs de origen mediante la validación y confianza exclusiva en proxies declarados en la red interna del clúster (VPC).
+Código Vulnerable (TypeScript/Express)
+TypeScript
+// MAL: El middleware lee de forma ciega la cabecera 'X-Forwarded-For' para aplicar 
+// restricciones de red internas, permitiendo que cualquier cliente externo falsifique su IP.
+import express, { Request, Response } from 'express';
+const app = express();
+app.get('/admin', (req: Request, res: Response) => {
+    const clientIp = req.headers['x-forwarded-for'] as string;
+    if (clientIp === '127.0.0.1') {
+        res.send("Welcome Admin to Internal Console");
+    } else {
+        res.status(403).send("Forbidden");
+    }
+});
+Código Optimizado (TypeScript/Express)
+TypeScript
+// BIEN: Configurar 'trust proxy' con subredes estrictas de balanceadores de carga 
+// y usar req.ip, que recupera el origen confiable de la capa de transporte TCP.
+import express, { Request, Response } from 'express';
+const app = express();
+// Confiar EXCLUSIVAMENTE en las IPs del proxy inverso corporativo (por ejemplo, Localhost o VPC CIDR)
+app.set('trust proxy', ['loopback', '10.0.0.0/8']);
+app.get('/admin', (req: Request, res: Response) => {
+    // req.ip usará la IP real obtenida por el proxy confiable y no la cabecera inyectada del cliente
+    const clientIp = req.ip; 
+    const allowedIps = ['127.0.0.1', '::1'];
+    if (allowedIps.includes(clientIp)) {
+        res.send("Welcome Admin to Internal Console");
+    } else {
+        res.status(403).send("Forbidden: Remote network source is untrusted");
+    }
+});
+PA-05-01-806: Exposición de Sesiones mediante Inyección del Encabezado Set-Cookie vía CRLF
+Severidad: Crítica
+Mapeo CWE: CWE-93 (Improper Neutralization of CRLF Sequences)
+Métricas Operacionales: Garantizar que los métodos generadores de cookies escapen de forma nativa e inmutable caracteres de control antes de serializar respuestas.
+Código Vulnerable (Python/Django-like Manual Setter)
+Python
+# MAL: Asignación de cookies de forma manual manipulando strings sin escapar CRLF.
+# Un valor dinámico de 'theme' de tipo 'dark\r\nSet-Cookie: session=fake_cookie' inyecta una cookie de sesión.
+def set_preference_vulnerable(request, response, theme_input):
+    response['Set-Cookie'] = f"theme={theme_input}; Path=/; HttpOnly"
+    return response
+Código Optimizado (Python/Standard Framework Cookie API)
+Python
+# BIEN: Utilizar métodos incorporados y endurecidos de gestión de cookies que aplican
+# codificación de caracteres y descartan metadatos adicionales de forma automatizada.
+from django.utils.http import urlsafe_base64_encode
+def set_preference_optimized(request, response, theme_input):
+    # Validar que el valor contenga únicamente caracteres alfanuméricos sanos
+    if not theme_input.isalnum():
+        raise ValueError("Invalid characters detected in cookie values")
+    # El framework nativo protege el encabezado ante cualquier escape de salto de carro
+    response.set_cookie(
+        key='theme',
+        value=theme_input,
+        path='/',
+        httponly=True,
+        secure=True,
+        samesite='Lax'
+    )
+    return response
+PA-05-01-807: Envenenamiento de Caché (Web Cache Poisoning) por Inyección de Cabeceras no Indexadas (Unkeyed Headers)
+Severidad: Alta
+Mapeo CWE: CWE-523 (Unprotected Cookie in Information Sensitive to Cache)
+Métricas Operacionales: Asegurar que los generadores de recursos dinámicos no utilicen cabeceras ajenas a la llave de caché (X-Forwarded-Host, X-Host-Override) para renderizar enlaces absolutos en respuestas HTML estáticas.
+Código Vulnerable (TypeScript/Node.js Fastify)
+TypeScript
+// MAL: El servidor genera un enlace absoluto basado en el encabezado 'X-Forwarded-Host'.
+// Si el CDN almacena la respuesta en caché bajo la ruta '/home', un atacante puede inyectar su dominio
+// en 'X-Forwarded-Host', redirigiendo a los futuros visitantes legítimos a su sitio malicioso.
+import Fastify from 'fastify';
+const fastify = Fastify();
+fastify.get('/home', async (request, reply) => {
+    const host = request.headers['x-forwarded-host'] || request.headers['host'] || 'example.com';
+    reply.type('text/html').send(`<html><body><a href="https://${host}/login">Acceso</a></body></html>`);
+});
+Código Optimizado (TypeScript/Node.js Fastify)
+TypeScript
+// BIEN: Configurar una constante estática de host inmutable de origen interno, o mapear
+// las cabeceras permitidas en las llaves de caché del balanceador de forma mandatoria.
+import Fastify from 'fastify';
+const fastify = Fastify();
+// Forzar el host del portal corporativo de forma inmutable
+const STABLE_SYSTEM_HOST = process.env.SERVER_EXTERNAL_DOMAIN || 'example.com';
+fastify.get('/home', async (request, reply) => {
+    // Generar enlaces estrictamente basados en constantes estáticas de producción controladas internamente
+    reply.type('text/html').send(`<html><body><a href="https://${STABLE_SYSTEM_HOST}/login">Acceso</a></body></html>`);
+});
+PA-05-01-808: Redirecciones Abiertas por Manipulación de la Cabecera Host sin Validación
+Severidad: Alta
+Mapeo CWE: CWE-601 (URL Redirection to Untrusted Site)
+Métricas Operacionales: Evitar la re-rutación dinámica a dominios maliciosos validando la cabecera Host recibida contra una lista blanca (Allowlist) explícita de dominios federados autorizados.
+Código Vulnerable (TypeScript/NestJS)
+TypeScript
+// MAL: El controlador asume que req.headers.host pertenece siempre a un subdominio legítimo
+// y lo concatena para orquestar saltos de redirección del usuario en procesos de autenticación.
+import { Controller, Get, Req, Res } from '@nestjs/common';
+import { Request, Response } from 'express';
+@Controller('auth')
+export class AuthController {
+  @Get('callback')
+  redirectCallback(@Req() req: Request, @Res() res: Response) {
+    const host = req.headers.host;
+    res.redirect(`https://${host}/dashboard`);
+  }
+}
+Código Optimizado (TypeScript/NestJS)
+TypeScript
+// BIEN: Validar rigurosamente el dominio de destino contra un conjunto inmutable de dominios admitidos.
+import { Controller, Get, Req, Res, BadRequestException } from '@nestjs/common';
+import { Request, Response } from 'express';
+@Controller('auth')
+export class AuthController {
+  private readonly allowedDomains = new Set(['myfirm.com', 'admin.myfirm.com', 'api.myfirm.com']);
+  @Get('callback')
+  redirectCallback(@Req() req: Request, @Res() res: Response) {
+    const rawHost = req.headers.host;
+    if (!rawHost) {
+        throw new BadRequestException("Missing Host header");
+    }
+    // Remover puerto si está presente en la cabecera (p. ej., myfirm.com:8080)
+    const hostName = rawHost.split(':')[0].toLowerCase();
+    if (!this.allowedDomains.has(hostName)) {
+        throw new BadRequestException("Untrusted application Host header");
+    }
+    res.redirect(`https://${hostName}/dashboard`);
+  }
+}
+PA-05-01-809: Desalineación de Parseadores por Presencia de Múltiples Cabeceras Content-Length
+Severidad: Crítica
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Requests)
+Métricas Operacionales: Cancelar conexiones asíncronas de manera proactiva cuando la petición contenga más de un encabezado Content-Length o un solo encabezado con valores múltiples delimitados por comas.
+Código Vulnerable (Java/Custom TCP Socket Server)
+Java
+// MAL: El parseador manual lee la primera ocurrencia de Content-Length sin validar si
+// existen múltiples definiciones diferentes, un vector clásico de ocultamiento de payloads en proxies.
+import java.io.*;
+import java.net.*;
+public class SocketHttpServer {
+    public void process(Socket s) throws Exception {
+        BufferedReader reader = new BufferedReader(new InputStreamReader(s.getInputStream()));
+        String line;
+        int contentLength = -1;
+        while ((line = reader.readLine()) != null && !line.isEmpty()) {
+            if (line.startsWith("Content-Length:")) {
+                contentLength = Integer.parseInt(line.split(":")[1].trim());
+                // Error: Sigue iterando sin validar duplicidades o inconsistencias
+            }
+        }
+    }
+}
+Código Optimizado (Java/Netty Standard Server)
+Java
+// BIEN: Utilizar parsers asíncronos corporativos altamente validados (como Netty)
+// que aplican controles rigurosos de parsing e inhabilitan peticiones con anomalías de longitud.
+import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.codec.http.HttpServerKeepAliveHandler;
+// Al configurar el pipeline de Netty, el decodificador HttpServerCodec realiza de fábrica:
+// 1. Detección de duplicidad de Content-Length y conversión automática a 400 Bad Request.
+// 2. Control de Transfer-Encoding híbrido inválido en la misma transacción TCP.
+public class SecureChannelInitializer extends io.netty.channel.ChannelInitializer<io.netty.channel.socket.SocketChannel> {
+    @Override
+    protected void initChannel(io.netty.channel.socket.SocketChannel ch) {
+        ch.pipeline()
+          .addLast(new HttpServerCodec()) // Valida cabeceras duplicadas y tamaños máximos
+          .addLast(new HttpServerKeepAliveHandler());
+    }
+}
+PA-05-01-810: Contrabando de Peticiones HTTP/2 a HTTP/1 (HTTP/2 Downgrade Smuggling)
+Severidad: Crítica
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Requests)
+Métricas Operacionales: Garantizar la depuración y exclusión absoluta de saltos de carro (\r\n) en cabeceras al realizar traducciones de protocolos (HTTP/2 -> HTTP/1.1) en proxies de aplicación de frontera.
+Código Vulnerable (Go/Reverse Proxy HTTP2 Custom Mapper)
+Go
+// MAL: El mapeador de cabeceras HTTP/2 a HTTP/1.1 copia literalmente los valores.
+// Si un atacante envía un valor HTTP/2 con saltos de línea incrustados (lo cual permite HTTP/2),
+// al traducirse a HTTP/1.1 en el backend se interpretará como múltiples cabeceras adicionales independientes.
+package main
+import (
+"net/http"
+)
+func MapHeadersVulnerable(h2Headers http.Header) http.Header {
+h1Headers := make(http.Header)
+for key, values := range h2Headers {
+for _, val := range values {
+h1Headers.Add(key, val) // Copiado sin sanitización de saltos CRLF
+}
+}
+return h1Headers
+}
+Código Optimizado (Go/Reverse Proxy HTTP2 Secure Mapper)
+Go
+// BIEN: Filtrado estricto de cualquier carácter de control o de formateo (ASCII < 32)
+// en las claves y valores antes de mapear la traducción hacia el motor HTTP/1.1 tradicional.
+package main
+import (
+"net/http"
+"strings"
+)
+func MapHeadersOptimized(h2Headers http.Header) http.Header {
+h1Headers := make(http.Header)
+for key, values := range h2Headers {
+// Limpiar de forma estricta la clave de la cabecera
+cleanKey := strings.Map(func(r rune) rune {
+if r < 32 || r == 127 {
+return -1 // Eliminar caracteres de control ASCII
+}
+return r
+}, key)
+for _, val := range values {
+// Limpiar caracteres de control, salto de línea (\r, \n) y tabuladores del valor
+cleanVal := strings.Map(func(r rune) rune {
+if r == '\r' || r == '\n' || r < 32 || r == 127 {
+return -1 // Filtrado completo de saltos de carro y escapes binarios
+}
+return r
+}, val)
+h1Headers.Add(cleanKey, cleanVal)
+}
+}
+return h1Headers
+}
+PA-05-01-811: Inyección de Respuestas HTTP (HTTP Response Splitting) en Controladores de Redirección
+Severidad: Alta
+Mapeo CWE: CWE-113 (Improper Control of Generation of Code and Metadata)
+Métricas Operacionales: Bloquear la segmentación de respuestas forzando que cualquier redirección asocie únicamente parámetros de ruta bien estructurados y filtrando secuencias de escape %0d%0a.
+Código Vulnerable (PHP/Manual Response Header)
+PHP
+<?php
+// MAL: El script concatena la entrada de la URL directamente en el encabezado de redirección Location.
+// Un payload como: 'http://localhost/red.php?url=%0d%0aHTTP/1.1%20200%20OK%0d%0aContent-Type:%20text/html...'
+// provoca que el navegador reciba dos respuestas HTTP válidas aisladas, permitiendo XSS en la segunda.
+$targetUrl = $_GET['url'];
+header("Location: " . $targetUrl);
+exit;
+?>
+Código Optimizado (PHP/Secure Framework Pattern)
+PHP
+<?php
+// BIEN: Validación de la estructura de la URL y descarte total de caracteres de control
+// utilizando filtros integrados de la especificación nativa de PHP.
+$targetUrl = $_GET['url'] ?? '';
+// 1. Filtrar caracteres CRLF de forma directa
+$sanitizedUrl = str_replace(array("\r", "\n", "%0d", "%0a"), '', $targetUrl);
+// 2. Validar que sea una URL bien formada y que pertenezca a un protocolo seguro (HTTPS)
+if (filter_var($sanitizedUrl, FILTER_VALIDATE_URL) !== false) {
+    $parsedUrl = parse_url($sanitizedUrl);
+    // Limitar las redirecciones exclusivamente al dominio corporativo
+    $allowedHosts = ['myfirm.com', 'secure.myfirm.com'];
+    if (isset($parsedUrl['host']) && in_set($parsedUrl['host'], $allowedHosts)) {
+        header("Location: " . $sanitizedUrl, true, 302);
+        exit;
+    }
+}
+// Fallback por defecto ante URLs sospechosas
+header("Location: https://myfirm.com/dashboard", true, 302);
+exit;
+function in_set($needle, $haystack) {
+    return in_array($needle, $haystack, true);
+}
+?>
+PA-05-01-812: Inyección de Directivas en Cabeceras CORS (Access-Control-Allow-Origin) mediante Metadatos del Cliente
+Severidad: Alta
+Mapeo CWE: CWE-113 (Improper Control of Generation of Code and Metadata)
+Métricas Operacionales: Eliminar la asignación automática de cabeceras CORS basadas en la cabecera Origin dinámica del cliente, validando previamente contra un conjunto inmutable cerrado de orígenes de confianza.
+Código Vulnerable (TypeScript/Node.js)
+TypeScript
+// MAL: Copiar directamente la cabecera 'Origin' sin validación para resolver el CORS dinámico,
+// facilitando a sitios de atacantes consumir los endpoints autorizados mediante credenciales locales.
+import http from 'http';
+const server = http.createServer((req, res) => {
+    const clientOrigin = req.headers['origin'] as string;
+    if (clientOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', clientOrigin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+    }
+    res.end("CORS Vulnerable Response");
+});
+server.listen(3000);
+Código Optimizado (TypeScript/Node.js)
+TypeScript
+// BIEN: Comparar contra un conjunto inmutable de orígenes (Allowlist) de producción corporativa.
+import http from 'http';
+const allowedOrigins = new Set([
+    'https://myfirm.com',
+    'https://admin.myfirm.com',
+    'https://app.myfirm.com'
+]);
+const server = http.createServer((req, res) => {
+    const clientOrigin = req.headers['origin'] as string;
+    // Verificar si el origen del cliente forma parte explícita de nuestro listado seguro
+    if (clientOrigin && allowedOrigins.has(clientOrigin.toLowerCase().trim())) {
+        res.setHeader('Access-Control-Allow-Origin', clientOrigin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+    } else {
+        // En caso contrario, se deniega explícitamente el intercambio CORS
+        res.setHeader('Access-Control-Allow-Origin', 'null');
+    }
+    res.end("Secure CORS Processed");
+});
+server.listen(3000);
+PA-05-01-813: Desincronización de Proxy por Truncamiento de Cabeceras utilizando Bytes Nulos (%00)
+Severidad: Crítica
+Mapeo CWE: CWE-113 (Improper Control of Generation of Code and Metadata)
+Métricas Operacionales: Invalidar transacciones que contengan el carácter nulo (\x00 / %00) en valores de cabeceras dinámicas, evitando que proxies escritos en C/C++ trunquen la cadena de datos en memoria.
+Código Vulnerable (C#/.NET Core Controller)
+C#
+// MAL: El backend procesa cabeceras de re-enrutamiento personalizadas 'X-Routing-Target'
+// admitiendo caracteres que pueden truncar la lectura en pasarelas Nginx o HAProxy heredadas.
+using Microsoft.AspNetCore.Mvc;
+[ApiController]
+[Route("api")]
+public class GatewayController : ControllerBase
+{
+    [HttpGet("route")]
+    public IActionResult RouteTarget()
+    {
+        string rawHeader = Request.Headers["X-Routing-Target"];
+        // Procesa el string sin validar la presencia de terminaciones nulas
+        return Ok($"Routing initialized to: {rawHeader}");
+    }
+}
+Código Optimizado (C#/.NET Core Controller)
+C#
+// BIEN: Implementar la detención global de peticiones con caracteres nulos o no admisibles
+// mediante interceptores robustos en el middleware del ciclo de vida de Kestrel.
+using Microsoft.AspNetCore.Mvc;
+using System;
+[ApiController]
+[Route("api")]
+public class GatewayController : ControllerBase
+{
+    [HttpGet("route")]
+    public IActionResult RouteTarget()
+    {
+        string rawHeader = Request.Headers["X-Routing-Target"];
+        if (string.IsNullOrEmpty(rawHeader))
+        {
+            return BadRequest("Missing routing target specification");
+        }
+        // Validación estricta contra bytes nulos o secuencias de control inyectadas
+        if (rawHeader.Contains("\0") || rawHeader.Contains("%00"))
+        {
+            return BadRequest("Malformed routing metadata: Carriage controls and nulls are forbidden");
+        }
+        // Sanitización complementaria limitando a caracteres estrictamente alfanuméricos y barras seguras
+        string sanitizedHeader = System.Text.RegularExpressions.Regex.Replace(rawHeader, @"[^a-zA-Z0-9_\-/]", "");
+        return Ok($"Routing initialized securely to: {sanitizedHeader}");
+    }
+}
+PA-05-01-814: Evasión de Autorización (Bypass) mediante Inyección de X-Original-URL / X-Rewrite-URL
+Severidad: Crítica
+Mapeo CWE: CWE-288 (How-To Bypass Authorization)
+Métricas Operacionales: Configurar la anulación proactiva de cabeceras de sobreescritura de enrutamiento histórico (X-Original-URL, X-Rewrite-URL) en el API Gateway y el servidor de aplicaciones backend.
+Código Vulnerable (JavaScript/Express Router)
+JavaScript
+// MAL: El sistema de enrutamiento evalúa las peticiones basándose en la ruta física,
+// pero el API Gateway intermedio procesa cabeceras heredadas como 'X-Original-URL'
+// permitiendo que un atacante consuma '/admin' pasando '/' como URI pública.
+const express = require('express');
+const app = express();
+app.get('/public', (req, res) => {
+    res.send("Public resource accessible to everyone");
+});
+app.get('/admin', (req, res) => {
+    // Si la pasarela enrutó aquí basándose en X-Original-URL sin autorización, se expone el recurso
+    res.send("Secret administrative content");
+});
+Código Optimizado (JavaScript/Express Router)
+JavaScript
+// BIEN: Descartar de forma proactiva y uniforme las cabeceras de anulación de URL
+// en el punto más cercano de ingreso antes de ejecutar cualquier middleware de autorización.
+const express = require('express');
+const app = express();
+app.use((req, res, next) => {
+    const dangerousHeaders = ['x-original-url', 'x-rewrite-url', 'x-forwarded-server'];
+    // Eliminar completamente cualquier cabecera que simule sobreescritura de ruta
+    dangerousHeaders.forEach(header => {
+        if (req.headers[header]) {
+            delete req.headers[header];
+        }
+    });
+    next();
+});
+app.get('/public', (req, res) => {
+    res.send("Public resource verified");
+});
+app.get('/admin', (req, res) => {
+    // Implementar autenticación robusta y control de roles desacoplado del path
+    if (req.headers['authorization']) {
+        return res.send("Protected Administrative Panel");
+    }
+    res.status(401).send("Unauthorized Access Attempt");
+});
+PA-05-01-815: Desincronización de Buffers por Envío de Cabeceras con Caracteres de Espacio Alternativos
+Severidad: Alta
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Requests)
+Métricas Operacionales: Garantizar que el motor rechace peticiones que introduzcan tabuladores horizontales (\x09) o verticales (\x0b) entre el nombre de la cabecera y los dos puntos, previniendo discrepancias lógicas de análisis.
+Código Vulnerable (Python/Raw HTTP TCP Parse)
+Python
+# MAL: El parseador busca el caracter ':' ignorando espacios no estándar que proxies intermedios
+# pueden descartar mientras este backend los asocia como parte del identificador de cabecera.
+def parse_headers_vulnerable(raw_socket_stream):
+    headers = {}
+    for line in raw_socket_stream.split(b"\r\n"):
+        if b":" in line:
+            parts = line.split(b":", 1)
+            # Vulnerable: No valida si hay espacios o tabuladores antes de los dos puntos
+            headers[parts[0].decode('latin1')] = parts[1].strip().decode('latin1')
+    return headers
+Código Optimizado (Python/Uvicorn-Gunicorn Robust Engine)
+Python
+# BIEN: Utilizar servidores ASGI/WSGI estandarizados (como Uvicorn con h11) que implementan
+# parsing determinista y rechazan de inmediato espacios no contemplados en la especificación RFC 7230.
+import re
+# Si se requiere validación manual, forzar que el identificador de la cabecera 
+# esté compuesto única y estrictamente por caracteres imprimibles sin espacios.
+HEADER_NAME_VALIDATOR = re.compile(r"^[a-zA-Z0-9_\-]+$")
+def parse_headers_optimized(headers_dict):
+    sanitized_headers = {}
+    for key, val in headers_dict.items():
+        # Validar sintaxis inmutable del nombre del encabezado
+        if not HEADER_NAME_VALIDATOR.match(key):
+            raise ValueError(f"Security Policy Violation: Malformed HTTP Header name: {key}")
+        # Limpiar caracteres de control en el valor de la cabecera
+        sanitized_val = val.replace("\r", "").replace("\n", "").strip()
+        sanitized_headers[key.lower()] = sanitized_val
+    return sanitized_headers
+PA-05-01-816: Explotación de Solicitudes Concurrentes mediante Canalización HTTP (Pipelining) Insegura
+Severidad: Alta
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Requests)
+Métricas Operacionales: Forzar el cierre definitivo de los canales TCP de conexión tras la resolución de peticiones ambiguas, anulando el soporte de solicitudes canalizadas paralelas no multiplexadas.
+Código Vulnerable (Java/Thread-Based Custom Socket Handler)
+Java
+// MAL: El servidor lee de forma continua sobre la misma conexión TCP sin limpiar el búfer de entrada.
+// Si se inyecta una petición con contrabando en una ráfaga (pipelined stream), se ejecutará
+// en el contexto del siguiente hilo de trabajo, mezclando la autenticación de usuarios diferentes.
+import java.io.*;
+import java.net.*;
+public class PipelinedHandler implements Runnable {
+    private Socket client;
+    public void run() {
+        try {
+            InputStream in = client.getInputStream();
+            // Bucle que lee de forma consecutiva asumiendo flujo limpio ordenado
+            while (true) {
+                String request = readRequest(in);
+                if (request == null) break;
+                processAndRespond(request, client.getOutputStream());
+            }
+        } catch (Exception e) {}
+    }
+    private String readRequest(InputStream in) { return ""; /* Parsing ingenuo */ }
+    private void processAndRespond(String r, OutputStream o) {}
+}
+Código Optimizado (Java/Spring Boot Jetty Embedded Server)
+Java
+// BIEN: Utilizar motores de aplicaciones que configuren por defecto políticas de
+// cierre de conexión 'Connection: close' ante transacciones que contengan tramas complejas,
+// o configurar servidores web modernos que de-multiplexen las solicitudes a nivel lógico (HTTP/2).
+import org.springframework.boot.web.embedded.jetty.JettyServletWebServerFactory;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+@Configuration
+public class ServerSecurityConfig {
+    @Bean
+    public JettyServletWebServerFactory jettyFactory() {
+        JettyServletWebServerFactory factory = new JettyServletWebServerFactory();
+        factory.addServerCustomizers(server -> {
+            // Deshabilitar soporte de Keep-Alive para conexiones con framing propenso a colisión
+            // y limitar el buffer de solicitudes concurrentes de forma estricta.
+            server.setAttribute("org.eclipse.jetty.server.HttpConfiguration.delayDispatchUntilContent", true);
+        });
+        return factory;
+    }
+}
+PA-05-01-817: Validación Laxa del Delimitador de Cabeceras en Servidores TCP de Bajo Nivel
+Severidad: Alta
+Mapeo CWE: CWE-113 (Improper Control of Generation of Code and Metadata)
+Métricas Operacionales: Denegar transacciones que utilicen secuencias de fin de línea inconsistentes (por ejemplo, aceptar saltos \n aislados sin \r), impidiendo la desalineación de tramas de red.
+Código Vulnerable (C++ / ASIO TCP Server)
+C++
+// MAL: El parseador de peticiones del servidor lee el socket y considera fin de cabecera
+// ante la presencia de un simple salto de línea '\n', divergiendo del comportamiento de proxies
+// anteriores que buscan exclusivamente el estándar inmutable '\r\n'.
+#include <iostream>
+#include <string>
+#include <boost/asio.hpp>
+void parseRequestVulnerable(boost::asio::ip::tcp::socket& socket) {
+    boost::asio::streambuf buf;
+    // Detiene la lectura ante el primer '\n' sin importar la validez de la trama HTTP
+    boost::asio::read_until(socket, buf, "\n");
+    std::string data(boost::asio::buffers_begin(buf.data()), boost::asio::buffers_end(buf.data()));
+    // Procesa cabeceras
+}
+Código Optimizado (C++)
+C++
+// BIEN: Respetar rigurosamente la secuencia delimitadora de metadatos '\r\n\r\n' de HTTP/1.1.
+// De lo contrario, rechazar la conexión por el bien de la integridad de los datos.
+#include <iostream>
+#include <string>
+#include <boost/asio.hpp>
+void parseRequestOptimized(boost::asio::ip::tcp::socket& socket) {
+    boost::asio::streambuf buf;
+    boost::system::error_code ec;
+    // Leer buscando la secuencia de control completa y conforme al estándar RFC 7230
+    boost::asio::read_until(socket, buf, "\r\n\r\n", ec);
+    if (ec) {
+        // Enviar error inmediato y abortar la conexión TCP
+        boost::asio::write(socket, boost::asio::buffer("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"));
+        socket.close();
+        return;
+    }
+    std::string requestContent(boost::asio::buffers_begin(buf.data()), boost::asio::buffers_end(buf.data()));
+    // Procesamiento seguro
+}
+PA-05-01-818: Inyección de Metadatos gRPC en Puertas de Enlace HTTP/2 Transversales (gRPC-Web)
+Severidad: Alta
+Mapeo CWE: CWE-113 (Improper Control of Generation of Code and Metadata)
+Métricas Operacionales: Garantizar que la conversión y persistencia de cabeceras en pasarelas de traducción gRPC filtren caracteres binarios e inyecciones de clave-valor.
+Código Vulnerable (Go/gRPC-Web Proxy Handler)
+Go
+// MAL: El despachador añade de forma directa valores ingresados por el usuario como metadatos del contexto.
+// Si los metadatos contienen saltos de carro, se traducen directamente a encabezados HTTP/2 corruptos.
+package main
+import (
+"context"
+"google.golang.org/grpc/metadata"
+)
+func AddMetadataVulnerable(ctx context.Context, userInput string) context.Context {
+// Vulnerable: Permite inyectar cabeceras pseudo-gRPC internas en el mapeo HTTP/2
+return metadata.AppendToOutgoingContext(ctx, "custom-routing-tag", userInput)
+}
+Código Optimizado (Go/gRPC-Web Proxy Handler)
+Go
+// BIEN: Validación de metadatos utilizando una política estricta de caracteres válidos
+// e invalidación del proceso si se encuentran caracteres de control de protocolo.
+package main
+import (
+"context"
+"errors"
+"google.golang.org/grpc/metadata"
+"regexp"
+)
+// Exigir exclusivamente valores alfanuméricos planos y seguros para cabeceras internas
+var safeMetaValue = regexp.MustCompile(`^[a-zA-Z0-9_\-]+$`)
+func AddMetadataOptimized(ctx context.Context, userInput string) (context.Context, error) {
+if !safeMetaValue.MatchString(userInput) {
+return ctx, errors.New("invalid characters detected in metadata properties")
+}
+// Incorporar el parámetro saneado de forma segura en el contexto de transmisión
+return metadata.AppendToOutgoingContext(ctx, "custom-routing-tag", userInput), nil
+}
+PA-05-01-819: Fuga de Tokens de Sesión en la Cabecera Referer hacia Dominios de Terceros
+Severidad: Alta
+Mapeo CWE: CWE-201 (Insertion of Sensitive Information into Sent Data)
+Métricas Operacionales: Desplegar directivas y cabeceras globales que impidan el volcado automático del contexto de rutas internas sensibles al interactuar con hipervínculos externos.
+Código Vulnerable (TypeScript/Next.js Layout Config)
+TypeScript
+// MAL: El diseño de Next.js renderiza hipervínculos hacia plataformas de terceros
+// sin configurar políticas restrictivas de Referer, lo que provoca la transmisión automática
+// de URLs con tokens de autenticación internos en la cabecera 'Referer'.
+import Head from 'next/head';
+export default function Layout({ children }: { children: React.ReactNode }) {
+  return (
+    <>
+      <Head>
+        {/* Sin especificación de Referrer-Policy, se asume por defecto la política laxa */}
+      </Head>
+      <main>{children}</main>
+    </>
+  );
+}
+Código Optimizado (TypeScript/Next.js Layout Config)
+TypeScript
+// BIEN: Forzar de manera estricta y global la política de Referrer más restrictiva
+// para impedir el paso de parámetros sensibles a agentes externos.
+import Head from 'next/head';
+export default function SecureLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <>
+      <Head>
+        {/* Bloquear la transferencia de la URL origen para cualquier dominio de terceros */}
+        <meta name="referrer" content="strict-origin-when-cross-origin" />
+      </Head>
+      <main>{children}</main>
+    </>
+  );
+}
+// Además, inyectar el encabezado de seguridad a nivel del servidor en 'next.config.js':
+// {
+//   key: 'Referrer-Policy',
+//   value: 'strict-origin-when-cross-origin'
+// }
+PA-05-01-820: Denegación de Servicio (DoS) mediante Inundación de Cabeceras Voluminosas (Large Headers Attack)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Configurar e imponer límites rígidos de longitud máxima de cabeceras de entrada (máximo 8KB acumulados) para mitigar el agotamiento del Event Loop del parseador HTTP del servidor.
+Código Vulnerable (Node.js/Custom Web Server)
+JavaScript
+// MAL: El servidor procesa metadatos del stream de entrada sin establecer un umbral superior,
+// asignando memoria de forma indeterminada a medida que se leen nuevas claves y valores.
+const http = require('http');
+const server = http.createServer((req, res) => {
+    // Si un atacante envía millones de bytes en una cabecera, el servidor agotará la memoria RAM
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('Processed');
+});
+server.listen(3000);
+Código Optimizado (Node.js/Standard Web Server)
+JavaScript
+// BIEN: Configurar límites rígidos a nivel del motor del servidor mediante parámetros 
+// inmutables de arranque, garantizando que el proceso descarte tramas excesivamente pesadas de forma temprana.
+const http = require('http');
+const server = http.createServer({
+    // Configurar el tamaño máximo total de la cabecera HTTP permitido (Estándar Seguro: 8KB)
+    maxHeaderSize: 8192,
+    // Limitar el número de cabeceras concurrentes toleradas
+    maxHeadersCount: 100
+}, (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('Processed under secure parameters');
+});
+// Registrar un controlador para peticiones de tamaño excedido
+server.on('clientError', (err, socket) => {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+});
+server.listen(3000);

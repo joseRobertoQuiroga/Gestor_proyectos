@@ -1,0 +1,796 @@
+﻿DOMINIO 4: ENTRADA/SALIDA (I/O), SERIALIZACIÓN Y PERSISTENCIA DE DATOS
+Subdominio 4.1: Inyección de SQL y Defectos en la Parametrización de Consultas Relacionales (PA-04-01-601 a 620)
+PA-04-01-601: Inyección de SQL por Concatenación de Parámetros en Consultas de Filtro Dinámico (Raw SQL Query)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Reducción del riesgo de compromiso de persistencia al 0% al transicionar de interpolación sintáctica a compilación previa con marcadores de posición ($1, $2), minimizando además la latencia de análisis en el motor de base de datos gracias a la reutilización del plan de ejecución (Execution Plan Caching).
+1. Contexto y Detalle Técnico
+Las consultas SQL dinámicas construidas mediante la concatenación directa de strings o el uso de plantillas literales (Template Literals) en lenguajes dinámicos permiten que los datos ingresados por el usuario alteren la semántica estructurada de la consulta. Si un atacante inyecta caracteres de control SQL (como ' OR '1'='1 o ; DROP TABLE users; --), el parser de la base de datos interpretará la carga útil como instrucciones operativas en lugar de valores literales.
+La mitigación absoluta exige la separación rigurosa entre el canal de instrucciones de control y el canal de datos. Esto se logra mediante la preparación del plano de la consulta y la parametrización nativa en el controlador de base de datos (Database Driver).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que ninguna variable de entrada de cliente (proveniente de req.body, req.query, o req.params) sea concatenada o interpolada en cadenas de texto de ejecución de base de datos.
+[ ] Comprobar que el driver o el ORM utilizado para ejecutar sentencias SQL directas (Raw Queries) reciba los parámetros como argumentos independientes de un array de variables.
+[ ] Validar que los caracteres delimitadores de strings en el backend no dependan del escape manual o de funciones regex de sanitización caseras, sino de la arquitectura de Prepared Statements nativa del motor de base de datos.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: El analizador de AST debe buscar llamadas a métodos de ejecución de SQL crudo (como client.query(), db.execute(), sequelize.query(), o prisma.$queryRawUnsafe()) en los que el primer argumento evaluado pertenezca a un nodo de tipo TemplateLiteral que posea expresiones interpoladas (expressions.length > 0), o a operaciones de suma binaria (BinaryExpression con operador +) que involucren variables dinámicas de origen externo.
+Regex Fallback: /(?:\.query|\.execute|\.\$queryRawUnsafe)\(\s*['"]\s*SELECT[\s\S]+?${[\s\S]+?}/gi`
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / pg-driver)
+TypeScript
+// MAL: El parámetro dinámico 'userId' se interpola directamente en el string SQL. 
+// Un atacante puede enviar "1'; DROP TABLE orders; --" para destruir datos.
+import { Client } from 'pg';
+async function getUserInsecure(userId: string, client: Client) {
+    const query = `SELECT id, name, role FROM users WHERE id = '${userId}'`;
+    const result = await client.query(query); // Ejecución vulnerable a SQLi
+    return result.rows[0];
+}
+Código Optimizado (Node.js / pg-driver)
+TypeScript
+// BIEN: Uso de Prepared Statements y parametrización explícita con marcadores de posición ($1).
+// La base de datos pre-compila la consulta y trata 'userId' estrictamente como un valor literal.
+import { Client } from 'pg';
+async function getUserSecure(userId: string, client: Client) {
+    const queryText = 'SELECT id, name, role FROM users WHERE id = $1';
+    const values = [userId];
+    // El motor de base de datos asocia de forma segura el valor al marcador de posición $1
+    const result = await client.query({
+        text: queryText,
+        values: values,
+        name: 'get-user-by-id' // Permite el caching del plan de ejecución en PostgreSQL
+    });
+    return result.rows[0] || null;
+}
+PA-04-01-602: Inyección de SQL de Segundo Orden (Second-Order SQLi) mediante Almacenamiento Inseguro y Recuperación Posterior
+Severidad: ALTA (High)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Eliminación de brechas de inyección latente en bases de datos relacionales asegurando que la parametrización de consultas se aplique con igual rigor sobre los registros leídos de la propia base de datos que sobre las entradas directas del usuario HTTP.
+1. Contexto y Detalle Técnico
+La inyección de SQL de segundo orden ocurre cuando un payload malicioso es almacenado de forma segura en la base de datos (por ejemplo, mediante una consulta parametrizada de inserción) sin causar daños inmediatos. El fallo crítico se manifiesta posteriormente, cuando la aplicación recupera este registro latente y lo procesa en una fase subsecuente concatenándolo directamente en una nueva consulta SQL cruda.
+La confianza ciega en que los datos procedentes de la propia base de datos de producción son "seguros" e "inherentemente confiables" es un grave fallo de diseño arquitectónico. Todo dato persistido debe ser tratado como potencialmente hostil si va a formar parte de una nueva instrucción ejecutable.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Verificar que no se utilicen consultas concatenadas al leer campos de perfiles, configuraciones o metadatos de usuario que posteriormente se usen para construir otras consultas internas (ej. consultas de reporte o facturación).
+[ ] Garantizar que los flujos de lectura-reescritura utilicen variables tipadas y pasadas a través de consultas parametrizadas u operaciones estructuradas del ORM en todas las fases del ciclo de procesamiento.
+[ ] Forzar la auditoría de esquemas de datos intermedios, asegurando que los campos de tipo texto recuperados no contengan comillas simples o secuencias de escape no desinfectadas antes de interactuar con utilidades de backend.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: El motor de auditoría debe correlacionar flujos de datos (Data Flow Analysis). Se detecta una anomalía si una variable devuelta por una operación de lectura (ej. db.query(), prisma.user.findUnique()) se pasa como parámetro de interpolación string a un motor de ejecución secundaria (ej. db.query(... ${user.field} ...)) sin pasar por una capa de tipado fuerte o parametrización.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / Express)
+TypeScript
+// MAL: El nombre de usuario se lee de forma segura, pero luego se confía en él 
+// y se interpola en una consulta de bitácora secundaria, permitiendo inyección diferida.
+async function logUserActionVulnerable(userId: string, action: string, db: any) {
+    // Fase 1: Lectura (El atacante previamente registró su "username" como: admin' OR '1'='1)
+    const user = await db.query('SELECT username FROM users WHERE id = $1', [userId]);
+    const username = user.rows[0].username;
+    // Fase 2: Ejecución secundaria vulnerable a Segundo Orden
+    const logQuery = `INSERT INTO audit_logs (log_msg) VALUES ('User ${username} performed: ${action}')`;
+    await db.query(logQuery); 
+}
+Código Optimizado (Node.js / Express)
+TypeScript
+// BIEN: Se parametriza la segunda consulta garantizando que, sin importar el contenido del
+// nombre de usuario almacenado, este sea guardado en la tabla de auditoría como un valor seguro.
+async function logUserActionSecure(userId: string, action: string, db: any) {
+    // Fase 1: Lectura segura
+    const user = await db.query('SELECT username FROM users WHERE id = $1', [userId]);
+    if (!user.rows[0]) throw new Error('UserNotFound');
+    const username = user.rows[0].username;
+    // Fase 2: Ejecución secundaria parametrizada de forma estricta
+    const logMessage = `User ${username} performed: ${action}`;
+    const logQuery = 'INSERT INTO audit_logs (log_msg) VALUES ($1)';
+    await db.query(logQuery, [logMessage]);
+}
+PA-04-01-603: Inyección de SQL en Cláusulas ORDER BY y Nombres de Columnas Dinámicos
+Severidad: ALTA (High)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Bloqueo de técnicas de extracción de bases de datos basadas en inferencias de tiempo (Time-based Blind SQLi) y consultas condicionales dentro de directivas de ordenación.
+1. Contexto y Detalle Técnico
+Los marcadores de posición estándar de SQL (como ? o $1) solo se pueden utilizar para reemplazar valores literales de datos (tales como strings, enteros o fechas). No se pueden emplear de manera nativa para parametrizar elementos sintácticos estructurales de la consulta, tales como nombres de tablas, nombres de columnas, o directivas de ordenamiento (ASC/DESC).
+Cuando la aplicación necesita ordenar datos dinámicamente según un parámetro del cliente (por ejemplo, ordenar un catálogo por price o created_at), concatenar la variable en la cláusula ORDER BY crea un vector crítico de inyección. Un atacante puede introducir lógica de control de flujo como CASE WHEN para extraer información confidencial de otras tablas mediante ataques a ciegas (Blind SQLi).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que el parámetro de ordenación dinámico sea cotejado contra una lista blanca (Whitelist) estricta de nombres de columnas válidos definidos estáticamente en el backend.
+[ ] Validar que el sentido de ordenación se restrinja exclusivamente a los literales exactos 'ASC' o 'DESC' mediante comparaciones booleanas o tipado de unión en TypeScript.
+[ ] Rechazar cualquier consulta de base de datos si el parámetro de columna de ordenación falla la validación antes de ensamblar la cláusula SQL.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la presencia de interpolaciones o concatenaciones en la vecindad sintáctica del token ORDER BY en llamadas de ejecución de bases de datos. El analizador de AST debe validar si la variable inyectada se verifica previamente contra un arreglo o conjunto estático de strings permitidos (guard clauses o listas de control).
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El parámetro 'sortBy' se concatena directamente en la cláusula ORDER BY.
+// Un atacante puede inyectar: "(CASE WHEN (SELECT ascii(substring(password,1,1)) FROM users WHERE id=1)=97 THEN price ELSE id END)"
+async function getProductsInsecure(sortBy: string, direction: string, db: any) {
+    const query = `SELECT * FROM products ORDER BY ${sortBy} ${direction}`;
+    return await db.query(query);
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Validación de entrada contra una lista blanca estricta (Whitelisting).
+// Si la columna solicitada no es válida, se fuerza una columna de ordenación por defecto.
+type AllowedColumns = 'id' | 'price' | 'created_at';
+const ALLOWED_SORT_COLUMNS: Set<AllowedColumns> = new Set(['id', 'price', 'created_at']);
+async function getProductsSecure(sortBy: string, direction: string, db: any) {
+    // 1. Validar nombre de columna contra la lista blanca
+    const cleanSortBy = ALLOWED_SORT_COLUMNS.has(sortBy as AllowedColumns) 
+        ? sortBy 
+        : 'created_at'; // Default seguro
+    // 2. Validar dirección de ordenación
+    const cleanDirection = direction.toUpperCase() === 'DESC' ? 'DESC' : 'ASC';
+    // 3. Ensamblado seguro con valores sanitizados por estructura de control
+    const query = `SELECT id, name, price, created_at FROM products ORDER BY ${cleanSortBy} ${cleanDirection}`;
+    return await db.query(query);
+}
+¿Deseas que procedamos con las siguientes especificaciones técnicas detalladas (del subdominio 4.1 o pasando al 4.2 y siguientes) manteniendo este formato de alta fidelidad, profundidad técnica y exhaustividad analítica?
+PA-04-01-604: Inyección de SQL mediante Operaciones Inseguras en ORMs (Uso de Raw Queries y Métodos Unsafe)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Reducción del 100% de vulnerabilidades de bypass de abstracción de datos en capas ORM, forzando la validación del esquema lógico mediante tipos estáticos e impidiendo la evasión de las protecciones nativas del motor de persistencia.
+1. Contexto y Detalle Técnico
+El uso de un ORM (como Prisma, Sequelize, TypeORM o Hibernate) suele asociarse incorrectamente con una inmunidad total frente a la inyección de SQL. Sin embargo, todos los ORMs modernos exponen métodos para ejecutar SQL nativo (Raw SQL) para abordar consultas complejas u optimizaciones de rendimiento.
+El uso de funciones explícitamente inseguras, tales como prisma.$queryRawUnsafe() o la concatenación directa de parámetros dentro de los métodos de filtrado de consulta (por ejemplo, cláusulas where construidas dinámicamente con strings), anula las protecciones del ORM. El motor del ORM traslada la cadena de texto directamente al driver de base de datos sin parsear, abriendo el mismo vector de ataque que una consulta SQL cruda tradicional.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir terminantemente el uso de métodos catalogados como Unsafe (ej. prisma.$queryRawUnsafe) a menos que sea estrictamente imposible resolver la consulta por otra vía, en cuyo caso debe requerir aprobación de arquitectura.
+[ ] Asegurar que al utilizar métodos de consulta cruda en ORMs (como prisma.$queryRaw), se utilicen Tagged Templates de ES6 que automaticen la parametrización interna de los placeholders.
+[ ] Auditar que los constructores de consultas dinámicas de TypeORM (QueryBuilder) utilicen marcadores de posición (:variable) en lugar de interpolación de variables dentro de strings.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar llamadas a métodos críticos de ORMs que no utilicen plantillas seguras. En Prisma, detectar . $queryRawUnsafe(. En TypeORM, rastrear llamadas a .where(), .andWhere() u .orWhere() que reciban strings construidos con concatenación (+) o interpolación (${}).
+Regex Fallback: /\.(?:where|andWhere|orWhere)\(\s*['"]\s*\w+\s*=\s*${/gi`
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript / Prisma)
+TypeScript
+// MAL: El uso de $queryRawUnsafe con template strings ejecuta el SQL de forma directa
+// y sin parametrización, permitiendo un bypass completo de la seguridad del ORM.
+import { PrismaClient } from '@prisma/client';
+const prisma = new PrismaClient();
+async function getAdminDataInsecure(emailInput: string) {
+    const query = `SELECT * FROM users WHERE email = '${emailInput}' AND role = 'admin'`;
+    // Vulnerable a inyección de SQL clásica
+    return await prisma.$queryRawUnsafe(query);
+}
+Código Optimizado (TypeScript / Prisma)
+TypeScript
+// BIEN: Uso de $queryRaw con tagged templates para forzar la parametrización segura
+// o uso preferente del Query Engine tipado de Prisma (Recomendado).
+import { PrismaClient } from '@prisma/client';
+const prisma = new PrismaClient();
+async function getAdminDataSecure(emailInput: string) {
+    // Opción A: Usar el query builder nativo y seguro del ORM (Altamente recomendado)
+    const adminUser = await prisma.user.findFirst({
+        where: {
+            email: emailInput,
+            role: 'admin'
+        }
+    });
+    if (adminUser) return [adminUser];
+    // Opción B: Si es estrictamente necesario SQL crudo, usar $queryRaw con ES6 Tagged Templates
+    // Prisma procesa de forma segura las variables de la plantilla convirtiéndolas en parámetros SQL.
+    return await prisma.$queryRaw`SELECT * FROM users WHERE email = ${emailInput} AND role = 'admin'`;
+}
+PA-04-01-605: Inyección de SQL en Cláusulas LIKE por Falta de Escape de Caracteres Comodín (%, _)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Prevención de ataques de denegación de servicio (DoS) a nivel de base de datos y fugas de datos colaterales debido a búsquedas masivas no intencionadas desencadenadas por comodines.
+1. Contexto y Detalle Técnico
+Incluso cuando una consulta SQL está parametrizada, si se utiliza el operador LIKE para realizar búsquedas de texto parcial (como %término%), los caracteres comodín especiales de SQL (como % para múltiples caracteres y _ para un único carácter) no se escapan automáticamente en la base de datos.
+Si un usuario malicioso envía un string compuesto únicamente por %%%%% o _____, la consulta parametrizada se ejecutará con éxito, pero la semántica de la búsqueda coincidirá con todos los registros de la tabla o provocará un escaneo de índice completo (Full Table Scan) extremadamente costoso. Esto puede saturar los recursos de CPU/I/O de la base de datos, provocando una denegación de servicio o filtrando registros confidenciales que no debían listarse.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Escapar explícitamente los caracteres con significado semántico para el operador LIKE (%, _, \) en las variables proporcionadas por el usuario antes de inyectarlas en la consulta parametrizada.
+[ ] Especificar la cláusula ESCAPE en la instrucción SQL para definir qué carácter se utilizará como delimitador de escape (generalmente la barra invertida \).
+[ ] Validar la longitud de la cadena de búsqueda de entrada para rechazar peticiones vacías o compuestas únicamente por secuencias repetitivas de caracteres especiales.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Analizar si las llamadas a bases de datos que contienen la directiva LIKE utilizan variables directas que no hayan pasado previamente por un método de sanitización o reemplazo de caracteres (.replace(/[%_\\]/g, ...)).
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript / pg-driver)
+TypeScript
+// MAL: Aunque la consulta está parametrizada, si el usuario envía "%", la consulta se convierte
+// en "SELECT... WHERE email LIKE '%@%%'", devolviendo todos los correos electrónicos del sistema.
+async function searchUsersInsecure(searchTerm: string, db: any) {
+    const query = `SELECT id, email FROM users WHERE email LIKE $1`;
+    const formatParam = `%${searchTerm}%`;
+    return await db.query(query, [formatParam]);
+}
+Código Optimizado (TypeScript / pg-driver)
+TypeScript
+// BIEN: Se escapan de forma proactiva los caracteres especiales de la cláusula LIKE 
+// y se define de forma explícita el carácter de escape en la sentencia SQL.
+function escapeLikePattern(term: string): string {
+    // Escapa la barra invertida '\', el porcentaje '%' y el guión bajo '_'
+    return term.replace(/[\\%_]/g, '\\$&');
+}
+async function searchUsersSecure(searchTerm: string, db: any) {
+    if (!searchTerm || searchTerm.trim().length === 0) {
+        return [];
+    }
+    const escapedTerm = escapeLikePattern(searchTerm);
+    const query = `SELECT id, email FROM users WHERE email LIKE $1 ESCAPE '\\'`;
+    const formatParam = `%${escapedTerm}%`;
+    return await db.query(query, [formatParam]);
+}
+PA-04-01-606: Inyección de SQL en Cláusulas IN con Arrays Dinámicos (Dynamic Array Expansion)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Aseguramiento de la integridad estructural de las consultas multivariable y eliminación de desbordamientos de pila o análisis incorrectos en el parser SQL.
+1. Contexto y Detalle Técnico
+Las consultas SQL que utilizan la cláusula IN plantean desafíos de parametrización debido a que el número de elementos dentro del array es dinámico y variable en tiempo de ejecución. Los motores de base de datos requieren un marcador de posición independiente para cada elemento del array (por ejemplo, WHERE id IN ($1, $2, $3)).
+Un error común de los desarrolladores es concatenar la lista de elementos directamente como una cadena separada por comas dentro de la cláusula IN (por ejemplo, id IN (${ids.join(',')})), asumiendo que al tratarse de números enteros, es inmune a ataques. Si el tipo de dato no está estrictamente controlado, o si la lista se genera desde un array de strings, este patrón permite inyecciones catastróficas donde el atacante puede inyectar sentencias complejas interrumpiendo la consulta.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir el uso de .join(',') sobre datos sin tipar dentro de cláusulas IN en consultas SQL nativas.
+[ ] Generar de forma dinámica el número de marcadores de posición ($1, $2, ...) correspondientes al tamaño exacto del array de entrada y mapear cada elemento del array a un parámetro independiente.
+[ ] Garantizar el uso de utilidades nativas del driver (como la sintaxis de arreglos de PostgreSQL ANY($1)) para delegar la deserialización segura del array al motor de la base de datos.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar la presencia del token IN seguido de una concatenación de arreglos mediante .join() o funciones similares en el armado de cadenas de comandos SQL de base de datos.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / pg-driver)
+TypeScript
+// MAL: El array de IDs se une por comas y se concatena directo en la cláusula IN.
+// Si un elemento del array de strings 'ids' es "3) OR (1=1", alterará la lógica de la consulta.
+async function getReportsInsecure(ids: string[], db: any) {
+    const query = `SELECT id, data FROM reports WHERE id IN (${ids.join(',')})`;
+    return await db.query(query);
+}
+Código Optimizado (Node.js / pg-driver)
+TypeScript
+// BIEN: Opción A - Usando marcadores de posición generados dinámicamente según la longitud del array.
+async function getReportsSecurePlaceholder(ids: string[], db: any) {
+    if (ids.length === 0) return [];
+    // Genera un arreglo de marcadores de posición: ["$1", "$2", "$3"]
+    const placeholders = ids.map((_, index) => `$${index + 1}`).join(',');
+    const query = `SELECT id, data FROM reports WHERE id IN (${placeholders})`;
+    return await db.query(query, ids);
+}
+// BIEN: Opción B - Utilizando el operador ANY de PostgreSQL con un único parámetro tipo array.
+// Es un método mucho más limpio y eficiente para motores PostgreSQL.
+async function getReportsSecureAny(ids: string[], db: any) {
+    if (ids.length === 0) return [];
+    const query = `SELECT id, data FROM reports WHERE id = ANY($1::uuid[])`;
+    return await db.query(query, [ids]);
+}
+PA-04-01-607: Inyección de SQL en Funciones Almacenadas (Stored Procedures) y Triggers mediante Ejecución Dinámica Interna
+Severidad: ALTA (High)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Reducción del riesgo de escalación de privilegios internos y mitigación de la persistencia de payloads maliciosos en la capa de base de datos a un 0% mediante la parametrización de las rutinas PL/pgSQL o T-SQL.
+1. Contexto y Detalle Técnico
+Delegar la lógica de negocio a procedimientos almacenados (Stored Procedures), funciones o disparadores (Triggers) no elimina por sí mismo el riesgo de inyección de SQL. Si dentro del cuerpo del procedimiento almacenado se utiliza SQL dinámico (por ejemplo, mediante la instrucción EXECUTE en PL/pgSQL de PostgreSQL o sp_executesql en SQL Server) concatenando los parámetros de entrada en lugar de parametrizarlos internamente, el motor de base de datos interpretará sintácticamente el payload.
+Dado que las funciones de base de datos a menudo se ejecutan con privilegios elevados (SECURITY DEFINER o bajo el contexto del usuario propietario del esquema), una inyección de SQL en este nivel puede permitir a un atacante eludir por completo los controles de acceso a nivel de aplicación (Row-Level Security - RLS) y ejecutar comandos con privilegios de administrador del motor.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Auditar el código de base de datos (PL/pgSQL, T-SQL, PL/SQL) para identificar el uso de construcciones dinámicas (EXECUTE, EXEC, sp_executesql).
+[ ] Validar que cualquier uso de SQL dinámico dentro de funciones de base de datos use marcadores de posición (USING en PostgreSQL o definición de parámetros en sp_executesql) en lugar de concatenación directa de variables.
+[ ] Asegurar que las funciones de base de datos utilicen la cláusula SECURITY INVOKER por defecto, limitando los privilegios de ejecución a los del usuario que realiza la llamada, a menos que se requiera estrictamente SECURITY DEFINER (bajo estricta validación).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Analizar los scripts de migración de base de datos (.sql) buscando bloques de definición de funciones/procedimientos que contengan la sentencia EXECUTE seguida de una concatenación de cadenas de texto utilizando operadores de base de datos (como || en PostgreSQL u Oracle, o + en SQL Server) que involucren parámetros de entrada de la función.
+Regex Fallback (PostgreSQL): /EXECUTE\s+['"].*?\s*||\s*\w+/gi
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (PL/pgSQL - PostgreSQL)
+SQL
+-- MAL: El parámetro 'p_username' se concatena directamente en la cadena de ejecución dinámica.
+-- Un atacante que envíe "admin' OR '1'='1" como parámetro evadirá la validación.
+CREATE OR REPLACE FUNCTION get_user_by_username_insecure(p_username TEXT)
+RETURNS SETOF users AS $$
+BEGIN
+    RETURN QUERY EXECUTE 'SELECT * FROM users WHERE username = ''' || p_username || '''';
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER;
+Código Optimizado (PL/pgSQL - PostgreSQL)
+SQL
+-- BIEN: Uso de la cláusula 'USING' para parametrizar la ejecución de SQL dinámico internamente.
+-- Se cambia a SECURITY INVOKER para ejecutar la función bajo el contexto de permisos mínimos del cliente actual.
+CREATE OR REPLACE FUNCTION get_user_by_username_secure(p_username TEXT)
+RETURNS SETOF users AS $$
+BEGIN
+    -- Se utiliza el marcador de posición $1 y se asocia de forma segura mediante la cláusula USING
+    RETURN QUERY EXECUTE 'SELECT * FROM users WHERE username = $1' USING p_username;
+END;
+$$ LANGUAGE plpgsql SECURITY INVOKER;
+PA-04-01-608: Inyección de SQL mediante Identificadores Dinámicos (Nombres de Tablas/Esquemas) no Parametrizables
+Severidad: ALTA (High)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Garantizar la integridad estructural del esquema de la base de datos controlando dinámicamente las referencias a tablas secundarias o históricas creadas en tiempo de ejecución (ej. particionamiento manual de tablas por fecha).
+1. Contexto y Detalle Técnico
+Existen escenarios arquitectónicos donde la aplicación debe interactuar con múltiples tablas dinámicas de estructura similar (por ejemplo, tablas de bitácoras particionadas por año/mes como logs_2025, logs_2026). Dado que los nombres de tablas y esquemas son objetos estructurales del motor SQL, no pueden ser parametrizados utilizando los placeholders estándares ($1 o ?).
+Si el nombre de la tabla se construye dinámicamente utilizando una entrada del usuario o datos del cliente sin sanear, se genera una vulnerabilidad crítica de inyección de SQL. Dado que el nombre de la tabla no se puede parametrizar de forma clásica, se debe implementar una sanitización de identificadores a nivel del driver o utilizar funciones nativas del motor que aseguren que el identificador cumple de forma estricta con las reglas de nomenclatura del sistema de archivos de la base de datos (ej. el uso de quote_ident en PostgreSQL).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que el nombre de la tabla o esquema de destino sea validado rigurosamente contra un diccionario o mapa de datos permitidos en el backend de la aplicación.
+[ ] Utilizar funciones de formateo de consultas específicas del driver que apliquen el escape correcto para identificadores (por ejemplo, encapsulamiento en comillas dobles "" en dialectos ANSI SQL y escape de comillas internas).
+[ ] Validar que el identificador cumpla con una expresión regular estricta que limite el formato a caracteres alfanuméricos y guiones bajos (^[a-zA-Z0-9_]+$).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la interpolación de variables del lado del cliente inmediatamente después de los tokens FROM, JOIN, UPDATE o INSERT INTO en el armado de strings SQL que no cuenten con una función sanitizadora de identificadores intermedia (pg-format o similar).
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript / pg-format Inseguro)
+TypeScript
+// MAL: El nombre de la tabla particionada se interpola de forma directa en el string SQL.
+// Un atacante puede manipular 'partitionYear' para inyectar "; DROP TABLE users; --"
+async function getLogsInsecure(partitionYear: string, db: any) {
+    const tableName = `logs_${partitionYear}`;
+    const query = `SELECT id, message, level FROM ${tableName} ORDER BY created_at DESC`;
+    return await db.query(query);
+}
+Código Optimizado (TypeScript / pg-format Seguro)
+TypeScript
+// BIEN: Uso de 'pg-format' con el formateador de identificador '%I'.
+// Esto encapsula automáticamente el identificador de la tabla en comillas dobles
+// y escapa de forma segura cualquier comilla interna maliciosa.
+import format from 'pg-format';
+async function getLogsSecure(partitionYear: string, db: any) {
+    // 1. Validación estricta con expresión regular para asegurar estructura alfanumérica básica
+    const isValidYear = /^[0-9]{4}$/.test(partitionYear);
+    if (!isValidYear) {
+        throw new Error('Invalid partition format.');
+    }
+    const tableName = `logs_${partitionYear}`;
+    // 2. Uso de format con %I para inyectar de forma segura el identificador (nombre de tabla)
+    const secureQuery = format('SELECT id, message, level FROM %I ORDER BY created_at DESC', tableName);
+    return await db.query(secureQuery);
+}
+PA-04-01-609: Inyección de SQL Involuntaria por Casting de Datos Implícito y Errores de Tipado de Driver
+Severidad: ALTA (High)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Asegurar el tipado estricto en la frontera de persistencia y evitar errores de conversión implícita del motor SQL que degraden el rendimiento de las consultas debido a la invalidación de índices (Index Scan vs Index Seek).
+1. Contexto y Detalle Técnico
+Ciertos drivers de bases de datos de bajo nivel o capas de persistencia construidas sobre lenguajes de tipado dinámico (como Node.js, Python o PHP) pueden procesar de forma incorrecta argumentos no tipados antes de enviarlos al motor de base de datos. Si el backend recibe una estructura compleja (como un objeto JSON anidado, un array o un tipo de dato binario) desde el cuerpo de la solicitud HTTP del cliente (req.body) y la pasa directamente al driver de base de datos dentro de una consulta parametrizada, el comportamiento puede ser indefinido.
+Algunos drivers serializan automáticamente los objetos a formato string o evalúan ciertas propiedades clave internas de la estructura, lo que puede provocar la desestructuración no deseada de la consulta preparada e inducir comportamientos equivalentes a la inyección de código o denegación de servicio por errores lógicos de casting en el motor SQL.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar un esquema de validación estricto en la capa de transporte (por ejemplo, mediante esquemas de validación de tipado en tiempo de ejecución con Zod, Joi o class-validator) que garantice que solo se procesen datos primitivos (strings, numbers, booleans) antes de la llamada de persistencia.
+[ ] No pasar objetos de entrada HTTP directamente a los arrays de parámetros de consulta preparados del driver; asegurar siempre el desestructurado explícito de propiedades primitivas.
+[ ] Configurar el driver de base de datos para rechazar de forma estricta cualquier parámetro que no coincida con el mapa de tipos de datos admitido por la base de datos.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar llamadas a funciones de base de datos que reciban parámetros directos tomados de desestructuraciones implícitas de objetos de entrada de cliente (tales como pasar un objeto req.body completo o req.query completo a los argumentos de un query parametrizado sin un desestructurado estricto de sus campos primitivos).
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / pg-driver)
+TypeScript
+// MAL: El objeto entero de la consulta 'req.query' se pasa directamente como un elemento
+// del array de parámetros, confiando en el casting implícito del driver.
+async function searchUsersInsecure(reqQuery: any, db: any) {
+    const query = `SELECT id, name FROM users WHERE id = $1`;
+    // Si reqQuery.id no es un primitivo sino un objeto manipulado: { value: "1' OR '1'='1" }
+    // El comportamiento del driver de base de datos puede desestabilizarse o fallar de forma insegura.
+    return await db.query(query, [reqQuery.id]);
+}
+Código Optimizado (Node.js / pg-driver con Validación Zod)
+TypeScript
+// BIEN: Validación y tipado estricto en tiempo de ejecución con Zod.
+// Se asegura de forma rigurosa el casting primitivo antes de pasar datos al pool de conexiones.
+import { z } from 'zod';
+const SearchUserSchema = z.object({
+    id: z.string().uuid() // Forzamos un formato estricto (por ejemplo, UUIDv4)
+});
+async function searchUsersSecure(rawInput: unknown, db: any) {
+    // 1. Analizar y validar de forma segura el input del cliente
+    const result = SearchUserSchema.safeParse(rawInput);
+    if (!result.success) {
+        throw new Error('Invalid Parameter Schema');
+    }
+    const validatedData = result.data;
+    const query = 'SELECT id, name FROM users WHERE id = $1';
+    // 2. Pasamos únicamente la variable tipada y primitiva extraída de forma segura
+    return await db.query(query, [validatedData.id]);
+}
+PA-04-01-610: Inyección de SQL basada en Tiempo (Blind Time-Based SQLi) mediante Concatenación en Funciones de Agregación
+Severidad: ALTA (High)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Mitigación del riesgo de exfiltración lateral de datos de manera asíncrona y evasión de bloqueos de rate-limiting mediante la degradación intencionada de hilos de conexión de base de datos.
+1. Contexto y Detalle Técnico
+La inyección de SQL ciega basada en tiempo (Time-Based Blind SQLi) ocurre cuando una aplicación no expone errores directos ni retorna los datos de la consulta en la respuesta HTTP, pero el canal de entrada es vulnerable a la ejecución de comandos. Un atacante puede forzar al motor de la base de datos a pausar la ejecución (usando funciones como pg_sleep(), DBMS_LOCK.SLEEP() o WAITFOR DELAY) de manera condicional.
+Si se concatenan datos en funciones de agregación (SUM, AVG, COUNT), el motor evalúa la subconsulta por cada registro del escaneo. Esto permite adivinar caracteres de hashes de contraseñas o tokens de sesión midiendo milisegundos de respuesta del servidor.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Garantizar que los argumentos de agrupamiento u ordenación que se inyectan en funciones agregadas provengan de tipos de datos fuertemente tipados o listas blancas.
+[ ] Implementar límites estrictos de tiempo de espera (query timeouts) en la configuración del driver de base de datos para abortar consultas que excedan el umbral normal.
+[ ] Monitorear picos inusuales de latencia en consultas específicas utilizando APM (Application Performance Monitoring).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar el uso de concatenación de cadenas en variables que se pasan como argumentos de funciones SQL del tipo SUM(), COUNT(), o AVG().
+Regex Fallback: /SUM\(\s*['"].*?\s*||\s*\w+/gi
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El campo de agregación dinámica se concatena, permitiendo inyectar una consulta condicional con sleep
+async function getAverageMetrics(groupByField: string, db: any) {
+    const query = `SELECT ${groupByField}, AVG(score) FROM evaluation_results GROUP BY ${groupByField}`;
+    return await db.query(query); // Vulnerable a Blind SQLi basada en tiempo
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Validación rigurosa de la columna de agregación y restricción del esquema mediante un set estático
+const VALID_GROUP_FIELDS = new Set(['department_id', 'team_id', 'project_id']);
+async function getAverageMetricsSecure(groupByField: string, db: any) {
+    if (!VALID_GROUP_FIELDS.has(groupByField)) {
+        throw new Error('Unauthorized or invalid group field');
+    }
+    // Se construye el SQL usando la variable sanitizada y validada por la lista blanca
+    const query = `SELECT ${groupByField}, AVG(score) FROM evaluation_results GROUP BY ${groupByField}`;
+    return await db.query(query);
+}
+PA-04-01-611: Inyección de SQL en Aplicaciones Multi-Tenant mediante Evasión de Filtro de Tenant ID
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-89 / CWE-566 (Authorization Bypass Through User-Controlled SQL Primary Key)
+Métricas Operacionales: Prevención de fugas de datos masivas entre clientes corporativos (cross-tenant data leakage) asegurando aislamiento estricto de datos lógicos.
+1. Contexto y Detalle Técnico
+En arquitecturas multi-inquilino (Multi-Tenant) que comparten la misma base de datos y esquema físico, el aislamiento de datos depende críticamente de una cláusula restrictiva del estilo WHERE tenant_id = ?.
+Si la aplicación permite que un usuario manipule u omita este filtro a través de una inyección de SQL (por ejemplo, inyectando un operador OR o alterando la query con comentarios --), el atacante puede romper la barrera de aislamiento y acceder, modificar o eliminar registros pertenecientes a otros tenants.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Aplicar el filtro de tenant_id directamente desde la sesión autenticada segura y verificada por JWT, nunca desde parámetros mutables de la petición HTTP (req.body o req.query).
+[ ] Habilitar, a nivel de base de datos, políticas de seguridad de nivel de fila (Row-Level Security - RLS) si se utiliza PostgreSQL o motores compatibles.
+[ ] Automatizar la adición del parámetro tenant_id mediante interceptores o middlewares de ORM para evitar fallos por omisión humana.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar consultas que realicen modificaciones (UPDATE, DELETE, SELECT) sobre tablas críticas que hereden de entidades multi-tenant sin incluir explícitamente el parámetro tenant_id extraído del contexto de seguridad de la sesión.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript / pg-driver)
+TypeScript
+// MAL: El tenantId se extrae del query string, permitiendo que un atacante consulte
+// registros de otros tenants simplemente variando el parámetro o mediante SQLi en el ID.
+async function getTenantOrdersInsecure(req: any, db: any) {
+    const tenantId = req.query.tenantId; // Inseguro: Controlable por el cliente
+    const orderId = req.params.orderId;
+    const query = `SELECT * FROM orders WHERE id = '${orderId}' AND tenant_id = '${tenantId}'`;
+    return await db.query(query);
+}
+Código Optimizado (TypeScript / pg-driver)
+TypeScript
+// BIEN: El tenant_id se extrae del contexto del token JWT verificado y se parametriza de forma estricta.
+async function getTenantOrdersSecure(req: any, db: any) {
+    // tenantId se obtiene de forma segura desde el middleware de sesión/auth
+    const tenantId = req.user.tenantId; 
+    const orderId = req.params.orderId;
+    const query = 'SELECT id, amount, status FROM orders WHERE id = $1 AND tenant_id = $2';
+    return await db.query(query, [orderId, tenantId]);
+}
+PA-04-01-612: Inyección de SQL en Cláusulas de Fechas y Conversiones de Intervalos de Tiempo Dinámicos
+Severidad: ALTA (High)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Aseguramiento de la integridad lógica del flujo temporal en la obtención de reportes e históricos.
+1. Contexto y Detalle Técnico
+Cuando se construyen consultas dinámicas que filtran información por intervalos de tiempo (por ejemplo, "SELECT * FROM logs WHERE created_at > NOW() - INTERVAL '30 days'"), los desarrolladores a menudo concatenan el número de días o el intervalo temporal directamente desde la entrada del usuario.
+Dado que expresiones de tiempo complejo como '30 days' contienen múltiples tokens, el parseador de base de datos interpretará sintácticamente cualquier inyección insertada en la definición del intervalo de tiempo, evadiendo la validación de un tipo numérico estándar.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No concatenar entradas de usuario dentro de las constantes de intervalo de base de datos como INTERVAL '${days} days'.
+[ ] Realizar casting estricto del parámetro en el código backend para garantizar que sea un entero antes de procesar la consulta.
+[ ] Utilizar la parametrización nativa multiplicando el intervalo base por el parámetro parametrizado.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Identificar la concatenación o interpolación de strings dentro de bloques sintácticos del tipo INTERVAL en bases de datos relacionales.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El valor del intervalo se concatena directo en la consulta
+async function getRecentLogsInsecure(days: string, db: any) {
+    const query = `SELECT id, message FROM logs WHERE created_at > NOW() - INTERVAL '${days} days'`;
+    return await db.query(query);
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Parametrización segura convirtiendo el input del cliente a entero 
+// y operando matemáticamente dentro de la consulta SQL.
+async function getRecentLogsSecure(daysInput: string, db: any) {
+    // 1. Casting estricto y validación matemática en backend
+    const days = parseInt(daysInput, 10);
+    if (isNaN(days) || days < 1 || days > 365) {
+        throw new Error('Invalid interval range');
+    }
+    // 2. Uso seguro del parámetro multiplicando un intervalo de 1 día ($1 * INTERVAL '1 day')
+    const query = `SELECT id, message FROM logs WHERE created_at > NOW() - ($1 * INTERVAL '1 day')`;
+    return await db.query(query, [days]);
+}
+PA-04-01-613: Inyección NoSQL en MongoDB mediante Operadores de Comparación en Atributos del Objeto de Consulta ($gt,$ne)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in Data Query Language)
+Métricas Operacionales: Reducción a 0% del riesgo de elusión de autenticación y dump masivo de colecciones de datos en bases de datos NoSQL basadas en documentos.
+1. Contexto y Detalle Técnico
+A diferencia de las bases de datos relacionales, las bases de datos NoSQL (como MongoDB con drivers de Node.js como Mongoose) no sufren de inyección SQL tradicional. Sin embargo, son vulnerables a la inyección de operadores NoSQL (NoSQL Injection). Esto ocurre si la aplicación acepta objetos de consulta del cliente directos o desestructurados sin validar el tipo del valor recibido.
+Si el backend espera un string (username) pero el cliente envía un objeto JSON con un operador de comparación de MongoDB ({"username": {"$ne": "guest"}, "password": {"$gt": ""}}), el motor de MongoDB interpretará $ne como "not equal" y $gt como "greater than". Esto provocará que la consulta retorne el primer usuario de la base de datos (generalmente el administrador), logrando saltarse el sistema de autenticación sin conocer las credenciales.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que todas las variables de entrada de usuario utilizadas en consultas NoSQL sean validadas y forzadas a tipos de datos primitivos (específicamente string o number), bloqueando objetos estructurados.
+[ ] Utilizar esquemas fuertes de validación como Zod o Joi antes de transferir datos a los métodos de base de datos.
+[ ] Configurar el framework o middleware de la aplicación para sanitizar de forma global los caracteres que comiencen con el signo de dólar ($) en req.body, req.query, o req.params.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la asignación directa de objetos no validados (como req.body o req.query) dentro de métodos de búsqueda como .findOne(), .find(), u .updateMany() de Mongoose o drivers nativos de MongoDB.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript / Express / Mongoose)
+TypeScript
+// MAL: Al pasar req.body directamente a findOne, un atacante puede enviar:
+// {"username": {"$ne": null}, "password": {"$ne": null}} logrando autenticarse de inmediato.
+import { Request, Response } from 'express';
+import { User } from './models/user';
+async function loginInsecure(req: Request, res: Response) {
+    const user = await User.findOne({ 
+        username: req.body.username, 
+        password: req.body.password 
+    });
+    res.json({ success: !!user });
+}
+Código Optimizado (TypeScript / Express / Mongoose con Sanitización y Esquemas)
+TypeScript
+// BIEN: Validación y tipado estricto con Zod para asegurar que los valores sean cadenas primitivas
+import { Request, Response } from 'express';
+import { User } from './models/user';
+import { z } from 'zod';
+const LoginSchema = z.object({
+    username: z.string().min(1),
+    password: z.string().min(1)
+});
+async function loginSecure(req: Request, res: Response) {
+    const parseResult = LoginSchema.safeParse(req.body);
+    if (!parseResult.success) {
+         return res.status(400).json({ error: 'Invalid payload structure' });
+    }
+    const { username, password } = parseResult.data;
+    // Dado que Zod garantiza que username y password son strings planos,
+    // es imposible inyectar operadores como $ne o $gt en la consulta de Mongoose.
+    const user = await User.findOne({ 
+        username: username, 
+        password: password 
+    });
+    res.json({ success: !!user });
+}
+PA-04-01-614: Inyección NoSQL mediante Evaluación de Código Javascript Dinámico ($where / mapReduce)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in Data Query Language) / CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Eliminación de riesgos de ejecución de comandos remotos (RCE) y agotamiento de recursos del sistema en servidores de bases de datos documentales.
+1. Contexto y Detalle Técnico
+MongoDB permite el uso de operadores avanzados como $where o la funcionalidad de mapReduce, los cuales ejecutan funciones de JavaScript directamente dentro del motor de base de datos para realizar búsquedas complejas.
+Si el código JavaScript ejecutado internamente por el motor de base de datos concatena strings provenientes del cliente, un atacante puede cerrar la instrucción del script de forma prematura e inyectar código JavaScript arbitrario que se ejecutará en el contexto del motor, abriendo la puerta a fugas masivas o denegación de servicio de persistencia.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Deshabilitar de forma absoluta la ejecución de JavaScript del lado del servidor en la configuración del clúster de MongoDB (--noscripting o security.javascriptEnabled: false).
+[ ] Evitar por completo el uso del operador $where, reemplazándolo por operadores lógicos y de agregación estándares ($expr, $match).
+[ ] Bloquear y denegar llamadas a mapReduce que utilicen entrada de usuario dinámica no parametrizada.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la presencia de la propiedad $where dentro de cualquier objeto de consulta de Mongoose o MongoDB.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript / Mongoose)
+TypeScript
+// MAL: El valor 'req.query.search' se concatena en una función de JavaScript 
+// ejecutada directamente por el motor de MongoDB con $where.
+async function findUsersByCustomCodeInsecure(req: any) {
+    const search = req.query.search;
+    const query = { 
+        $where: `function() { return this.name.startsWith('${search}') }` 
+    };
+    return await User.find(query);
+}
+Código Optimizado (TypeScript / Mongoose)
+TypeScript
+// BIEN: Se erradica el uso de $where y se sustituye por operadores de agregación nativos ($expr)
+// que son infinitamente más seguros y de alto rendimiento.
+async function findUsersByCustomCodeSecure(req: any) {
+    const search = String(req.query.search || '');
+    if (!search) return [];
+    // Uso de operadores nativos de agregación seguros y parametrizados
+    return await User.find({
+        name: { $regex: `^${escapeRegExp(search)}`, $options: 'i' }
+    });
+}
+function escapeRegExp(string: string) {
+    return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // Escapa caracteres regex especiales
+}
+PA-04-01-615: Inyección de Selectores LDAP (LDAP Injection) en Motores de Directorio e Identidad
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-90 (Improper Neutralization of Special Elements used in an LDAP Query)
+Métricas Operacionales: Protección de los servicios de directorio corporativos (Active Directory, OpenLDAP) frente a la obtención ilegal de perfiles de privilegios y bypass de autenticación.
+1. Contexto y Detalle Técnico
+Las aplicaciones que interactúan con servicios de directorio LDAP construyen consultas utilizando filtros basados en texto (por ejemplo, (&(uid=username)(password=pass))). Si los datos de entrada del usuario se concatenan directamente en la consulta LDAP sin escape o saneamiento adecuado, un atacante puede alterar la estructura lógica de la consulta mediante metacaracteres LDAP especiales (tales como *, (, ), &, |, !).
+Un atacante puede enviar un nombre de usuario como * o admin)(|(uid=* para evadir la verificación de la contraseña, forzando a la consulta de búsqueda LDAP a validar de forma afirmativa el login.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Saneamiento estricto de todas las entradas del usuario destinadas a filtros LDAP, escapando todos los caracteres especiales (\, *, (, ), \0).
+[ ] Utilizar librerías de cliente LDAP que implementen por defecto la parametrización de filtros (ej. ldapjs utilizando plantillas seguras).
+[ ] Validar que los caracteres de entrada cumplan estrictamente con un formato alfanumérico básico antes de iniciar la petición LDAP.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar concatenaciones de cadenas destinadas a llamadas a métodos como client.search de librerías de tipo ldapjs o similares.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: Entrada de usuario concatenada directamente en un filtro de búsqueda LDAP
+import ldap from 'ldapjs';
+function searchUserInsecure(username: string, client: ldap.Client) {
+    const filter = `(&(objectClass=user)(sAMAccountName=${username}))`;
+    client.search('ou=users,dc=company,dc=local', { filter, scope: 'sub' }, (err, res) => {
+        // ...
+    });
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Escape y sanitización rigurosa de metacaracteres LDAP antes del armado del filtro
+import ldap from 'ldapjs';
+function escapeLDAPSearchFilter(filter: string): string {
+    // Escapa caracteres especiales de LDAP según RFC 4515
+    return filter.replace(/\\/g, '\\5c')
+                 .replace(/\*/g, '\\2a')
+                 .replace(/\(/g, '\\28')
+                 .replace(/\)/g, '\\29')
+                 .replace(/\0/g, '\\00');
+}
+function searchUserSecure(usernameInput: string, client: ldap.Client) {
+    const safeUsername = escapeLDAPSearchFilter(usernameInput);
+    const filter = `(&(objectClass=user)(sAMAccountName=${safeUsername}))`;
+    client.search('ou=users,dc=company,dc=local', { filter, scope: 'sub' }, (err, res) => {
+        // ...
+    });
+}
+PA-04-01-616: Inyección NoSQL en Redis / Memcached mediante Inyección de Comandos (CRLF en Clave-Valor)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in Data Query Language) / CWE-93 (Improper Neutralization of Newline Characters)
+Métricas Operacionales: Garantizar la integridad de las sesiones cacheadas y evitar la ejecución de comandos destructivos integrados en claves dinámicas.
+1. Contexto y Detalle Técnico
+Los motores de caché y persistencia en memoria como Redis y Memcached se comunican habitualmente mediante protocolos basados en texto plano donde las instrucciones individuales se separan mediante secuencias de nueva línea (CRLF - \r\n).
+Si la aplicación permite que un atacante inyecte secuencias de escape \r\n dentro de las variables de entrada que se concatenan para estructurar nombres de claves o valores, el intérprete de Redis ejecutará comandos adicionales inyectados en la segunda línea (como FLUSHALL o CONFIG SET).
+2. Puntos Clave de Verificación (Checklist)
+[ ] No permitir caracteres de control, saltos de línea ni espacios en blanco en las cadenas de entrada que se utilicen para construir nombres de claves en bases de datos clave-valor.
+[ ] Confiar exclusivamente en drivers de Redis modernos que encapsulen y codifiquen binariamente los argumentos antes de enviarlos (como ioredis utilizando comandos estructurados en arrays).
+[ ] Validar e imponer un formato estrictamente alfanumérico para todas las claves dinámicas creadas en base a datos del usuario.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la inyección directa de strings manipulados en llamadas del driver de caché (redis.set(), redis.get()) que no cuenten con validación contra saltos de línea (\r\n).
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El uso de cadenas sin sanitizar en un driver de socket de texto plano 
+// permite inyectar comandos de Redis usando saltos de línea (CRLF)
+async function setCacheInsecure(key: string, value: string, socket: any) {
+    // Si key = "user1\r\nFLUSHALL\r\n"
+    const rawCommand = `SET ${key} ${value}\r\n`;
+    await socket.write(rawCommand);
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Uso de un driver estructurado que maneja de forma binaria el protocolo 
+// y valida de forma estricta los strings de entrada (eliminando vulnerabilidades de CRLF)
+import Redis from 'ioredis';
+const redis = new Redis();
+async function setCacheSecure(keyInput: string, value: string) {
+    // 1. Validar que la clave no contenga saltos de línea ni caracteres no permitidos
+    const isKeySafe = /^[a-zA-Z0-9_\-:]+$/.test(keyInput);
+    if (!isKeySafe) {
+        throw new Error('Malformed cache key structure');
+    }
+    // 2. El driver ioredis asocia los parámetros de manera segura evitando inyección por CRLF
+    await redis.set(keyInput, value);
+}
+PA-04-01-617: Inyección NoSQL en CouchDB / Cloudant mediante Inyección de JSON en Consultas REST
+Severidad: ALTA (High)
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in Data Query Language)
+Métricas Operacionales: Garantizar que las consultas basadas en peticiones HTTP hacia endpoints de bases de datos documentales conserven un formato e interpretación unívocos.
+1. Contexto y Detalle Técnico
+Bases de datos como CouchDB se exponen de forma nativa a través de APIs REST que reciben y procesan consultas estructuradas en JSON. Las vulnerabilidades se originan si el backend crea el cuerpo de la consulta JSON mediante la concatenación manual de strings en lugar de procesar y serializar objetos de datos tipados en memoria.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir terminantemente la construcción de payloads JSON para consultas NoSQL REST utilizando interpolación de cadenas.
+[ ] Utilizar la función nativa del lenguaje JSON.stringify() pasándole un objeto nativo del backend para asegurar el correcto escape de todas las propiedades y evitar que un atacante cierre ilegalmente llaves JSON.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar llamadas a clientes HTTP que envíen datos de consulta donde el cuerpo se haya ensamblado concatenando variables dinámicas de usuario en un template string.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El JSON que se envía a CouchDB se crea mediante concatenación de string.
+// Un atacante puede enviar en 'user' un valor que rompa la sintaxis JSON e inyecte filtros.
+async function queryCouchInsecure(user: string) {
+    const body = `{"selector": {"username": "${user}"}}`;
+    const response = await fetch('http://localhost:5984/users/_find', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: body
+    });
+    return response.json();
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Creación de objetos nativos y serialización segura con JSON.stringify()
+async function queryCouchSecure(user: string) {
+    const queryObject = {
+        selector: {
+            username: String(user) // Forzamos casting a tipo de dato string
+        }
+    };
+    const response = await fetch('http://localhost:5984/users/_find', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(queryObject) // Asegura escape y serialización estricta
+    });
+    return response.json();
+}
+PA-04-01-618: Inyección NoSQL en ElasticSearch mediante Consulta DSL Maliciosa (ElasticSearch Query DSL Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in Data Query Language)
+Métricas Operacionales: Asegurar el aislamiento lógico en la búsqueda y extracción de logs e indexaciones en clústeres de analítica elástica.
+1. Contexto y Detalle Técnico
+ElasticSearch procesa consultas utilizando un lenguaje estructurado propio en formato JSON denominado Query DSL. Si la aplicación expone barras de búsqueda global o paneles de filtrado avanzado y concatena directamente la entrada del usuario en el cuerpo de la consulta JSON que será enviada al motor de búsqueda, un atacante puede alterar sustancialmente el comportamiento de indexación.
+Esto le permite inyectar cláusulas lógicas complejas como wildcard o bool para extraer información confidencial de otros índices a los cuales su cuenta de usuario no debería tener privilegios de acceso.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar siempre el cliente oficial de ElasticSearch (ej. @elastic/elasticsearch) construyendo las peticiones de consulta como estructuras de datos de objetos, nunca strings planos.
+[ ] Escapar caracteres especiales con significado semántico en ElasticSearch (tales como +, -, =, &&, ||, >, <, !, (, ), {, }, [, ], ^, ", ~, *, ?, :, \, /) si se utiliza query_string.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar llamadas a funciones del SDK de ElasticSearch (como client.search()) que reciban payloads estructurados como strings JSON planos en lugar de objetos tipados estructurados en memoria.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: Cuerpo de búsqueda para ElasticSearch construido como un string manual vulnerable
+async function searchInsecure(userInput: string, client: any) {
+    const queryStr = `{"query": {"query_string": {"query": "${userInput}"}}}`;
+    return await client.search({
+        index: 'products',
+        body: queryStr
+    });
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Uso de la estructura de objetos nativos del SDK oficial de ElasticSearch 
+// y saneamiento estricto de caracteres comodín o reservados.
+import { Client } from '@elastic/elasticsearch';
+const client = new Client({ node: 'http://localhost:9200' });
+function cleanElasticQuery(input: string): string {
+    // Elimina o escapa caracteres especiales que afecten la consulta DSL
+    return input.replace(/[+\-=&|!(){}\[\]^"~*?:\\\/]/g, '\\$&');
+}
+async function searchSecure(userInput: string) {
+    const safeInput = cleanElasticQuery(userInput);
+    // Pasamos un objeto estructurado que el SDK serializará de forma segura
+    return await client.search({
+        index: 'products',
+        query: {
+            query_string: {
+                query: safeInput
+            }
+        }
+    });
+}
+PA-04-01-619: Inyección NoSQL en Consultas de Neo4j (Cypher Injection) en Bases de Datos de Grafos
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in Data Query Language)
+Métricas Operacionales: Bloqueo de técnicas de recolección de relaciones de grafos y manipulación de nodos lógicos en sistemas de persistencia no relacionales de red.
+1. Contexto y Detalle Técnico
+Las bases de datos de grafos como Neo4j utilizan el lenguaje de consultas Cypher. Similar al lenguaje SQL, Cypher permite consultar nodos y relaciones mediante sintaxis textual estructurada (por ejemplo, MATCH (u:User {username: $user})).
+Si los parámetros de filtrado o de ordenación de nodos en Neo4j se construyen mediante concatenación clásica de strings de entrada, un atacante puede alterar la semántica de la consulta de grafos, inyectando comandos dañinos como DETACH DELETE para destruir bases de datos de relaciones o saltarse barreras de control de acceso.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Parametrizar siempre las consultas Cypher utilizando la sintaxis de variables nativas de Neo4j ($parameter) y pasando los parámetros de forma independiente en el mapa de propiedades del driver.
+[ ] No interpolar variables en las definiciones de etiquetas de nodos (MATCH (n:Label)) ya que las etiquetas de nodo no admiten parametrización por defecto; validarlas mediante listas blancas estrictas si deben ser dinámicas.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar el uso de concatenación de strings e interpolaciones dentro de llamadas a las funciones de ejecución de sesiones de Neo4j (ej. session.run()).
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: Concatenación directa de strings en consulta Cypher.
+// Si un atacante envía en user: "admin' OR 1=1 DELETE u", alterará destructivamente el grafo.
+import neo4j from 'neo4j-driver';
+async function getUserNodeInsecure(user: string, session: neo4j.Session) {
+    const query = `MATCH (u:User) WHERE u.username = '${user}' RETURN u`;
+    return await session.run(query);
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Parametrización estricta utilizando marcadores '$' provistos por el driver nativo de Neo4j.
+import neo4j from 'neo4j-driver';
+async function getUserNodeSecure(user: string, session: neo4j.Session) {
+    // Definición de consulta Cypher con parámetro estructurado seguro ($usernameParam)
+    const query = 'MATCH (u:User) WHERE u.username = $usernameParam RETURN u';
+    // El mapa de parámetros se asocia de forma aislada y segura en la llamada del driver
+    return await session.run(query, {
+        usernameParam: user
+    });
+}
+PA-04-01-620: Inyección de Cassandra Query Language (CQL Injection) en Arquitecturas de Persistencia NoSQL Distribuidas
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in Data Query Language)
+Métricas Operacionales: Prevención de ataques distribuidos de alteración de índices de partición y protección de bases de datos de alta escala frente a la manipulación de flujos analíticos.
+1. Contexto y Detalle Técnico
+Apache Cassandra y bases de datos basadas en la arquitectura Bigtable de Google utilizan un subconjunto de lenguaje denominado CQL (Cassandra Query Language). Aunque la sintaxis de CQL posee similitudes estructurales notables con SQL ANSI, carece de operaciones complejas como joins cruzados (Joins), lo cual no impide la inyección de consultas maliciosas.
+Si los parámetros de filtrado se concatenan, un atacante puede alterar cláusulas de filtrado, forzar escaneos ineficientes de partición con ALLOW FILTERING, o inyectar nuevos comandos secuenciales para realizar borrados de celdas y filas en clústeres distribuidos altamente disponibles.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar de forma estricta los mecanismos de consultas preparadas (Prepared Statements) nativos del cliente Cassandra.
+[ ] Forzar la desestructuración de tipos de datos en el backend antes de transferirlos al driver de persistencia (cassandra-driver en Node.js).
+[ ] Deshabilitar y denegar de forma estricta la adición o procesamiento del comando ALLOW FILTERING dinámico proveniente del lado del cliente.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar llamadas a métodos de ejecución de consultas de Cassandra (como client.execute()) que no configuren la propiedad { prepare: true } y construyan la cadena SQL/CQL mediante concatenaciones o plantillas literales.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El ID de usuario se concatena directamente en la cadena CQL sin preparar la ejecución
+import { Client } from 'cassandra-driver';
+async function getUserSessionInsecure(sessionId: string, client: Client) {
+    const query = `SELECT * FROM user_sessions WHERE session_id = ${sessionId}`;
+    return await client.execute(query); // Vulnerable a inyección de consultas CQL
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Uso estricto de Prepared Statements en Cassandra habilitando de forma explícita 'prepare: true'.
+// Esto optimiza el procesamiento del token de mapeo y previene la alteración sintáctica de la consulta CQL.
+import { Client } from 'cassandra-driver';
+const client = new Client({ contactPoints: ['127.0.0.1'], localDataCenter: 'datacenter1' });
+async function getUserSessionSecure(sessionId: string) {
+    const query = 'SELECT session_id, user_id, active FROM user_sessions WHERE session_id = ?';
+    // Se configuran las opciones del driver con { prepare: true } y se asocia el parámetro
+    return await client.execute(query, [sessionId], { 
+        prepare: true 
+    });
+}

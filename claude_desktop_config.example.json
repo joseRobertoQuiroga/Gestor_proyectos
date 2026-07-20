@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "governance": {
+      "command": "node",
+      "args": ["-r", "ts-node/register", "C:/proyectos/Gestor_proyectos/platform/mcp-server.ts"],
+      "env": {
+        "DATABASE_URL": "file:./prisma/dev.db",
+        "NODE_ENV": "production"
+      }
+    }
+  }
+}

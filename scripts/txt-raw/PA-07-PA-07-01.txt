@@ -1,0 +1,751 @@
+﻿DOMINIO 7: CONTROL DE ACCESO, AUTENTICACIÓN Y GESTIÓN DE AUTORIZACIÓN
+Subdominio 7.1: Referencias Directas Inseguras a Objetos (IDOR) en Controladores de Negocio (PA-07-01-1201 a PA-07-01-1220)
+🛑 PA-07-01-1201 — Exposición de Identificadores Secuenciales en Rutas de API REST
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El uso de identificadores numéricos autoincrementales en rutas REST expuestas (/api/invoices/:id) permite a los atacantes realizar técnicas de recolección de datos mediante ataques de fuerza bruta (busting o integer enumerations). Si la capa de control no valida que el identificador solicitado pertenezca estrictamente al usuario autenticado en la sesión activa, se produce una fuga de información masiva y acceso no autorizado a recursos de terceros.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se confía ciegamente en el ID secuencial numérico provisto por la ruta
+app.get('/api/invoices/:id', async (req, res) => {
+  const invoiceId = parseInt(req.params.id);
+  const invoice = await prisma.invoice.findUnique({
+    where: { id: invoiceId } // Falta validar la propiedad del recurso
+  });
+  return res.json(invoice);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Se mitiga mediante el uso de UUIDv4 de alta entropía y validación de propiedad
+app.get('/api/invoices/:uuid', async (req, res) => {
+  const { uuid } = req.params;
+  const userId = req.user.id; // Obtenido del token JWT validado
+  const invoice = await prisma.invoice.findFirst({
+    where: {
+      uuid: uuid,
+      userId: userId // Enlace estricto al propietario del recurso
+    }
+  });
+  if (!invoice) {
+    return res.status(404).json({ error: 'ResourceNotFoundOrUnauthorized' });
+  }
+  return res.json(invoice);
+});
+🛑 PA-07-01-1202 — Ausencia de Filtro Global de Multitenencia en Capa de Persistencia
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+En arquitecturas multi-inquilino (multi-tenant), la omisión del filtro del ID de organización (tenant_id) en las operaciones de lectura o mutación en la base de datos permite la escalada horizontal de privilegios. Un error de implementación común es no forzar este filtro a nivel global, confiando en que cada desarrollador lo incluya manualmente en cada controlador.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: El desarrollador olvidó filtrar por la organización (tenantId) del usuario activo
+app.post('/api/settings/update', async (req, res) => {
+  const { configId, value } = req.body;
+  const updated = await prisma.tenantConfig.update({
+    where: { id: configId },
+    data: { value }
+  });
+  return res.json(updated);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Inyección automática de tenant_id y uso de un ID compuesto
+app.post('/api/settings/update', async (req, res) => {
+  const { configId, value } = req.body;
+  const tenantId = req.user.tenantId; // Inyectado desde el token JWT verificado
+  const updated = await prisma.tenantConfig.updateMany({
+    where: {
+      id: configId,
+      tenantId: tenantId // Forzar propiedad del tenant en la consulta
+    },
+    data: { value }
+  });
+  if (updated.count === 0) {
+    return res.status(403).json({ error: 'TenantAccessDenied' });
+  }
+  return res.json({ success: true });
+});
+🛑 PA-07-01-1203 — Generación Insegura de URLs Firmadas de Almacenamiento de Archivos (S3)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El acceso a recursos binarios almacenados en la nube (como archivos PDF en AWS S3) se ve expuesto cuando el backend genera URLs de lectura firmadas (Presigned URLs) basadas en un parámetro de archivo secuencial o predecible sin verificar previamente si el usuario solicitante posee permisos de visualización sobre dicho objeto en la base de datos.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Genera una URL firmada de S3 sin verificar la relación con el usuario solicitante
+app.get('/api/documents/:fileId/download', async (req, res) => {
+  const { fileId } = req.params;
+  const s3Url = await s3.getSignedUrlPromise('getObject', {
+    Bucket: 'user-documents-bucket',
+    Key: `document_${fileId}.pdf`, // Nombre predecible
+    Expires: 300
+  });
+  return res.json({ downloadUrl: s3Url });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Se valida la relación en BD antes de iniciar llamadas al API de S3
+app.get('/api/documents/:uuid/download', async (req, res) => {
+  const { uuid } = req.params;
+  const userId = req.user.id;
+  // Comprobación de propiedad lógica del archivo
+  const fileRecord = await prisma.userDocument.findFirst({
+    where: {
+      uuid: uuid,
+      userId: userId
+    }
+  });
+  if (!fileRecord) {
+    return res.status(404).json({ error: 'FileNotFoundOrForbidden' });
+  }
+  const s3Url = await s3.getSignedUrlPromise('getObject', {
+    Bucket: 'user-documents-bucket',
+    Key: fileRecord.storagePath, // Almacenamiento seguro no predictivo
+    Expires: 60 // Ventana de validez extremadamente corta
+  });
+  return res.json({ downloadUrl: s3Url });
+});
+🛑 PA-07-01-1204 — Bypassing de Seguridad por Resolución Incompleta en Nodos GraphQL
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+En las APIs de tipo GraphQL, los esquemas de consulta anidados a menudo carecen de validaciones de autorización en los sub-resolvers (field-level resolvers). Aunque la consulta raíz valide que el usuario posee permisos de acceso, un atacante puede estructurar una consulta anidada para extraer registros huérfanos o entidades adyacentes pertenecientes a otros usuarios mediante la inyección directa de argumentos ID.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: El sub-resolver confía en el ID recibido y no valida pertenencia
+const resolvers = {
+  User: {
+    async transaction(parent, args, context) {
+      // Un atacante puede consultar transacciones de otros alterando los argumentos
+      return await prisma.transaction.findUnique({
+        where: { id: args.transactionId } 
+      });
+    }
+  }
+};
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación de contexto de sesión y pertenencia jerárquica en el resolvedor
+const resolvers = {
+  User: {
+    async transaction(parent, args, context) {
+      const activeUserId = context.user.id;
+      // Se fuerza que la transacción pertenezca al usuario autenticado
+      const tx = await prisma.transaction.findFirst({
+        where: {
+          id: args.transactionId,
+          userId: activeUserId
+        }
+      });
+      if (!tx) {
+        throw new Error('UnauthorizedFieldAccess');
+      }
+      return tx;
+    }
+  }
+};
+🛑 PA-07-01-1205 — IDOR en Actualizaciones NoSQL (MongoDB) por Ausencia de Validación de Propietario
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Infracción
+En bases de datos NoSQL como MongoDB (utilizando Mongoose u otros clientes de persistencia), las mutaciones de actualización que operan basándose únicamente en el ID del documento objetivo (_id) permiten a cualquier usuario autenticado modificar propiedades lógicas ajenas, a menos que el filtro de la operación de actualización exija explícitamente el ID del propietario original en los criterios de búsqueda de la consulta.
+2. Evidencia del Hallazgo
+JavaScript
+// INSEGURO: Actualiza el perfil de negocio usando solo el ID del documento
+app.patch('/api/profiles/:id', async (req, res) => {
+  const profileId = req.params.id;
+  const updateData = req.body;
+  const updatedProfile = await Profile.findByIdAndUpdate(
+    profileId, 
+    { $set: updateData }, 
+    { new: true }
+  );
+  return res.json(updatedProfile);
+});
+3. Refactorización Segura Propuesta
+JavaScript
+// SEGURO: Se obliga a que el filtro de actualización contenga el ID del propietario del token
+app.patch('/api/profiles/:id', async (req, res) => {
+  const profileId = req.params.id;
+  const userId = req.user.id; // Sanitizado en capa de autenticación
+  const updateData = req.body;
+  // Prevenir escalada: el usuario solo actualiza el perfil que le pertenece
+  const updatedProfile = await Profile.findOneAndUpdate(
+    { _id: profileId, ownerId: userId }, 
+    { $set: updateData }, 
+    { new: true }
+  );
+  if (!updatedProfile) {
+    return res.status(404).json({ error: 'ProfileNotFoundOrModificationForbidden' });
+  }
+  return res.json(updatedProfile);
+});
+🛑 PA-07-01-1206 — IDOR en Endpoints de Eliminación Masiva por Array de Identificadores
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Las llamadas de eliminación masiva en lote (bulk delete) que reciben arreglos de identificadores de recursos para ser procesados bajo instrucciones como DELETE FROM ... WHERE id IN (...) suelen carecer de comprobaciones individuales. Esto permite que atacantes inserten IDs ajenos dentro del arreglo, logrando el borrado malicioso de datos de otros usuarios con una sola petición.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se ejecuta una eliminación directa sin validar la pertenencia de cada elemento del array
+app.delete('/api/items/bulk-delete', async (req, res) => {
+  const { itemIds } = req.body; // ej. [102, 103, 104] (donde 104 puede ser de otro usuario)
+  await prisma.item.deleteMany({
+    where: {
+      id: { in: itemIds }
+    }
+  });
+  return res.status(204).send();
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Se condiciona el borrado por lotes al ID del usuario autenticado de manera atómica
+app.delete('/api/items/bulk-delete', async (req, res) => {
+  const { itemIds } = req.body;
+  const userId = req.user.id;
+  // Forzar que el subconjunto a borrar cumpla con la regla de propiedad
+  const deleteResult = await prisma.item.deleteMany({
+    where: {
+      id: { in: itemIds },
+      userId: userId // Restringe físicamente el impacto a los registros del usuario
+    }
+  });
+  return res.status(200).json({ deletedCount: deleteResult.count });
+});
+🛑 PA-07-01-1207 — IDOR a través de WebSockets en Mensajes de Actualización de Estado
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Los servidores de WebSockets o sockets bidireccionales (ej. Socket.IO) suelen omitir los pasos de control de acceso tras el evento inicial de conexión. Un cliente puede enviar tramas de datos (payloads) con IDs de dispositivos, salas o transacciones ajenas, logrando alterar de manera remota configuraciones críticas de hardware o software de terceros sin pasar por middlewares HTTP protectores.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: WebSocket procesa el evento asumiendo que el ID del dispositivo del payload pertenece al cliente
+socket.on('device_status_update', async (data) => {
+  const { deviceId, status } = data; // Falta vincular socket.user con el deviceId
+  await db.updateDeviceStatus(deviceId, status);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Se realiza verificación del mapeo de pertenencia en la llamada de socket
+socket.on('device_status_update', async (data) => {
+  const { deviceId, status } = data;
+  const userId = socket.request.user.id; // Extraído de la sesión del WebSocket autenticado
+  const deviceOwned = await prisma.device.findFirst({
+    where: {
+      id: deviceId,
+      ownerId: userId
+    }
+  });
+  if (!deviceOwned) {
+    socket.emit('error', { message: 'AccessDeniedToDevice' });
+    return;
+  }
+  await db.updateDeviceStatus(deviceId, status);
+  socket.emit('success', { deviceId, status });
+});
+🛑 PA-07-01-1208 — Modificación de Contraseña mediante Parámetro de Identificador Inseguro
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El endpoint de finalización de restablecimiento o actualización de contraseña es una superficie de ataque de alta criticidad. Si el sistema valida la validez del token de restablecimiento de contraseña pero requiere que el ID del usuario objetivo sea enviado de forma paralela como parámetro del cuerpo o ruta de la petición, un atacante puede secuestrar cuentas ajenas cambiando el ID del payload.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Confía en el ID de usuario del cuerpo para cambiar la contraseña
+app.post('/api/auth/reset-password-confirm', async (req, res) => {
+  const { userId, newPassword, resetToken } = req.body;
+  const isValid = await verifyToken(resetToken);
+  if (!isValid) return res.status(401).send('InvalidToken');
+  await userService.changePassword(userId, newPassword); // Grave vulnerabilidad IDOR
+  return res.json({ success: true });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: El token de restablecimiento encapsula y cifra la identidad del usuario afectado de forma indisoluble
+app.post('/api/auth/reset-password-confirm', async (req, res) => {
+  const { newPassword, resetToken } = req.body;
+  // El método de desencriptación debe recuperar y certificar el ID del usuario encriptado en el token
+  const tokenData = await decryptAndVerifyResetToken(resetToken);
+  if (!tokenData) {
+    return res.status(400).json({ error: 'ExpiredOrInvalidResetToken' });
+  }
+  const userId = tokenData.associatedUserId; // Recuperado de forma segura del payload del token cifrado
+  await userService.changePassword(userId, newPassword);
+  return res.json({ success: true });
+});
+🛑 PA-07-01-1209 — Exposición de Reportes PDF Estáticos en Rutas Predecibles
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Almacenar archivos generados dinámicamente como facturas, recibos de nómina o historiales de transacciones en un directorio público (/public/reports/) bajo nombres con nomenclatura secuencial (ej. /reports/invoice-100024.pdf) permite a atacantes descargar documentos arbitrarios modificando los números secuenciales en el navegador de forma directa, puenteando cualquier esquema de control de acceso de la API.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Ruta estática y predecible expuesta en el servidor web sin controlador intermedio
+app.use('/static-files', express.static('public/reports'));
+// Un usuario puede ir a /static-files/report_99.pdf de forma directa
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Descarga de documentos gobernada por controlador autenticado y archivos guardados fuera de la carpeta pública
+app.get('/api/reports/download/:id', async (req, res) => {
+  const reportId = parseInt(req.params.id);
+  const userId = req.user.id;
+  const report = await prisma.userReport.findFirst({
+    where: {
+      id: reportId,
+      userId: userId
+    }
+  });
+  if (!report) {
+    return res.status(404).json({ error: 'FileNotFoundOrAccessForbidden' });
+  }
+  // Los archivos físicos se almacenan en una ruta protegida e inaccesible desde el exterior por URL estática
+  const securePath = path.resolve(__dirname, '../../private/reports', report.fileName);
+  return res.sendFile(securePath);
+});
+🛑 PA-07-01-1210 — IDOR en Configuración de Preferencias y Datos de Perfiles mediante Rutas Dinámicas
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Permitir la modificación de detalles del perfil de usuario (phone, address, locale) mediante endpoints dinámicos del tipo /api/users/:userId/settings abre una superficie de explotación IDOR si no se valida en un interceptor que el parámetro :userId sea exactamente igual a la identidad interna contenida en la firma del token de sesión.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: El controlador recibe el parámetro de ruta userId y actualiza el registro sin comparar identidades
+app.put('/api/users/:userId/settings', async (req, res) => {
+  const targetUser = req.params.userId; // Puede pertenecer a otra cuenta
+  const newSettings = req.body;
+  await prisma.userSettings.update({
+    where: { userId: targetUser },
+    data: newSettings
+  });
+  return res.json({ success: true });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Coerción estricta del ID del perfil de usuario basándose en los datos de sesión seguros del servidor
+app.put('/api/users/settings', async (req, res) => {
+  // Se ignora cualquier parámetro de ruta que represente al ID del usuario
+  const authenticatedUserId = req.user.id; // Origen de confianza único
+  const newSettings = req.body;
+  const updatedSettings = await prisma.userSettings.update({
+    where: { userId: authenticatedUserId },
+    data: {
+      theme: newSettings.theme,
+      notificationsEnabled: newSettings.notificationsEnabled
+    }
+  });
+  return res.json(updatedSettings);
+});
+🛑 PA-07-01-1211 — Exposición de Cursores de Paginación Base64 Serializados de Forma Predictiva
+Severidad: BAJO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La implementación de paginación basada en cursores (Cursor-based pagination) utiliza cadenas codificadas en Base64 para rastrear la posición actual de lectura (ej. eyJpZCI6MTAwfQ== que se decodifica como {"id":100}). Si no se realiza una comprobación de pertenencia sobre los recursos que corresponden a ese ID, un atacante puede decodificar, alterar incrementalmente el valor y volver a codificar el cursor para recolectar datos protegidos de otros clientes.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Confía en el ID decodificado del cursor para extraer datos sin mapear la propiedad del usuario
+app.get('/api/activity-logs', async (req, res) => {
+  const { cursor } = req.query;
+  let decodedId = 0;
+  if (cursor) {
+    const raw = Buffer.from(cursor as string, 'base64').toString('ascii');
+    decodedId = JSON.parse(raw).id; // ID expuesto y modificable por el cliente
+  }
+  const logs = await prisma.activityLog.findMany({
+    take: 20,
+    cursor: decodedId ? { id: decodedId } : undefined,
+    orderBy: { id: 'asc' } // No verifica de quién son estos logs
+  });
+  return res.json(logs);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Paginación blindada mediante la inyección estricta del filtro del propietario de los registros
+app.get('/api/activity-logs', async (req, res) => {
+  const { cursor } = req.query;
+  const userId = req.user.id;
+  let decodedId: number | null = null;
+  if (cursor) {
+    try {
+      const raw = Buffer.from(cursor as string, 'base64').toString('ascii');
+      decodedId = JSON.parse(raw).id;
+    } catch {
+      return res.status(400).json({ error: 'MalformedCursor' });
+    }
+  }
+  const logs = await prisma.activityLog.findMany({
+    take: 20,
+    skip: decodedId ? 1 : 0,
+    cursor: decodedId ? { id: decodedId } : undefined,
+    where: {
+      userId: userId // Condicionamiento ineludible por seguridad multitenant
+    },
+    orderBy: { id: 'asc' }
+  });
+  // Generación del siguiente cursor seguro
+  const lastLog = logs[logs.length - 1];
+  const nextCursor = lastLog 
+    ? Buffer.from(JSON.stringify({ id: lastLog.id })).toString('base64') 
+    : null;
+  return res.json({ data: logs, nextCursor });
+});
+🛑 PA-07-01-1212 — Confianza Ciega en Cabeceras de Identificación en Arquitecturas de Microservicios
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+En infraestructuras de microservicios, los componentes internos a menudo confían de manera incondicional en cabeceras HTTP inyectadas (ej. X-User-Id o X-Tenant-Id) procedentes del Gateway de entrada. Si un microservicio interno expone sus interfaces sin validar de forma criptográfica el contexto (ej. verificando la firma de un token interservicio o mutuo TLS), un atacante interno o externo que logre saltarse el Gateway puede inyectar valores arbitrarios en las cabeceras para explotar un IDOR a gran escala.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Asume que cualquier llamada entrante es segura y procesa la transacción de la cabecera directamente
+app.post('/internal/payments/process', async (req, res) => {
+  const userId = req.headers['x-user-id'] as string; // Vulnerable a suplantación directa
+  const amount = req.body.amount;
+  await paymentService.debit(userId, amount);
+  return res.json({ status: 'completed' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación criptográfica del JWT de contexto interservicios y mTLS
+import { verifyServiceToken } from './crypto.verifier';
+app.post('/internal/payments/process', async (req, res) => {
+  const authHeader = req.headers['authorization'];
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'MissingServiceToken' });
+  }
+  const token = authHeader.substring(7);
+  const serviceClaims = await verifyServiceToken(token); // Valida firma con llave pública interna
+  if (!serviceClaims || serviceClaims.role !== 'INTERNAL_GATEWAY') {
+    return res.status(403).json({ error: 'ServiceAccessDenied' });
+  }
+  const userId = serviceClaims.subject; // Sujeto validado criptográficamente
+  const amount = req.body.amount;
+  await paymentService.debit(userId, amount);
+  return res.json({ status: 'completed' });
+});
+🛑 PA-07-01-1213 — Modificación Directa de Entidades Secundarias por Bypassing de Comprobación Jerárquica
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Un patrón común de vulnerabilidad IDOR ocurre al acceder a entidades secundarias que dependen jerárquicamente de un componente padre protegido (por ejemplo, actualizar una Address vinculada a un UserProfile). Si el backend permite actualizar la dirección invocando directamente /api/addresses/:addressId sin certificar si la dirección concreta está enlazada lógicamente con el ID del usuario en sesión, se expone la información personal de todos los usuarios de la base de datos.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Actualiza la dirección basándose solo en el addressId provisto en la petición
+app.put('/api/addresses/:addressId', async (req, res) => {
+  const { addressId } = req.params;
+  const addressData = req.body;
+  const updatedAddress = await prisma.address.update({
+    where: { id: parseInt(addressId) },
+    data: addressData
+  });
+  return res.json(updatedAddress);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación del grafo jerárquico de pertenencia de entidades
+app.put('/api/addresses/:addressId', async (req, res) => {
+  const addressId = parseInt(req.params.addressId);
+  const userId = req.user.id; // Identidad de sesión
+  const addressData = req.body;
+  // Se verifica la propiedad validando la relación jerárquica
+  const hasAccess = await prisma.address.findFirst({
+    where: {
+      id: addressId,
+      userProfile: {
+        userId: userId // Forzar cruce con la entidad del usuario propietario
+      }
+    }
+  });
+  if (!hasAccess) {
+    return res.status(404).json({ error: 'AddressNotFoundOrAccessForbidden' });
+  }
+  // Ejecución segura de la mutación tras pasar control de autorización
+  const updatedAddress = await prisma.address.update({
+    where: { id: addressId },
+    data: {
+      street: addressData.street,
+      city: addressData.city,
+      zipCode: addressData.zipCode
+    }
+  });
+  return res.json(updatedAddress);
+});
+🛑 PA-07-01-1214 — Integridad Vulnerable en Webhooks por Ausencia de Firma de Terceros
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Las llamadas asíncronas entrantes (Webhooks) de pasarelas de pago (como Stripe) o proveedores de autenticación a menudo interactúan modificando la base de datos basándose en identificadores contenidos en el cuerpo de la petición. Si el endpoint del webhook no valida la autenticidad del mensaje mediante la firma de verificación criptográfica provista por el servicio en las cabeceras HTTP, un atacante puede simular peticiones exitosas alterando el campo ID para forzar el marcado de pedidos como pagados.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Procesa el estado de un pedido confiando en el cuerpo del webhook sin verificar su procedencia
+app.post('/api/webhooks/payment-complete', async (req, res) => {
+  const { orderId, paymentStatus } = req.body; // Entrada no verificable
+  if (paymentStatus === 'succeeded') {
+    await prisma.order.update({
+      where: { id: orderId },
+      data: { isPaid: true } // IDOR de manipulación de estado
+    });
+  }
+  return res.status(200).send();
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Verificación estricta de firma HMAC de webhooks utilizando secretos de entorno protegidos
+import stripe from '../../config/stripeClient';
+app.post('/api/webhooks/payment-complete', express.raw({ type: 'application/json' }), async (req, res) => {
+  const signature = req.headers['stripe-signature'];
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!signature || !webhookSecret) {
+    return res.status(400).json({ error: 'MissingWebhookSignaturesConfiguration' });
+  }
+  let event;
+  try {
+    // La librería de Stripe reconstruye y autentica el mensaje usando el secreto criptográfico compartido
+    event = stripe.webhooks.constructEvent(req.body, signature, webhookSecret);
+  } catch (err: any) {
+    return res.status(400).json({ error: `Webhook Signature Verification Failed: ${err.message}` });
+  }
+  // Ejecución basada puramente en el evento verificado externamente
+  if (event.type === 'checkout.session.completed') {
+    const session = event.data.object as any;
+    const orderId = session.metadata.orderId; // Extraído de forma segura
+    await prisma.order.update({
+      where: { id: orderId },
+      data: { 
+        isPaid: true,
+        paymentReferenceId: session.payment_intent as string
+      }
+    });
+  }
+  return res.status(200).send();
+});
+🛑 PA-07-01-1215 — IDOR en Carritos de Compra por Identificadores de Ítem No Vinculados a la Sesión
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Permitir modificaciones en las cantidades de un carrito de compras basándose exclusivamente en el ID físico del registro de la tabla asociativa del carrito (/api/cart-items/:itemId) permite que un atacante altere, vacíe o agregue productos al carrito de cualquier otro usuario alterando incrementalmente el valor del parámetro :itemId.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Modifica la cantidad del ítem en base de datos sin validar la sesión del propietario
+app.patch('/api/cart-items/:itemId', async (req, res) => {
+  const itemId = parseInt(req.params.itemId);
+  const { quantity } = req.body;
+  const updatedItem = await prisma.cartItem.update({
+    where: { id: itemId },
+    data: { quantity }
+  });
+  return res.json(updatedItem);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación cruzada entre el ID del ítem del carrito y el ID del cliente de la sesión activa
+app.patch('/api/cart-items/:itemId', async (req, res) => {
+  const itemId = parseInt(req.params.itemId);
+  const userId = req.user.id; // Origen confiable
+  const { quantity } = req.body;
+  // Comprobar que el ítem del carrito pertenece de verdad a la cuenta activa del usuario
+  const cartItem = await prisma.cartItem.findFirst({
+    where: {
+      id: itemId,
+      cart: {
+        userId: userId // Comprobación estricta de herencia de carrito
+      }
+    }
+  });
+  if (!cartItem) {
+    return res.status(404).json({ error: 'CartItemNotFoundOrUnauthorized' });
+  }
+  const updatedItem = await prisma.cartItem.update({
+    where: { id: itemId },
+    data: { quantity: Math.max(1, quantity) } // Evitar cantidades negativas por manipulación
+  });
+  return res.json(updatedItem);
+});
+🛑 PA-07-01-1216 — Escalada de Privilegios Administrativos en Rutas de Organización Multitenant
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Un error de diseño crítico se presenta cuando las vistas del panel de administración del cliente final ocultan las opciones que este no debe utilizar, pero las llamadas al API subyacentes exigen un ID de organización (organizationId) dinámico. Si el backend ejecuta operaciones administrativas simplemente asumiendo que quien la solicita es administrador de alguna organización (sin validar que el usuario tenga ese rol específico dentro de la organización enviada en la llamada), se genera una brecha crítica de control de acceso.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Permite eliminar roles si el usuario posee rol 'ADMIN' sin comprobar si es administrador de la organización en curso
+app.delete('/api/orgs/:orgId/roles/:roleId', async (req, res) => {
+  const { orgId, roleId } = req.params;
+  if (req.user.globalRole !== 'ADMIN') { // Validación incompleta e insuficiente
+    return res.status(403).send('Forbidden');
+  }
+  await prisma.role.delete({
+    where: { id: parseInt(roleId) } // Permite eliminar roles de otras organizaciones (orgId no es validado con el rol del usuario)
+  });
+  return res.status(204).send();
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación exhaustiva de membresía y rol operativo local en la base de datos
+app.delete('/api/orgs/:orgId/roles/:roleId', async (req, res) => {
+  const orgId = parseInt(req.params.orgId);
+  const roleId = parseInt(req.params.roleId);
+  const userId = req.user.id;
+  // Se comprueba la pertenencia y nivel de permisos reales del usuario en el Tenant específico
+  const userMembership = await prisma.membership.findUnique({
+    where: {
+      userId_organizationId: {
+        userId: userId,
+        organizationId: orgId
+      }
+    }
+  });
+  if (!userMembership || userMembership.role !== 'ORG_OWNER') {
+    return res.status(403).json({ error: 'InsufficientPrivilegesInThisOrganization' });
+  }
+  // Validación de que el rol a eliminar corresponda de verdad a la organización auditada
+  const targetRole = await prisma.role.findFirst({
+    where: {
+      id: roleId,
+      organizationId: orgId
+    }
+  });
+  if (!targetRole) {
+    return res.status(404).json({ error: 'RoleNotFoundInSpecifiedOrganization' });
+  }
+  await prisma.role.delete({
+    where: { id: roleId }
+  });
+  return res.status(204).send();
+});
+🛑 PA-07-01-1217 — Predicibilidad y Secuestro de Sesiones en Caché Redis por Identificadores No Criptográficos
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Infracción
+El uso de claves de caché secuenciales o formadas por datos públicos predecibles (por ejemplo, user:session:1001) para almacenar información sensible de autorización en Redis permite un ataque IDOR indirecto. Si un atacante altera un valor de cookie de sesión predecible o un encabezado de llamada y el servidor web lo procesa consultando el almacén de caché Redis sin un token criptográfico fuerte que valide el origen, se produce el secuestro de la sesión completa.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Recupera datos de sesión de Redis utilizando un parámetro numérico manipulable
+app.get('/api/dashboard', async (req, res) => {
+  const sessionId = req.cookies['session_id']; // ej. "105"
+  const rawSession = await redisClient.get(`session:${sessionId}`);
+  if (!rawSession) return res.status(401).send('Unauthorized');
+  return res.json(JSON.parse(rawSession));
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Uso de identificadores UUIDv4 criptográficamente seguros y firmas HMAC en cookies
+import crypto from 'crypto';
+app.get('/api/dashboard', async (req, res) => {
+  const sessionToken = req.cookies['session_token']; // Contiene UUID criptográfico de alta entropía
+  if (!sessionToken || sessionToken.length < 32) {
+    return res.status(401).json({ error: 'SessionExpiredOrInvalid' });
+  }
+  // Prevención de timing attacks en el procesado de las llaves
+  const secureKey = crypto.createHash('sha256').update(sessionToken).digest('hex');
+  const rawSession = await redisClient.get(`session:${secureKey}`);
+  if (!rawSession) {
+    return res.status(401).json({ error: 'SessionExpiredOrInvalid' });
+  }
+  return res.json(JSON.parse(rawSession));
+});
+🛑 PA-07-01-1218 — Exposición de Rutas de Archivos Locales (Path Traversal + IDOR)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La combinación de vulnerabilidades de Path Traversal y referencias directas inseguras se produce cuando un controlador de archivos del servidor web acepta de forma directa una ruta de archivo o una variable de base de datos (filePath) sin realizar validaciones lógicas para verificar que el usuario tenga permisos explícitos sobre el documento solicitado, y sin impedir la manipulación de secuencias de escape de directorios (como ../).
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Permite descargar cualquier archivo del sistema o de otros usuarios usando rutas dinámicas
+app.get('/api/attachments/download', async (req, res) => {
+  const filePath = req.query.path as string; // ej. "../../private/admin_reports/summary.csv"
+  return res.download(filePath);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Limitación mediante UUIDs, carpetas restringidas cerradas y validación de propiedad de base de datos
+app.get('/api/attachments/download/:uuid', async (req, res) => {
+  const { uuid } = req.params;
+  const userId = req.user.id;
+  const fileMeta = await prisma.attachment.findFirst({
+    where: {
+      uuid: uuid,
+      userId: userId
+    }
+  });
+  if (!fileMeta) {
+    return res.status(404).json({ error: 'AttachmentNotFoundOrForbidden' });
+  }
+  // Uso de un contenedor controlado y sanitización absoluta del nombre de archivo física
+  const rootStorage = path.resolve(__dirname, '../../secure_uploads');
+  const sanitizedPath = path.join(rootStorage, path.basename(fileMeta.physicalName));
+  // Asegura de forma matemática que el destino siga estando contenido dentro de la carpeta raíz
+  if (!sanitizedPath.startsWith(rootStorage)) {
+    return res.status(403).json({ error: 'DirectoryTraversalAttemptDetected' });
+  }
+  return res.download(sanitizedPath);
+});
+🛑 PA-07-01-1219 — IDOR en Descarte de Notificaciones por Identificación No Protegida
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El descarte o marcado de notificaciones de la interfaz gráfica de usuario como leídas mediante rutas del tipo /api/notifications/:id/read sin realizar una comprobación cruzada para verificar que el ID de la notificación está enlazado a la cuenta del usuario en sesión expone datos operativos e históricos, permitiendo el envenenamiento o borrado malicioso de la bandeja de mensajes de terceros.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Ejecuta actualización del estado de notificación sin comprobar la pertenencia del registro
+app.post('/api/notifications/:id/read', async (req, res) => {
+  const notificationId = parseInt(req.params.id);
+  await prisma.notification.update({
+    where: { id: notificationId },
+    data: { isRead: true }
+  });
+  return res.json({ success: true });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Mutación unida al ID del destinatario autenticado mediante restricciones WHERE
+app.post('/api/notifications/:id/read', async (req, res) => {
+  const notificationId = parseInt(req.params.id);
+  const userId = req.user.id;
+  const updatedNotification = await prisma.notification.updateMany({
+    where: {
+      id: notificationId,
+      recipientId: userId // La notificación debe estar dirigida al usuario autenticado
+    },
+    data: { isRead: true }
+  });
+  if (updatedNotification.count === 0) {
+    return res.status(404).json({ error: 'NotificationNotFoundOrUnauthorized' });
+  }
+  return res.json({ success: true });
+});
+🛑 PA-07-01-1220 — IDOR en Consulta de Trabajos de Exportación Programados asíncronamente
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Cuando los usuarios solicitan informes pesados, es común ejecutar un procesamiento en segundo plano que almacena los resultados en una cola de descargas identificada por el ID del trabajo de exportación. Si no se valida que el creador de dicho trabajo de exportación sea idéntico al usuario autenticado que intenta consumirlo o descargar el archivo resultante, cualquier usuario puede acceder a informes consolidados, reportes fiscales o auditorías completas variando el ID del trabajo solicitado.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Retorna los metadatos e historial de descargas confidenciales a cualquier usuario que provea un ID de trabajo válido
+app.get('/api/exports/status/:jobId', async (req, res) => {
+  const { jobId } = req.params;
+  const job = await prisma.exportJob.findUnique({
+    where: { id: parseInt(jobId) }
+  });
+  return res.json(job);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación exhaustiva del ID del trabajo con verificación del creador
+app.get('/api/exports/status/:jobId', async (req, res) => {
+  const jobId = parseInt(req.params.jobId);
+  const userId = req.user.id;
+  const job = await prisma.exportJob.findFirst({
+    where: {
+      id: jobId,
+      creatorUserId: userId // Verificación de propiedad intransigente
+    }
+  });
+  if (!job) {
+    return res.status(404).json({ error: 'ExportJobNotFoundOrAccessForbidden' });
+  }
+  return res.json({
+    id: job.id,
+    status: job.status,
+    downloadUrl: job.status === 'COMPLETED' ? job.temporarySignedUrl : null,
+    progress: job.progress
+  });
+});

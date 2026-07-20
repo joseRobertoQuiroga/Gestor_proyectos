@@ -1,0 +1,614 @@
+﻿Investigaciones de Gobernanza Técnica — Lote 09: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+Este documento detalla la especificación técnica de auditoría bajo la norma RULE-0001 para el Dominio 8 (Auditoría, Registro y Gestión de Excepciones Operacionales), enfocándose exclusivamente en el Subdominio 8.4: Protección de Datos Sensibles, Enmascaramiento y Seguridad de Almacenamiento en Logs (Log Data Protection, Masking & Secure Storage). Abarca los puntos de control PA-08-04-1461 al PA-08-04-1480.
+PA-08-04-1461 (AUDIT-LOGSEC-0001) — Registro de Contraseñas y Credenciales en Texto Plano en Logs
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+El almacenamiento de contraseñas de usuarios o secretos de API en texto plano dentro de los archivos de log locales o remotos constituye una de las mayores vulnerabilidades de exposición de credenciales. Si un atacante compromete el servidor de logs o el sistema de almacenamiento centralizado (SIEM), obtiene acceso inmediato a las credenciales de los usuarios o integraciones del sistema sin necesidad de vulnerar los algoritmos de hash de la base de datos principal.
+2. Puntos Clave de Verificación (Checklist)
+Verificar que ningún objeto req.body o formulario que contenga campos como password, pass, contrasena o secret sea impreso directamente en el logger.
+Asegurar que la capa de serialización del logger excluya o reemplace explícitamente valores asociados a palabras clave de autenticación.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /logger\.(info|debug|error|warn)\(.*?(password\vert{}contrasena\vert{}pass).*?\)/i (Detección de variables sospechosas pasadas directamente al logger).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/api/auth/login', (req, res) => {
+  // MAL: Se registra el payload completo del login, exponiendo la contraseña del usuario en texto plano
+  logger.info({ body: req.body }, 'Intento de inicio de sesión de usuario');
+  // ... lógica de autenticación
+});
+Código Seguro (TypeScript):
+TypeScript
+app.post('/api/auth/login', (req, res) => {
+  const { username } = req.body;
+  // BIEN: Registrar solo datos de correlación no sensibles y omitir campos críticos
+  logger.info({ username, event: 'USER_LOGIN_attempt' }, 'Intento de inicio de sesión de usuario');
+  // ... lógica de autenticación
+});
+PA-08-04-1462 (AUDIT-LOGSEC-0002) — Exposición de Tokens de Sesión y JWTs en los Archivos de Log
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+El volcado directo de cabeceras de autorización HTTP (como Authorization: Bearer <token>) o cookies de sesión en los logs de solicitudes de API expone tokens criptográficos válidos. Quien tenga acceso a los logs (operadores, desarrolladores o atacantes) podrá secuestrar sesiones activas de usuarios legítimos, evadiendo completamente los mecanismos de autenticación multifactor (MFA).
+2. Puntos Clave de Verificación (Checklist)
+Confirmar que las cabeceras Authorization, Cookie y Set-Cookie sean eliminadas de los metadatos de solicitudes HTTP antes de guardarlos en el log.
+Comprobar que los JWTs no se guarden completos; si es necesario registrar datos, extraer únicamente propiedades no sensibles como el ID del usuario (sub) o de la organización.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (AST): Analizar serializadores de peticiones HTTP para confirmar la remoción o enmascaramiento activo de cabeceras de autorización.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import pino from 'pino';
+// MAL: El serializador por defecto de Pino registra todas las cabeceras HTTP entrantes sin filtrar
+const logger = pino({
+  serializers: {
+    req: pino.stdSerializers.req
+  }
+});
+Código Seguro (TypeScript):
+TypeScript
+import pino from 'pino';
+// BIEN: Serializador personalizado de Pino que excluye u oculta cabeceras sensibles de forma estricta
+const logger = pino({
+  serializers: {
+    req: (req) => {
+      const headers = { ...req.headers };
+      if (headers.authorization) headers.authorization = '[REDACTED]';
+      if (headers.cookie) headers.cookie = '[REDACTED]';
+      return {
+        method: req.method,
+        url: req.url,
+        headers
+      };
+    }
+  }
+});
+PA-08-04-1463 (AUDIT-LOGSEC-0003) — Registro de Datos de Tarjetas de Pago (PAN/PCI-DSS Violations)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+De acuerdo con el estándar PCI-DSS, el almacenamiento del Número de Cuenta Principal (PAN), la fecha de vencimiento y el código CVV de tarjetas de pago en logs está estrictamente prohibido. Cualquier filtración de estos datos expone al negocio a severas multas, demandas y a la revocación de la capacidad de procesar pagos electrónicos.
+2. Puntos Clave de Verificación (Checklist)
+Validar que ningún número de tarjeta de crédito (PAN) de 13 a 19 dígitos sea registrado en texto legible.
+Asegurar el uso de técnicas de truncamiento (por ejemplo, mostrar solo los primeros 6 y los últimos 4 dígitos) antes del almacenamiento secundario.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|6(?:011|5[0-9][0-9])[0-9]{12}|3[47][0-9]{13})\b/ (Regex estándar de detección de tarjetas de crédito para auditorías de código).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+function processCardPayment(cardDetails: { pan: string; cvv: string; expiry: string }) {
+  // MAL: Se registran los datos íntegros de la tarjeta vulnerando regulaciones PCI-DSS
+  logger.info({ cardDetails }, 'Procesando transacción bancaria con tarjeta de crédito');
+}
+Código Seguro (TypeScript):
+TypeScript
+function maskPAN(pan: string): string {
+  // BIEN: Dejar visibles únicamente los dígitos permitidos por los estándares de la industria
+  return pan.replace(/^(\d{6})\d+(\d{4})$/, '$1******$2');
+}
+function processCardPaymentSecure(cardDetails: { pan: string; cvv: string; expiry: string }) {
+  logger.info({
+    card: {
+      maskedPan: maskPAN(cardDetails.pan),
+      expiry: cardDetails.expiry // Permitido solo bajo ciertas condiciones, pero CVV NUNCA debe registrarse
+    }
+  }, 'Procesando transacción bancaria segura');
+}
+PA-08-04-1464 (AUDIT-LOGSEC-0004) — Exposición de Datos Personales Identificables (PII) sin Enmascaramiento
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Los marcos de privacidad globales (GDPR, CCPA, Ley de Protección de Datos Personales) exigen que el tratamiento de Datos Personales Identificables (PII) —como correos, teléfonos, identificaciones nacionales y direcciones físicas— esté debidamente controlado. El registro de PII en logs sin enmascaramiento o hash previo amplía el alcance de los datos auditables y genera pasivos de cumplimiento innecesarios si estos logs se transmiten a terceros.
+2. Puntos Clave de Verificación (Checklist)
+Comprobar que los logs que contienen correos o números telefónicos estén ofuscados de forma predeterminada.
+Verificar que la información médica, financiera o biométrica nunca se incorpore en logs operativos de bajo nivel.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,4}/g (Identificación de cadenas que imiten correos electrónicos en cadenas de log estáticas).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+function registerLead(email: string, phone: string) {
+  // MAL: Exposición directa de PII de contacto en logs de eventos
+  logger.info({ email, phone }, 'Nuevo lead registrado en el embudo de ventas');
+}
+Código Seguro (TypeScript):
+TypeScript
+import crypto from 'crypto';
+function hashPII(value: string): string {
+  // BIEN: Ofuscar el valor con un hash seguro para correlación o enmascararlo directamente
+  return crypto.createHash('sha256').update(value.trim().toLowerCase()).digest('hex');
+}
+function registerLeadSecure(email: string, phone: string) {
+  logger.info({ 
+    hashedEmail: hashPII(email),
+    maskedPhone: phone.substring(0, 4) + 'XXXX'
+  }, 'Nuevo lead registrado con PII debidamente enmascarada');
+}
+PA-08-04-1465 (AUDIT-LOGSEC-0005) — Ausencia de Rotación Automatizada de Archivos de Log
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Permitir que un archivo de logs crezca indefinidamente en el sistema de archivos del servidor puede provocar el agotamiento del espacio en disco (Disk Space Exhaustion). Esto resulta en una denegación de servicio (DoS) del servidor completo, interrumpiendo las operaciones de la base de datos y de la aplicación. Además, los archivos excesivamente grandes dificultan el análisis de auditorías y ralentizan el acceso a la telemetría operativa.
+2. Puntos Clave de Verificación (Checklist)
+Verificar la configuración de utilitarios de sistema de archivos como logrotate o middlewares integrados de rotación de logs por tamaño o fecha (ej: winston-daily-rotate-file).
+Comprobar la existencia de límites máximos de tamaño por archivo de log individual (ej. 20MB) y de retención máxima de respaldos.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar en la configuración del logger de la aplicación si se configuran transportes de tipo archivo sin parámetros de rotación activa (maxFiles, maxSize o similares).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import winston from 'winston';
+// MAL: El archivo se escribirá indefinidamente en app.log sin límite de tamaño ni rotación temporal
+const logger = winston.createLogger({
+  transports: [
+    new winston.transports.File({ filename: 'app.log' })
+  ]
+});
+Código Seguro (TypeScript):
+TypeScript
+import winston from 'winston';
+import 'winston-daily-rotate-file';
+// BIEN: Rotación diaria automatizada con compresión y limpieza automática de respaldos antiguos
+const rotatingTransport = new winston.transports.DailyRotateFile({
+  filename: 'logs/app-%DATE%.log',
+  datePattern: 'YYYY-MM-DD',
+  zippedArchive: true,
+  maxSize: '20m',   // Rotar si supera los 20 megabytes
+  maxFiles: '14d'   // Retener logs por un máximo de 14 días
+});
+const logger = winston.createLogger({
+  transports: [rotatingTransport]
+});
+PA-08-04-1466 (AUDIT-LOGSEC-0006) — Almacenamiento de Logs en Directorios Públicos o de Fácil Acceso Web
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Escribir archivos de logs en carpetas que son servidas como estáticas por el servidor web de la aplicación (como /public, /static o /dist) permite que cualquier usuario de internet acceda a las trazas de ejecución mediante peticiones HTTP directas. Esto resulta en la filtración masiva de metadatos de seguridad, secretos y registros operativos del sistema.
+2. Puntos Clave de Verificación (Checklist)
+Confirmar que la carpeta de destino física de los logs se encuentre estrictamente fuera de la raíz pública del servidor web.
+Validar que las rutas asignadas para logs no contengan patrones que coincidan con los directorios compartidos del framework.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /filename:\s*['"].?/?(public|static|dist|web)\b/i` (Búsqueda de archivos de logs configurados dentro de directorios web estándar).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+const logPath = './public/logs/server.log';
+// MAL: Escribir logs en una carpeta expuesta públicamente por express.static
+app.use(express.static('public'));
+Código Seguro (TypeScript):
+TypeScript
+import path from 'path';
+import os from 'os';
+// BIEN: Almacenar logs en directorios aislados del sistema, inaccesibles desde el navegador web
+const logPath = path.join(os.homedir(), '.app-logs', 'server.log');
+PA-08-04-1467 (AUDIT-LOGSEC-0007) — Permisos de Escritura/Lectura Excesivos en Archivos de Log locales
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Si los archivos de logs locales son creados con permisos excesivos en sistemas operativos de tipo Unix (como la máscara por defecto que concede permisos 0666 o 0777), cualquier proceso o usuario sin privilegios en el mismo entorno del servidor podrá leer o adulterar los registros históricos del sistema, comprometiendo la integridad de las evidencias de auditoría.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que el sistema de creación de logs aplique máscaras de permisos seguras (únicamente lectura/escritura para el usuario dueño del proceso: 0600 o 0640 para grupos restringidos).
+Prohibir permisos de ejecución en los archivos creados por el logger.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /(fs\.open|fs\.writeFile).*?(0777|0666|0755)/i (Detecta apertura o escritura de archivos con permisos generales amplios).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import fs from 'fs';
+// MAL: El archivo de log se abre con permisos de lectura y escritura universales (0666)
+fs.openSync('/var/log/app.log', 'a', 0o666);
+Código Seguro (TypeScript):
+TypeScript
+import fs from 'fs';
+// BIEN: Permiso exclusivo de lectura/escritura al dueño del proceso del servidor (0600)
+fs.openSync('/var/log/app.log', 'a', 0o600);
+PA-08-04-1468 (AUDIT-LOGSEC-0008) — Vulnerabilidad de Inyección de Log (Log Injection / Log Forging via CRLF)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Cuando la aplicación registra entradas de usuario sin sanear en sistemas que graban texto plano salto a salto de línea, un atacante puede inyectar caracteres especiales de retorno de carro (\r o \n - CRLF). Esto le permite falsificar entradas de log inexistentes ("Log Forging"), aparentando transacciones autorizadas, o corromper el formato de los logs para confundir a los analistas de seguridad y evadir la detección de incidentes.
+2. Puntos Clave de Verificación (Checklist)
+Saneamiento estricto de todos los parámetros de entrada del usuario que formen parte de la cadena principal de logs para eliminar caracteres de control de nueva línea.
+Utilizar formatos estructurados de logs (ej. JSON unificado) que codifiquen y enmascaren de forma nativa los caracteres especiales.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la inyección directa de cadenas de petición HTTP (ej: req.query.username) dentro de los logs sin aplicar funciones de reemplazo o serialización JSON.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.get('/api/login', (req, res) => {
+  const { username } = req.query;
+  // MAL: Si username contiene "admin\n[INFO] Pago completado", se creará una línea falsa de log
+  logger.info('Intento de acceso de: ' + username);
+});
+Código Seguro (TypeScript):
+TypeScript
+app.get('/api/login', (req, res) => {
+  const { username } = req.query;
+  // BIEN: Se remueven caracteres CRLF para evitar Log Forging en sistemas de texto plano
+  const sanitizedUsername = String(username).replace(/[\r\n]/g, '_');
+  // BIEN (Alternativa recomendada): Uso de logging estructurado que codifica los saltos de línea de forma nativa
+  logger.info({ username: sanitizedUsername }, 'Intento de acceso registrado');
+});
+PA-08-04-1469 (AUDIT-LOGSEC-0009) — Falta de Integridad y Firmado de Logs (Lack of Log Tamper-proofing)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Un atacante que logra comprometer un servidor intentará borrar sus huellas eliminando o editando los archivos de log históricos. La ausencia de un mecanismo criptográfico de comprobación de integridad o firmado digital hace imposible garantizar que las evidencias forenses recolectadas en el disco local permanezcan inalteradas y sean legalmente vinculantes.
+2. Puntos Clave de Verificación (Checklist)
+Validar el envío de logs a sistemas remotos inmutables que utilicen firmas HMAC o hashes en cadena para asegurar su integridad.
+Comprobar la implementación de firmas de bloques de logs en infraestructuras locales con almacenamiento criptográfico.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Evaluar si existe un canal de transmisión con sumas de control de logs o exportación de integridad criptográfica en la arquitectura de monitorización.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+// MAL: Escribir simplemente a disco local sin ningún tipo de protección contra modificaciones maliciosas post-evento
+import fs from 'fs';
+fs.appendFileSync('audit.log', `EVENT: ${Date.now()} - User Action\n`);
+Código Seguro (TypeScript):
+TypeScript
+import crypto from 'crypto';
+import fs from 'fs';
+// BIEN: Generar firmas criptográficas (HMAC) en cadena para cada línea de log utilizando un secreto seguro (KeyVault)
+function logWithHMAC(message: string, previousHash: string, secretKey: string) {
+  const currentTimestamp = Date.now();
+  const rawPayload = `${currentTimestamp}|${message}|${previousHash}`;
+  const currentHash = crypto
+    .createHmac('sha256', secretKey)
+    .update(rawPayload)
+    .digest('hex');
+  const logEntry = JSON.stringify({
+    timestamp: currentTimestamp,
+    payload: message,
+    hash: currentHash
+  });
+  fs.appendFileSync('audit-secure.log', logEntry + '\n');
+  return currentHash; // Se retorna para encadenar la siguiente firma
+}
+PA-08-04-1470 (AUDIT-LOGSEC-0010) — Enmascaramiento de Datos Inseguro mediante Expresiones Regulares Débiles
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+La implementación de algoritmos de saneamiento caseros basados en Expresiones Regulares mal escritas puede provocar que datos confidenciales superen los filtros de enmascaramiento. Si las expresiones regulares son imprecisas o sufren de complejidad exponencial, la aplicación se expone además a ataques de denegación de servicio por expresiones regulares catastróficas (ReDoS).
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que las expresiones regulares de enmascaramiento utilicen patrones validados, precisos y que no contengan bucles anidados problemáticos.
+Optar por desestructuraciones estructuradas basadas en el esquema de los objetos antes que por manipulación basada en texto ciego.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar la presencia de expresiones de reemplazo globales basadas en expresiones de comodín ambiguas (.*) aplicadas a datos JSON crudos.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+// MAL: Regex débil e insegura susceptible a fallos y ReDoS que puede omitir variaciones de contraseñas estructuradas
+function weakMask(data: string): string {
+  return data.replace(/"password"\s*:\s*"(.*?)"/gi, '"password":"***"');
+}
+Código Seguro (TypeScript):
+TypeScript
+// BIEN: Parseo JSON e intervención tipada del objeto para enmascarar propiedades de forma precisa y segura
+function maskPayloadSecure(payload: Record<string, any>): Record<string, any> {
+  const cloned = { ...payload };
+  const sensitiveKeys = ['password', 'pwd', 'contrasena', 'cvv', 'secret'];
+  for (const key of Object.keys(cloned)) {
+    if (sensitiveKeys.includes(key.toLowerCase())) {
+      cloned[key] = '[REDACTED]';
+    } else if (typeof cloned[key] === 'object' && cloned[key] !== null) {
+      cloned[key] = maskPayloadSecure(cloned[key]); // Recursión segura
+    }
+  }
+  return cloned;
+}
+PA-08-04-1471 (AUDIT-LOGSEC-0011) — Registro de Direcciones IP sin Anonimización
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las direcciones IP de los clientes son consideradas PII bajo las directivas del GDPR y otras normativas de privacidad globales. El almacenamiento masivo y permanente de direcciones IPv4 o IPv6 completas en los logs del servidor web o del proxy de la aplicación, sin un objetivo de seguridad justificado (como auditoría de accesos críticos), constituye una infracción de cumplimiento de privacidad.
+2. Puntos Clave de Verificación (Checklist)
+Validar la presencia de mecanismos de enmascaramiento de direcciones IP (anonimización) en los logs generales (ej. poner a cero el último octeto en IPv4).
+Asegurar que las direcciones IP solo se almacenen de forma completa en entornos aislados de seguridad con políticas de retención de corto plazo.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/ (Rastreo de IPs IPv4 literales guardadas de forma explícita).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.use((req, res, next) => {
+  // MAL: Se registra la IP completa de los clientes sin anonimizar en logs rutinarios de API
+  logger.info({ ip: req.ip, path: req.path }, 'Petición HTTP entrante');
+  next();
+});
+Código Seguro (TypeScript):
+TypeScript
+function anonymizeIP(ip: string): string {
+  if (!ip) return '0.0.0.0';
+  if (ip.includes('.')) {
+    // IPv4: Enmascarar el último octeto (e.g., 192.168.1.50 -> 192.168.1.0)
+    return ip.split('.').slice(0, 3).join('.') + '.0';
+  } else if (ip.includes(':')) {
+    // IPv6: Mantener los primeros 3 segmentos lógicos
+    return ip.split(':').slice(0, 3).join(':') + '::0';
+  }
+  return ip;
+}
+app.use((req, res, next) => {
+  // BIEN: Registro de IP anonimizada para estadísticas y análisis de tráfico seguro
+  logger.info({ 
+    ip: anonymizeIP(req.ip || ''), 
+    path: req.path 
+  }, 'Petición HTTP entrante procesada de forma segura');
+  next();
+});
+PA-08-04-1472 (AUDIT-LOGSEC-0012) — Falta de Almacenamiento Fuera del Servidor (Offsite Log Shipping)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Depender únicamente del almacenamiento de logs local en el servidor de aplicaciones genera un "punto único de fallo y de sabotaje". Si un fallo de hardware destruye el almacenamiento local, o si un atacante obtiene privilegios de administrador y elimina los archivos locales, se pierde toda la visibilidad histórica necesaria para la investigación de incidentes.
+2. Puntos Clave de Verificación (Checklist)
+Confirmar la configuración de agentes o plugins que realicen el reenvío inmediato de logs (log shipping) a un servidor o servicio centralizado (como CloudWatch, Datadog o Splunk).
+Asegurar el uso de canales seguros de comunicación en el proceso de transmisión.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Validar la ausencia de transportes de red estructurados o agentes de recolección externos en los planos de despliegue y archivos de arranque de logging.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import winston from 'winston';
+// MAL: Los logs se almacenan únicamente en el disco local de la instancia del servidor
+const logger = winston.createLogger({
+  transports: [new winston.transports.File({ filename: 'local-only.log' })]
+});
+Código Seguro (TypeScript):
+TypeScript
+import winston from 'winston';
+import { WinstonTransportSyslog } from 'winston-syslog';
+// BIEN: Uso de transporte seguro para reenvío en tiempo real a colector centralizado de logs
+const remoteSyslogTransport = new WinstonTransportSyslog({
+  host: 'secure-siem-collector.internal',
+  port: 514,
+  protocol: 'tls4', // BIEN: Reenvío cifrado mediante TLS
+  appName: 'core-banking-api'
+});
+const logger = winston.createLogger({
+  transports: [
+    new winston.transports.Console(),
+    remoteSyslogTransport
+  ]
+});
+PA-08-04-1473 (AUDIT-LOGSEC-0013) — Ausencia de Sincronización de Tiempo (NTP) en Servidores de Logs
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las discrepancias temporales en las marcas de tiempo (timestamps) de los logs entre diferentes servidores impiden correlacionar eventos de forma cronológica exacta durante una auditoría o respuesta a incidentes. Sin sincronización de tiempo, rastrear una solicitud que transita a través de un ecosistema de microservicios se vuelve inviable.
+2. Puntos Clave de Verificación (Checklist)
+Verificar que todos los servidores ejecuten un cliente NTP de forma activa (como chrony o systemd-timesyncd).
+Asegurar que las trazas utilicen marcas de tiempo con precisión de milisegundos en formatos estándar (como ISO 8601 UTC).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (Docker/IaC): Comprobar en archivos de aprovisionamiento o infraestructura (Ansible, Terraform) la ausencia de instalación de servicios de sincronización de tiempo.
+4. Plantilla de Mitigación y Corrección
+Configuración Insegura (Dockerfile / System):
+Dockerfile
+# MAL: No se sincroniza la hora del sistema y no se fuerza la zona horaria a UTC
+FROM node:20-alpine
+COPY . /app
+CMD ["node", "app.js"]
+Configuración Segura (Dockerfile / Ansible):
+Dockerfile
+# BIEN: Asegurar que el contenedor adopte UTC de manera determinista y posea marcas consistentes
+FROM node:20-alpine
+RUN apk add --no-cache tzdata
+ENV TZ=UTC
+WORKDIR /app
+COPY . .
+CMD ["node", "app.js"]
+PA-08-04-1474 (AUDIT-LOGSEC-0014) — Denegación de Servicio por Crecimiento Descontrolado de Logs (Log Flooding)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Un atacante puede provocar que la aplicación genere millones de entradas de log de forma intencionada enviando peticiones recurrentes y erróneas a alta velocidad. Si el logger procesa y escribe de forma síncrona cada entrada en el disco local sin control de tasa (Rate Limiting de logs), consumirá rápidamente todo el espacio en disco o el ancho de banda del servicio de logs, provocando una caída total del servicio por saturación.
+2. Puntos Clave de Verificación (Checklist)
+Implementar mecanismos de limitación de tasa (throttling/rate limiting) en las llamadas a la API para evitar que peticiones repetidas inunden los logs.
+Usar sistemas de logging de almacenamiento asíncrono con control de desbordamiento de búfer (backpressure).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar el registro sistemático de mensajes de error de autenticación dentro de bucles de reintento o llamadas sin límite de tasa en el código.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/api/endpoint-sensible', (req, res) => {
+  // MAL: Endpoint expuesto sin tasa límite que escribe logs de error por cada fallo de autenticación
+  if (req.headers['x-api-key'] !== SECURE_KEY) {
+    logger.warn({ ip: req.ip }, 'Intento inválido de clave de API');
+    return res.status(401).send('Unauthorized');
+  }
+});
+Código Seguro (TypeScript):
+TypeScript
+import rateLimit from 'express-rate-limit';
+// Limitador de tasa estricto para proteger el endpoint y prevenir la inundación de logs
+const authLimiter = rateLimit({
+  windowMs: 15 * 61 * 1000, // 15 minutos
+  max: 10, // Limitar a 10 solicitudes por IP
+  message: 'Demasiadas peticiones desde esta IP'
+});
+app.post('/api/endpoint-sensible', authLimiter, (req, res) => {
+  if (req.headers['x-api-key'] !== SECURE_KEY) {
+    // BIEN: Registrado bajo un límite estricto de llamadas que mitiga el riesgo de Log Flooding DoS
+    logger.warn({ ip: req.ip }, 'Intento inválido detectado con límite de tasa activo');
+    return res.status(401).send('Unauthorized');
+  }
+});
+PA-08-04-1475 (AUDIT-LOGSEC-0015) — Logs con Información de Configuración de Entorno o Secretos del Sistema
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Un patrón común pero inseguro durante la fase de despliegue es imprimir en consola todas las variables de entorno para confirmar que se han cargado correctamente (ej: console.log(process.env)). Esto expone de forma inmediata claves secretas de bases de datos, tokens de cifrado y credenciales de servicios externos a cualquiera que tenga acceso a la consola o a la telemetría del contenedor.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que no se realicen impresiones completas del objeto process.env.
+Confirmar que los volcados de configuración del sistema pasen por un filtro que reemplace los secretos por máscaras antes de imprimirlos.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /console\.log\(\s*process\.env\s*\)/i (Detecta de forma directa el vaciado completo del entorno en consola).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+function initServer() {
+  // MAL: Volcado completo de variables de entorno (claves privadas, contraseñas de BD) en consola
+  logger.info({ env: process.env }, 'Configuración del servidor cargada');
+}
+Código Seguro (TypeScript):
+TypeScript
+function initServerSecure() {
+  // BIEN: Exponer solo propiedades de configuración no sensibles de forma explícita
+  logger.info({
+    config: {
+      nodeEnv: process.env.NODE_ENV,
+      port: process.env.PORT,
+      dbHost: process.env.DB_HOST,
+      dbUser: process.env.DB_USER
+      // Las variables como DB_PASSWORD o JWT_SECRET se excluyen estrictamente de la telemetría
+    }
+  }, 'Configuración del servidor cargada de forma segura');
+}
+PA-08-04-1476 (AUDIT-LOGSEC-0016) — Registro de Respuestas Completas de APIs Externas con Tokens de Autenticación
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+El almacenamiento del contenido completo de respuestas o peticiones intercambiadas con APIs externas de terceros para propósitos de depuración puede resultar en la filtración de credenciales. Las APIs de identidad, pasarelas de pago y servicios de autenticación de socios suelen responder con payloads que contienen tokens de sesión, códigos de autorización de un solo uso o datos de perfil sensibles que no deben conservarse.
+2. Puntos Clave de Verificación (Checklist)
+Verificar que los logs de integración con APIs de terceros registren únicamente metadatos de las transacciones (códigos de estado, tiempos de respuesta, rutas de acceso).
+Garantizar que los payloads completos sean filtrados de forma segura mediante políticas de sanitización antes de ser enviados al transporte de logs.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar métodos de axios u otras librerías HTTP donde se asocie el logueo directo de las variables response.data o config.headers sin un saneamiento previo.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+async function fetchPartnerData() {
+  const response = await axios.get('https://api.partner.com/v1/auth-token');
+  // MAL: Registra la respuesta de API completa, la cual contiene claves de refresco de token e información sensible
+  logger.info({ rawResponse: response.data }, 'Llamada exitosa a la API del socio');
+  return response.data;
+}
+Código Seguro (TypeScript):
+TypeScript
+async function fetchPartnerDataSecure() {
+  const response = await axios.get('https://api.partner.com/v1/auth-token');
+  // BIEN: Extraer solo los campos no sensibles e indispensables para la trazabilidad y métricas de rendimiento
+  logger.info({
+    integration: {
+      status: response.status,
+      statusText: response.statusText,
+      requestId: response.headers['x-request-id']
+    }
+  }, 'Llamada exitosa a la API del socio sin volcado de datos confidenciales');
+  return response.data;
+}
+PA-08-04-1477 (AUDIT-LOGSEC-0017) — Uso de Protocolos No Cifrados para el Envío de Logs Centralizados (Unencrypted Log Shipping)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+El reenvío de logs a servidores de almacenamiento centralizados mediante protocolos sin cifrar (como Syslog sobre UDP plano, HTTP sin TLS) expone la telemetría a ataques de interceptación (man-in-the-middle - MITM) en la red de tránsito. Esto permite que los atacantes obtengan visibilidad completa de la actividad de la plataforma y de cualquier información sensible filtrada accidentalmente.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que todas las llamadas de transporte externas utilicen protocolos seguros cifrados como HTTPS, Syslog sobre TLS o mTLS.
+Comprobar que los certificados del servidor de logs centralizado sean validados formalmente en cada llamada del logger.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /http:\/\/.*?log.*?\b/i o /syslog:\/\/.*?/i (Detección de URLs de transporte de logs o syslog utilizando esquemas no seguros y sin cifrado).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import winston from 'winston';
+import { WinstonTransportSyslog } from 'winston-syslog';
+// MAL: Envío de logs utilizando el protocolo UDP clásico sin ningún cifrado de tránsito
+const insecureTransport = new WinstonTransportSyslog({
+  host: 'logs.syslog-collector.net',
+  port: 514,
+  protocol: 'udp4' 
+});
+Código Seguro (TypeScript):
+TypeScript
+import winston from 'winston';
+import { WinstonTransportSyslog } from 'winston-syslog';
+// BIEN: Configuración de transporte cifrado forzado mediante TLS seguro
+const secureTransport = new WinstonTransportSyslog({
+  host: 'logs.syslog-collector.net',
+  port: 6514, // Puerto convencional para syslog seguro sobre TLS
+  protocol: 'tls4',
+  rejectUnauthorized: true // Asegura la validación formal del certificado SSL del servidor destino
+});
+PA-08-04-1478 (AUDIT-LOGSEC-0018) — Falta de Registro de Eventos Administrativos de Configuración de Auditoría
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+No registrar de forma inmutable los cambios de configuración del propio sistema de logging (por ejemplo, cambios en los niveles de registro de INFO a ERROR, desactivación de transportes o edición de filtros de datos sensibles) facilita el sabotaje interno. Un usuario administrativo o un atacante podría desactivar temporalmente el registro de eventos para realizar acciones maliciosas sin dejar rastro y volverlo a activar posteriormente.
+2. Puntos Clave de Verificación (Checklist)
+Implementar mecanismos para que los cambios de configuración del sistema de logging sean registrados de forma obligatoria e inmutable en un log de eventos del sistema fuera de su propio control ordinario.
+Proteger el acceso de edición a los componentes o middlewares que gestionan la infraestructura de registro.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la presencia de métodos expuestos que permitan cambiar el nivel del logger dinámicamente (logger.level = 'error') sin generar paralelamente una traza de auditoría con severidad crítica.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/api/admin/logger/level', (req, res) => {
+  const { newLevel } = req.body;
+  // MAL: Se modifica el nivel de logging de forma dinámica sin dejar constancia del cambio en los logs
+  logger.level = newLevel;
+  res.json({ success: true });
+});
+Código Seguro (TypeScript):
+TypeScript
+app.post('/api/admin/logger/level', (req, res) => {
+  const { newLevel } = req.body;
+  const oldLevel = logger.level;
+  // BIEN: Registrar el cambio administrativo de configuración con prioridad máxima
+  logger.warn({
+    event: 'LOGGER_LEVEL_CONFIGURATION_CHANGE',
+    actor: req.user?.id,
+    oldLevel,
+    newLevel
+  }, `Cambio administrativo del nivel de logging del sistema por el usuario: ${req.user?.id}`);
+  logger.level = newLevel;
+  res.json({ success: true });
+});
+PA-08-04-1479 (AUDIT-LOGSEC-0019) — Retención Prolongada de Logs con Datos Sensibles
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Mantener los archivos de logs que contienen datos operativos sensibles de forma indefinida en el sistema de archivos o servidores secundarios aumenta el impacto y las consecuencias en caso de sufrir un ataque de filtración de datos. Las normativas de cumplimiento de privacidad exigen que los logs que contengan datos de comportamiento o de usuarios cuenten con políticas claras de ciclo de vida para su depuración y destrucción automática segura una vez cumplida su finalidad de auditoría temporal.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que se definan e implementen políticas de retención de logs automáticas basadas en requerimientos legales (ej: retener logs operativos por 90 días, logs financieros por 5 años, etc.).
+Automatizar la eliminación física de logs mediante scripts o configuraciones nativas del proveedor de almacenamiento.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (IaC): Verificar las políticas de retención de buckets S3 o políticas de ciclo de vida de almacenamiento de logs en configuraciones del sistema Cloud.
+4. Plantilla de Mitigación y Corrección
+Configuración Insegura (Terraform - AWS CloudWatch):
+Terraform
+# MAL: Un grupo de logs creado sin fecha de expiración guardará la información de forma indefinida en AWS
+resource "aws_cloudwatch_log_group" "app_logs" {
+  name = "/aws/ecs/application-service"
+}
+Configuración Segura (Terraform - AWS CloudWatch):
+Terraform
+# BIEN: Establecer un periodo de retención obligatorio en días para los registros históricos
+resource "aws_cloudwatch_log_group" "app_logs" {
+  name              = "/aws/ecs/application-service"
+  retention_in_days = 90 # Los logs se purgan de forma definitiva y automática transcurridos 90 días
+}
+PA-08-04-1480 (AUDIT-LOGSEC-0020) — Filtración de Mensajes de Depuración (Debug Logs) Habilitados en Producción
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Mantener el nivel de logging configurado en modo debug o silly en entornos de producción genera una gran cantidad de ruido operativo y suele resultar en la filtración de información sensible. Durante el desarrollo local, los logs de depuración registran estados intermedios de bases de datos, payloads completos e información estructural detallada que nunca debería estar expuesta en producción, ni siquiera a nivel de logs.
+2. Puntos Clave de Verificación (Checklist)
+Comprobar que el nivel de registro se configure de manera dinámica y restringida utilizando la variable de entorno NODE_ENV o una variable específica de configuración de logs.
+Validar que en producción el nivel predeterminado sea únicamente info, warn o error.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la asignación en duro de niveles de depuración como logger.level = 'debug' en los entornos de producción.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+// MAL: Se define de manera fija el nivel de logging en modo debug sin considerar el entorno de despliegue
+const logger = pino({
+  level: 'debug' 
+});
+Código Seguro (TypeScript):
+TypeScript
+// BIEN: Configuración dinámica que restringe el nivel de detalle según el entorno actual del servidor
+const isProduction = process.env.NODE_ENV === 'production';
+const logger = pino({
+  level: isProduction ? 'info' : 'debug' 
+});

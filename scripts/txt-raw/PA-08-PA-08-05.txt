@@ -1,0 +1,646 @@
+﻿Investigaciones de Gobernanza Técnica — Lote 09: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+Este documento detalla la especificación técnica de auditoría bajo la norma RULE-0001 para el Dominio 8 (Auditoría, Registro y Gestión de Excepciones Operacionales), enfocándose exclusivamente en el Subdominio 8.5: Monitoreo de Eventos de Seguridad, Alertas de Auditoría y Retención (Security Event Monitoring, Audit Alerting & Retention Governance). Abarca los puntos de control PA-08-05-1481 al PA-08-05-1500.
+PA-08-05-1481 (AUDIT-MON-0001) — Ausencia de Alertas ante Intentos Repetidos de Acceso Fallidos (Falta de Detección de Fuerza Bruta)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Registrar los intentos de autenticación fallidos es inútil si no existe un sistema de correlación activo que dispare alertas inmediatas en el SIEM o en los canales de DevSecOps al superarse un umbral crítico. La falta de monitorización en tiempo real sobre ráfagas de fallos (ej. más de 10 intentos en 60 segundos para una misma IP o cuenta) permite que ataques de fuerza bruta o de relleno de credenciales (Credential Stuffing) pasen desapercibidos hasta que sea demasiado tarde.
+2. Puntos Clave de Verificación (Checklist)
+Confirmar la existencia de un agregador de logs o reglas SIEM activas basadas en la tasa de fallos de autenticación.
+Verificar que la aplicación clasifique estos eventos con una etiqueta única como auth.failure para facilitar la indexación rápida.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (IaC): Verificar en configuraciones de Terraform o reglas de AWS CloudWatch / Datadog la presencia de filtros métricos asociados al patrón "auth.failure" o similar.
+4. Plantilla de Mitigación y Corrección
+Configuración Insegura (Terraform - Sin filtro de alerta):
+Terraform
+# MAL: Solo se crea el grupo de logs, pero no hay métricas ni alertas ante ráfagas de fallos de inicio de sesión
+resource "aws_cloudwatch_log_group" "auth_logs" {
+  name = "/app/auth-service"
+}
+Configuración Segura (Terraform + Alerta de ráfaga):
+Terraform
+# BIEN: Filtro de métricas que busca fallos repetidos y dispara una alarma de CloudWatch
+resource "aws_cloudwatch_log_metric_filter" "brute_force_detector" {
+  name           = "BruteForceFailureCount"
+  pattern        = "{ $.event = \"auth.failure\" }"
+  log_group_name = "/app/auth-service"
+  metric_transformation {
+    name      = "FailedLoginAttempts"
+    namespace = "SecurityMetrics"
+    value     = "1"
+  }
+}
+resource "aws_cloudwatch_metric_alarm" "brute_force_alarm" {
+  alarm_name          = "Alarma-Fuerza-Bruta-Detectada"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "FailedLoginAttempts"
+  namespace           = "SecurityMetrics"
+  period              = 60 # 1 minuto
+  statistic           = "Sum"
+  threshold           = 10 # Alerta si hay más de 10 fallos en un minuto
+  alarm_actions       = ["arn:aws:sns:us-east-1:123456789012:security-alerts"]
+}
+PA-08-05-1482 (AUDIT-MON-0002) — Ausencia de Alertas por Elevación de Privilegios o Modificación de Roles Críticos
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las modificaciones en los privilegios de un usuario o los cambios estructurales en los roles de control de acceso (RBAC) son eventos de seguridad de alta prioridad. Si un usuario de la aplicación o una cuenta de servicio actualiza sus permisos (por ejemplo, de ROLE_USER a ROLE_ADMIN) de manera inusual o sin autorización, la falta de una alerta de alta severidad inmediata permite que un atacante que ha logrado persistencia actúe con libertad total sobre los recursos del sistema.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que cualquier mutación del campo role u operaciones en el servicio IAM/RBAC genere un log clasificado como EMERGENCY o CRITICAL.
+Verificar que el endpoint o servicio responsable de alterar roles envíe una notificación instantánea e irrevocable al canal de respuesta a incidentes.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /(updateRole|changePermissions|assignAdmin)\b/i (Búsqueda de funciones de mutación de privilegios para auditar sus manejadores de logs).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+async function promoteUserToAdmin(userId: string) {
+  // MAL: Se realiza la elevación de privilegios en base de datos sin generar logs de auditoría ni alertas
+  await db.user.update({ where: { id: userId }, data: { role: 'ADMIN' } });
+}
+Código Seguro (TypeScript):
+TypeScript
+async function promoteUserToAdminSecure(userId: string, requestedBy: string) {
+  await db.user.update({ where: { id: userId }, data: { role: 'ADMIN' } });
+  // BIEN: Registro de auditoría inmediato con metadatos de autoría y severidad alta para análisis en SIEM
+  logger.fatal({
+    event: 'USER_PRIVILEGE_ESCALATION',
+    targetUserId: userId,
+    actor: requestedBy,
+    assignedRole: 'ADMIN',
+    timestamp: new Date().toISOString()
+  }, 'Se ha detectado una modificación crítica de permisos de usuario');
+  // Opcional: Integración directa con Webhook de seguridad
+  await notifySecurityTeam(`Alerta: El usuario ${userId} fue promovido a ADMIN por ${requestedBy}`);
+}
+PA-08-05-1483 (AUDIT-MON-0003) — Omisión de Registro de Eventos de Creación, Modificación o Eliminación de Usuarios
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+La creación de cuentas de usuario "fantasma" o la eliminación silenciosa de perfiles para borrar evidencias son tácticas clásicas de persistencia y evasión de responsabilidades. La ausencia de un registro de auditoría estricto, centralizado e inmutable para las operaciones CRUD en la base de datos de identidades impide reconstruir la secuencia de un ataque.
+2. Puntos Clave de Verificación (Checklist)
+Verificar que la lógica de creación, modificación y desactivación de cuentas registre explícitamente el autor, la fecha, el ID de sesión y la dirección IP de origen de la transacción.
+Asegurar que no existan bypasses lógicos (ej. consultas manuales directas de administradores) que modifiquen usuarios sin pasar por el log de auditoría.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar controladores que realicen escrituras de usuarios (db.users.create, db.users.delete) sin invocar eventos correspondientes de auditoría del sistema.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.delete('/api/admin/users/:id', async (req, res) => {
+  // MAL: Eliminación directa de un registro de usuario sin trazabilidad de quién ejecutó la acción
+  await db.users.delete(req.params.id);
+  res.status(204).send();
+});
+Código Seguro (TypeScript):
+TypeScript
+app.delete('/api/admin/users/:id', async (req, res) => {
+  const targetId = req.params.id;
+  const adminActor = req.user.id; // Identidad del administrador autenticado
+  await db.users.delete(targetId);
+  // BIEN: Log estructurado que documenta la acción administrativa completa para cumplimiento normativo
+  logger.warn({
+    event: 'USER_ACCOUNT_DELETION',
+    actor: adminActor,
+    target: targetId,
+    clientIP: req.ip,
+    requestId: req.headers['x-request-id']
+  }, `Cuenta de usuario eliminada por acción administrativa`);
+  res.status(204).send();
+});
+PA-08-05-1484 (AUDIT-MON-0004) — Ausencia de Monitorización sobre el Acceso a Recursos de Datos Sensibles
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las bases de datos que contienen datos confidenciales (como historias clínicas, información de tarjetas de pago o balances financieros) a menudo sufren fugas de información silenciosas mediante peticiones de lectura repetidas. Si solo se auditan las operaciones de escritura (CUD), las consultas masivas de lectura ilegítimas (ej. descargas completas de tablas mediante APIs expuestas) no dejarán huella en la auditoría operativa.
+2. Puntos Clave de Verificación (Checklist)
+Garantizar que las consultas de lectura a tablas críticas que devuelvan información PII o financiera sensible generen un registro de auditoría de solo lectura (read-audit).
+Validar la activación de registros de consultas detalladas en la capa de la base de datos o mediante intercepciones específicas en el ORM.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Buscar métodos de lectura (findOne, findAll, SELECT) sobre modelos críticos (como PaymentMethod, HealthRecord) que carezcan de llamadas paralelas a sistemas de telemetría de accesos.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.get('/api/records/:id', async (req, res) => {
+  // MAL: Recuperación de un registro médico altamente sensible sin auditar quién tuvo acceso a la lectura
+  const record = await db.healthRecords.findUnique({ where: { id: req.params.id } });
+  res.json(record);
+});
+Código Seguro (TypeScript):
+TypeScript
+app.get('/api/records/:id', async (req, res) => {
+  const record = await db.healthRecords.findUnique({ where: { id: req.params.id } });
+  if (record) {
+    // BIEN: Registrar el acceso de lectura al registro sensible para garantizar el no repudio
+    logger.info({
+      event: 'SENSITIVE_DATA_READ',
+      actor: req.user.id,
+      resource: 'healthRecords',
+      resourceId: req.params.id,
+      classification: 'RESTRICTED_PII',
+      clientIP: req.ip
+    }, `El usuario accedió al registro médico confidencial`);
+  }
+  res.json(record);
+});
+PA-08-05-1485 (AUDIT-MON-0005) — Falta de Correlación de Alertas entre Múltiples Microservicios (Distributed Tracing Trace ID Propagation)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+En sistemas distribuidos, una transacción compleja recorre múltiples componentes independientes antes de completarse. Si cada microservicio genera sus alertas de seguridad sin propagar un identificador de traza único y estandarizado (como el estándar W3C Trace Context traceparent), resulta imposible correlacionar un fallo crítico en la pasarela de pagos con la solicitud original que ingresó por la API de backend, fragmentando las investigaciones forenses.
+2. Puntos Clave de Verificación (Checklist)
+Verificar la integración de soluciones de observabilidad (como OpenTelemetry) en todas las comunicaciones entre servicios.
+Comprobar que los logs de error interservicios propaguen y expongan el trace_id y span_id en las estructuras del logger.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Analizar la configuración del cliente HTTP del backend para confirmar la presencia automática de inyectores de cabeceras de contexto de trazas (opentelemetry/api).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import axios from 'axios';
+async function callInternalService() {
+  // MAL: Se realiza una petición entre microservicios sin adjuntar el contexto de trazabilidad distribuida
+  const response = await axios.get('http://auth-service/validate');
+  return response.data;
+}
+Código Seguro (TypeScript):
+TypeScript
+import axios from 'axios';
+import { propagation, context } from '@opentelemetry/api';
+async function callInternalServiceSecure() {
+  const headers = {};
+  // BIEN: Inyectar de manera activa las cabeceras estándar de OpenTelemetry (traceparent, tracestate)
+  propagation.inject(context.active(), headers);
+  const response = await axios.get('http://auth-service/validate', { headers });
+  return response.data;
+}
+PA-08-05-1486 (AUDIT-MON-0006) — Omisión de Alertas por Modificación de Políticas de Seguridad en Cortafuegos o APIs
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+La deshabilitación silenciosa de cabeceras de seguridad como CORS (ej. permitir * como origen), la desactivación de reglas de WAF, o los cambios en las políticas de seguridad de contenidos (CSP) representan vías de entrada comunes para ataques de inyección y extracción de datos. Si estos cambios de configuración no son alertados con prioridad máxima, la infraestructura del backend puede quedar expuesta sin la supervisión de los ingenieros de seguridad.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que cualquier cambio de configuración en caliente de políticas de red u origen de CORS sea capturado y auditado.
+Validar que las herramientas de orquestación de APIs y políticas de seguridad (ej. Nginx, API Gateways) dirijan los eventos de modificación de configuración directamente al canal del SIEM.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /cors\s*:\s*\{\s*origin\s*:\s*['"]*['"]/i (Detección de configuraciones estáticas CORS hiper-permisivas).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.post('/api/admin/security-config', (req, res) => {
+  // MAL: Se actualizan los dominios CORS permitidos de forma dinámica pero el cambio no queda registrado
+  systemConfig.corsAllowedOrigins = req.body.origins;
+  res.json({ status: 'updated' });
+});
+Código Seguro (TypeScript):
+TypeScript
+app.post('/api/admin/security-config', (req, res) => {
+  const oldOrigins = systemConfig.corsAllowedOrigins;
+  const newOrigins = req.body.origins;
+  systemConfig.corsAllowedOrigins = newOrigins;
+  // BIEN: Registro explícito con nivel FATAL de los cambios en las barreras de red de la API
+  logger.fatal({
+    event: 'CORS_SECURITY_POLICY_CHANGED',
+    actor: req.user.id,
+    oldValue: oldOrigins,
+    newValue: newOrigins,
+    timestamp: new Date().toISOString()
+  }, 'Se han modificado las políticas CORS del sistema. Riesgo de exposición cruzada de recursos.');
+  res.json({ status: 'updated' });
+});
+PA-08-05-1487 (AUDIT-MON-0007) — Ausencia de Métricas de Rendimiento del Logger (Backpressure u Obstrucción de Memoria)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Los sistemas de logging estructurados de alto rendimiento (como Pino o Winston en Node.js) utilizan colas en memoria y flujos asíncronos para evitar bloquear el hilo principal. No obstante, si el destino de almacenamiento remoto responde con lentitud, se puede generar acumulación (backpressure), lo que provoca fugas de memoria por almacenamiento de logs no procesados o, en el peor de los casos, la pérdida masiva de las trazas de auditoría.
+2. Puntos Clave de Verificación (Checklist)
+Monitorear el tamaño de las colas de logs en memoria en sistemas de alta transaccionalidad.
+Validar que la librería de logging de producción gestione de manera adecuada la contrapresión de salida sin forzar la detención por desbordamiento de memoria (OutOfMemory).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Evaluar si las llamadas al transporte del logger detectan fallos de escritura (write() devolviendo false) y manejan de forma activa el evento de drenado (drain).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+// MAL: Escribir logs asíncronos directamente a un socket de red sin validar si la cola interna está colapsada
+function logToSocket(stream: NodeJS.WritableStream, logData: string) {
+  stream.write(logData); // Si write devuelve false por congestión de red, los logs se acumularán en la memoria heap
+}
+Código Seguro (TypeScript):
+TypeScript
+function logToSocketSecure(stream: NodeJS.WritableStream, logData: string) {
+  const ok = stream.write(logData);
+  if (!ok) {
+    // BIEN: Pausar temporalmente el envío o registrar una alerta de contrapresión (backpressure) para mitigar la saturación de memoria
+    console.warn('[Alert Logger] Sobrecarga de buffers detectada en el transporte del sistema de logs');
+    stream.once('drain', () => {
+      console.info('[Alert Logger] Canal de transporte drenado; restaurando el flujo normal de logs');
+    });
+  }
+}
+PA-08-05-1488 (AUDIT-MON-0008) — Falta de Alertas ante la Caída o Desconexión del Agente de Logs (Heartbeat Failure)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Un atacante experimentado que consiga acceso al servidor anfitrión intentará apagar los servicios de telemetría y agentes de reenvío de logs (como Filebeat, Datadog-agent o Fluentd) para poder operar de forma invisible. Si la infraestructura central de monitoreo no cuenta con un temporizador de "latido de vida" (Heartbeat / Dead Man's Switch), el sistema de alerta no notificará la ausencia de actividad de logs de esa instancia, asumiendo erróneamente un estado de normalidad.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que el SIEM o sistema de monitorización centralizado levante alertas críticas si un servidor productivo deja de emitir eventos por más de 5 minutos.
+Utilizar consultas de agregación de métricas que verifiquen el estado activo (active status) de los agentes de logs en cada nodo.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (IaC - Datadog/NewRelic): Comprobar que en los archivos de aprovisionamiento de alarmas exista una regla de ausencia de datos (Host Mute / No Data Alarm).
+4. Plantilla de Mitigación y Corrección
+Configuración Segura (Regla de alerta de Datadog en Terraform):
+Terraform
+# BIEN: Definición de un monitor que alerta inmediatamente si un host deja de reportar telemetría al panel
+resource "datadog_monitor" "host_silence_alert" {
+  name    = "Alarma de Desconexión de Host detectada"
+  type    = "service check"
+  query   = "\"datadog.agent.up\".over(\"env:production\").by(\"host\").last(2).count_by_status()"
+  message = "El agente de telemetría de logs en el servidor {{host.name}} ha dejado de reportar actividad. Posible fallo o sabotaje."
+  monitor_thresholds {
+    critical = 1
+  }
+  no_data_timeframe = 10 # Alerta si no hay datos en 10 minutos
+  notify_no_data    = true
+}
+PA-08-05-1489 (AUDIT-MON-0009) — Almacenamiento de Logs sin Políticas de Archivado Frío/Caliente (Tiered Storage Misconfiguration)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Mantener logs detallados en almacenamiento de alto rendimiento y acceso inmediato ("Hot Storage") de forma permanente resulta extremadamente costoso y carece de sentido operativo una vez transcurrido el periodo inicial de análisis (típicamente 15 a 30 días). Por otro lado, eliminar los logs de forma prematura para reducir costos vulnera los requisitos regulatorios de cumplimiento. Se requiere un ciclo de vida que traslade automáticamente los logs históricos a almacenamiento de bajo costo ("Cold Storage" como AWS S3 Glacier) con acceso controlado.
+2. Puntos Clave de Verificación (Checklist)
+Validar que la retención en almacenamiento en caliente (Hot Storage) esté acotada al periodo operativo crítico.
+Confirmar la transición automatizada a bóvedas de archivo comprimidas para retención a largo plazo.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (Terraform - AWS S3 Lifecycle): Buscar recursos S3 que carezcan de bloques de reglas transition o noncurrent_version_transition para el archivado.
+4. Plantilla de Mitigación y Corrección
+Configuración Insegura (Terraform):
+Terraform
+# MAL: Los logs de auditoría se quedan en la clase de almacenamiento estándar de costo elevado indefinidamente
+resource "aws_s3_bucket" "insecure_log_bucket" {
+  bucket = "audit-logs-unmanaged"
+}
+Configuración Segura (Terraform + Ciclo de vida estricto):
+Terraform
+resource "aws_s3_bucket" "secure_log_bucket" {
+  bucket = "audit-logs-compliant-2026"
+}
+# BIEN: Definición de transiciones de almacenamiento para optimizar costos de forma segura y cumplir con la regulación
+resource "aws_s3_bucket_lifecycle_configuration" "log_lifecycle" {
+  bucket = aws_s3_bucket.secure_log_bucket.id
+  rule {
+    id     = "archive-old-logs"
+    status = "Enabled"
+    transition {
+      days          = 30
+      storage_class = "STANDARD_IA" # Acceso infrecuente después de 30 días
+    }
+    transition {
+      days          = 90
+      storage_class = "GLACIER" # Archivo frío a largo plazo después de 90 días
+    }
+    noncurrent_version_expiration {
+      noncurrent_days = 365 # Eliminación de versiones antiguas tras 1 año
+    }
+  }
+}
+PA-08-05-1490 (AUDIT-MON-0010) — Ausencia de Registro de Sesiones Administrativas Exitosas (Auditoría de Root/Admin Access)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Aunque registrar los fallos de acceso es fundamental para detectar ataques, auditar las sesiones administrativas que han sido exitosas es un requisito de cumplimiento regulatorio indispensable. Si un administrador inicia sesión de manera legítima utilizando credenciales comprometidas y el sistema no genera una traza de auditoría de este acceso administrativo, se pierde toda la trazabilidad sobre sus acciones y consultas subsiguientes.
+2. Puntos Clave de Verificación (Checklist)
+Confirmar que todo inicio de sesión con privilegios especiales (ej. superusuarios, cuentas del sistema, administradores globales) genere una traza de auditoría con prioridad alta.
+Registrar información sobre el origen geográfico estimado (vía geolocalización de IP) y el método de MFA utilizado durante el proceso de autenticación.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar la lógica de resolución de login exitoso y confirmar que exista un log dedicado a clasificar accesos de roles jerárquicos altos (isAdmin: true / role: 'ADMIN').
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+function onLoginSuccess(user: User) {
+  // MAL: Se registra el inicio de sesión ordinario, omitiendo alertas especiales si la cuenta es de nivel administrador
+  logger.info({ userId: user.id }, 'Usuario ha iniciado sesión con éxito');
+}
+Código Seguro (TypeScript):
+TypeScript
+function onLoginSuccessSecure(user: User, req: Request) {
+  const isPrivileged = user.role === 'ADMIN' || user.role === 'SUPERUSER';
+  if (isPrivileged) {
+    // BIEN: Alertas dedicadas para el acceso a cuentas de alto nivel
+    logger.fatal({
+      event: 'PRIVILEGED_ACCESS_GRANTED',
+      actor: user.id,
+      userRole: user.role,
+      clientIP: req.ip,
+      userAgent: req.headers['user-agent'],
+      mfaVerified: user.mfaEnabled,
+      timestamp: new Date().toISOString()
+    }, 'ADVERTENCIA: Se ha concedido acceso administrativo del sistema');
+  } else {
+    logger.info({ userId: user.id, event: 'USER_ACCESS_GRANTED' }, 'Usuario común ha iniciado sesión');
+  }
+}
+PA-08-05-1491 (AUDIT-MON-0011) — Falta de Control sobre Modificaciones de las Reglas de Alertas en el SIEM
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Un vector de ataque avanzado para cometer fraude sistemático sin levantar sospechas es alterar directamente los umbrales de alerta dentro de la plataforma SIEM (por ejemplo, subir el umbral de fallos permitidos de 10 a 10,000). Sin un registro de auditoría estricto sobre las modificaciones de las reglas de alerta, un atacante interno o externo puede apagar selectivamente las alarmas críticas antes de llevar a cabo acciones maliciosas.
+2. Puntos Clave de Verificación (Checklist)
+Controlar los cambios en el código de infraestructura de monitoreo (IaC) mediante revisión obligatoria por pares (Peer Review o aprobación mutua).
+Asegurar que el acceso de API a las plataformas SIEM (como Datadog, Splunk o Elasticsearch) cuente con claves de solo lectura por defecto, y que cualquier cambio de configuración a través de su consola administrativa genere logs auditables independientes.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (GitHub/CI): Comprobar políticas de rama protegida en repositorios de infraestructura de alertas que exijan la revisión de al menos un ingeniero ajeno al autor antes de aplicar cambios.
+4. Plantilla de Mitigación y Corrección
+Configuración Segura (GitHub Action Workflow - Control de calidad de alertas):
+YAML
+# BIEN: Pipeline de integración continua que verifica la presencia de aprobaciones y valida la estructura de alertas
+name: Guardrail de Políticas de Alertas de Seguridad
+on:
+  pull_request:
+    paths:
+      - 'infrastructure/alerts/**'
+jobs:
+  validate-alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+      - name: Lint Rules and Check Thresholds
+        run: |
+          # Script que valida que ningún umbral de seguridad sea incrementado de forma insegura
+          node scripts/validate-security-thresholds.js
+PA-08-05-1492 (AUDIT-MON-0012) — Omisión de Trazabilidad en Operaciones de Exportación Masiva de Datos
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+La extracción de datos masivos (descargas de listados completos de clientes, nóminas de salarios o registros de ventas) es un indicador común de fugas de datos internas (Data Exfiltration). Si la aplicación no genera un registro específico de auditoría con la cantidad total de filas descargadas y los criterios de consulta utilizados, se imposibilita la detección oportuna de robos de propiedad intelectual.
+2. Puntos Clave de Verificación (Checklist)
+Auditar y validar que los controladores de descargas de reportes (CSV, PDF, Excel) registren la cantidad exacta de filas procesadas y exportadas.
+Disparar alertas de seguridad si un usuario solicita una exportación que supere los umbrales de seguridad preestablecidos (ej. más de 1,000 registros de clientes).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar métodos que emitan cabeceras de descarga Content-Disposition: attachment sin invocar registros de auditoría específicos que incluyan el conteo de elementos.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.get('/api/admin/export-clients', async (req, res) => {
+  const clients = await db.clients.findMany();
+  // MAL: Se descarga el total de clientes de la plataforma sin dejar rastro de la escala de la operación
+  res.attachment('clients.csv').send(generateCSV(clients));
+});
+Código Seguro (TypeScript):
+TypeScript
+app.get('/api/admin/export-clients', async (req, res) => {
+  const clients = await db.clients.findMany();
+  const recordCount = clients.length;
+  // BIEN: Registro detallado del evento de descarga masiva con indicadores de volumen
+  logger.fatal({
+    event: 'DATA_EXFILTRATION_AUDIT',
+    actor: req.user.id,
+    recordCount: recordCount,
+    exportType: 'CSV',
+    clientIP: req.ip,
+    action: 'EXPORT_CLIENTS_LIST'
+  }, `Operación de exportación masiva ejecutada: ${recordCount} registros descargados`);
+  if (recordCount > 1000) {
+    // Disparar una alerta inmediata si se supera el umbral de registros permitidos para descarga regular
+    await triggerSecurityIncident('ALERTA: Exportación masiva de clientes de alto volumen detectada', {
+      actor: req.user.id,
+      records: recordCount
+    });
+  }
+  res.attachment('clients.csv').send(generateCSV(clients));
+});
+PA-08-05-1493 (AUDIT-MON-0013) — Falta de Detección de Anomalías de Tráfico de Logs (Anomalous Log Volume Spikes/Drops)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Un descenso drástico a cero en el volumen de logs puede ser síntoma de una desconexión o falla crítica del logger. Por el contrario, un aumento exponencial puede indicar un ataque de denegación de servicio (DoS) o bucles infinitos en ejecución. La falta de detección automática de anomalías en la frecuencia de volumen de logs deja al equipo de operaciones sin herramientas para identificar estas fallas del sistema a tiempo.
+2. Puntos Clave de Verificación (Checklist)
+Configurar alarmas inteligentes en el SIEM que analicen el comportamiento histórico del flujo de logs mediante líneas base adaptativas o desviaciones estándar.
+Generar alertas inmediatas ante variaciones abruptas de volumen que superen el comportamiento esperado de la plataforma.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (IaC): Verificar la existencia de políticas de detección de anomalías (Anomaly Detection Monitors) en la infraestructura de observabilidad.
+4. Plantilla de Mitigación y Corrección
+Configuración Segura (Terraform - Monitor de anomalías de Datadog):
+Terraform
+# BIEN: Monitoreo inteligente que alerta desviaciones severas en el volumen diario habitual de logs
+resource "datadog_monitor" "log_anomaly_detector" {
+  name    = "Alerta de Desviación Anómala en Volumen de Logs"
+  type    = "query alert"
+  query   = "avg(last_4h):anomalies(sum:aws.logs.incoming_bytes{*}_log_group.as_count(), 'basic', 3, direction='both', alert_window='last_15m') >= 1"
+  message = "El volumen de logs emitidos ha sufrido una desviación severa de más de 3 desviaciones estándar respecto a su patrón histórico habitual."
+  monitor_thresholds {
+    critical = 1.0
+  }
+}
+PA-08-05-1494 (AUDIT-MON-0014) — Ausencia de Registro sobre la Desactivación de Controles de Seguridad (MFA Bypass / Safe Mode)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+La desactivación voluntaria de características críticas de protección (como la autenticación de doble factor para un usuario, el paso de validación de firmas criptográficas o la activación del modo de emergencia temporal sin restricciones) debilita la seguridad de la plataforma. La ausencia de un log inmutable de estas acciones de excepción impide detectar ataques de elevación de privilegios o fallos internos graves.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que la función que gestiona el bypass de autenticación registre la transacción con el nivel de severidad máximo disponible (EMERGENCY o FATAL).
+Forzar la validación mutua y de auditoría estricta antes de autorizar cualquier modificación en el estado de MFA de los usuarios del sistema.
+3. Patrón de Validación Automatizable (AST / Regex)
+Regex Fallback: /disableMfa|bypassSecurityChecks|setSafeMode\b/i (Detección de patrones críticos asociados con deshabilitar mecanismos de protección de la aplicación).
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+async function disableUserMFA(userId: string) {
+  // MAL: Se desactiva el segundo factor de autenticación para un usuario sin registrar logs de auditoría seguros
+  await db.users.update({ where: { id: userId }, data: { mfaEnabled: false } });
+}
+Código Seguro (TypeScript):
+TypeScript
+async function disableUserMFASecure(userId: string, authorizedByAdmin: string) {
+  await db.users.update({ where: { id: userId }, data: { mfaEnabled: false } });
+  // BIEN: Registro inmutable con criticidad extrema para control forense exhaustivo
+  logger.fatal({
+    event: 'SECURITY_CONTROL_DISABLED',
+    controlType: 'MFA_BYPASS',
+    targetUser: userId,
+    actor: authorizedByAdmin,
+    timestamp: new Date().toISOString()
+  }, `ALERTA CRÍTICA: Se desactivó el segundo factor de autenticación (MFA) para el usuario: ${userId}`);
+}
+PA-08-05-1495 (AUDIT-MON-0015) — Almacenamiento de Logs de Auditoría en la Misma Base de Datos de Producción (Falta de Segregación)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Guardar las tablas de registros de auditoría en la misma base de datos relacional que utiliza la aplicación de producción presenta un grave problema de seguridad. Si un atacante consigue privilegios de escritura en la base de datos (por ejemplo, mediante una inyección de SQL exitosa), podrá borrar o modificar los registros de auditoría directamente en la tabla para ocultar su actividad, comprometiendo la integridad del sistema forense.
+2. Puntos Clave de Verificación (Checklist)
+Validar la segregación de redes y base de datos: las tablas e información de auditoría se deben transmitir y guardar en un almacenamiento independiente de la base de datos principal de la aplicación.
+Utilizar bases de datos de solo adición (Write-Once Read-Many - WORM) para la retención de registros críticos de auditoría.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Comprobar si los modelos u ORM de la aplicación mapean tablas llamadas AuditLogs o SystemLogs dentro de la conexión compartida de producción.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+import { db } from './productionDatabase';
+async function logAuditEvent(event: string) {
+  // MAL: El log de auditoría se almacena en la misma base de datos operativa propensa a inyecciones SQL
+  await db.productionAuditLogs.create({ data: { event, time: new Date() } });
+}
+Código Seguro (TypeScript):
+TypeScript
+import { auditDb } from './segregatedAuditDatabase';
+async function logAuditEventSecure(event: string, metadata: object) {
+  // BIEN: Los logs se dirigen a una base de datos con políticas de seguridad aisladas y credenciales restringidas
+  await auditDb.auditLogs.create({ 
+    data: { 
+      event, 
+      metadata: JSON.stringify(metadata), 
+      time: new Date() 
+    } 
+  });
+}
+PA-08-05-1496 (AUDIT-MON-0016) — Falta de Alertas por Intentos de Inyección de Código (XSS/SQLi) Bloqueados
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las herramientas de validación de entradas o los firewalls de aplicación web (WAF) bloquean activamente payloads maliciosos como <script> o ' OR '1'='1. Sin embargo, si estos intentos bloqueados se silencian de forma pasiva sin generar alertas de telemetría de seguridad, se pierde visibilidad sobre las fases de reconocimiento que realizan los atacantes, impidiendo bloquear proactivamente la IP de origen a nivel de red antes de que descubran un vector vulnerable.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que el middleware de saneamiento de inputs genere un log de advertencia con etiquetas de seguridad cuando intercepte un payload sospechoso.
+Transmitir la geolocalización, dirección IP del remitente y cabeceras del navegador a los logs de incidentes del SIEM.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar bloques de validación de vulnerabilidades que descarten peticiones peligrosas (400 Bad Request) de forma silenciosa y sin registrar el payload de ataque neutralizado.
+4. Plantilla de Mitigación y Corrección
+Código Inseguro (TypeScript):
+TypeScript
+app.use((req, res, next) => {
+  if (detectInjectionPayload(req.body)) {
+    // MAL: Se rechaza de forma silenciosa la petición sospechosa sin registrar la telemetría del ataque
+    return res.status(400).send('Invalid input data');
+  }
+  next();
+});
+Código Seguro (TypeScript):
+TypeScript
+app.use((req, res, next) => {
+  if (detectInjectionPayload(req.body)) {
+    // BIEN: Registrar el intento de ataque interceptado con datos de geolocalización e IP para bloquear la dirección en el WAF
+    logger.warn({
+      event: 'INJECTION_ATTEMPT_BLOCKED',
+      clientIP: req.ip,
+      payloadSample: JSON.stringify(req.body).substring(0, 200),
+      userAgent: req.headers['user-agent'],
+      severity: 'HIGH'
+    }, 'Intento de inyección de código neutralizado por el middleware de validación');
+    return res.status(400).json({ error: 'La solicitud contiene caracteres no permitidos' });
+  }
+  next();
+});
+PA-08-05-1497 (AUDIT-MON-0017) — Ausencia de Pruebas Periódicas de Restauración de Copias de Seguridad de Logs (Log Backup Integrity)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Contar con respaldos regulares de los archivos de logs históricos no garantiza la recuperabilidad de las trazas de auditoría. Si los archivos de respaldo se corrompen debido a fallos de encriptación, problemas en el script de empaquetado o configuraciones de compresión erróneas, estas fallas solo se descubrirán cuando los ingenieros forenses intenten restaurar las evidencias durante un incidente de seguridad crítico, resultando en la pérdida total de visibilidad retrospectiva.
+2. Puntos Clave de Verificación (Checklist)
+Verificar la ejecución periódica y automatizada de pruebas de consistencia y restauración de copias de seguridad de logs.
+Comprobar que los archivos de auditoría históricos restaurados sean verificados con firmas criptográficas (SHA256/HMAC) de control para certificar que el contenido no ha sufrido alteraciones.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (CI/CD): Validar en los pipelines de infraestructura de respaldos la existencia de un flujo regular que verifique la integridad y consistencia del descifrado de las copias de seguridad generadas.
+4. Plantilla de Mitigación y Corrección
+Configuración Segura (Script de verificación de consistencia en Bash):
+Bash
+#!/bin/bash
+# BIEN: Script automatizado periódico que comprueba la integridad física y lógica de los respaldos de logs
+BACKUP_FILE="/backups/logs/logs-daily.tar.gz"
+CHECKSUM_FILE="/backups/logs/logs-daily.sha256"
+# Verificar firma criptográfica del archivo de respaldo
+sha256sum -c "$CHECKSUM_FILE"
+if [ $? -eq 0 ]; then
+  echo "[INTEGRIDAD OK] Respaldo libre de alteraciones físicas"
+  # Simulación de extracción para confirmar que el archivo no está corrupto
+  tar -tzf "$BACKUP_FILE" > /dev/null
+  if [ $? -eq 0 ]; then
+    echo "[RESTAURACIÓN EXITO] Archivo descomprimido y recuperable de forma íntegra"
+  else
+    echo "[FATAL] Archivo de respaldo de logs corrupto" | mail -s "Alerta de Respaldos de Logs" security-ops@internal.net
+  fi
+else
+  echo "[FATAL] Firma del respaldo de logs no coincide. Posible alteración maliciosa o corrupción." | mail -s "Alerta de Seguridad de Auditoría" security-ops@internal.net
+fi
+PA-08-05-1498 (AUDIT-MON-0018) — Falta de Alertas de Consumo Anómalo de Recursos de Cuentas de Servicio (Service Account Abuse)
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Las cuentas de servicio (tokens de máquina a máquina - M2M) operan de manera automatizada realizando acciones predecibles y repetitivas. Si un atacante extrae una clave de API de una cuenta de servicio, la utilizará para realizar peticiones inusuales, como descargar información fuera de horas laborables habituales o acceder a endpoints que no corresponden a su lógica operativa regular. La ausencia de un monitoreo basado en el comportamiento estándar de los tokens M2M facilita el abuso de permisos silencioso.
+2. Puntos Clave de Verificación (Checklist)
+Controlar y delimitar los alcances (scopes) de las cuentas de servicio aplicando el principio de mínimo privilegio.
+Implementar alertas automáticas en el SIEM ante peticiones atípicas de cuentas de servicio basadas en variables geográficas o temporales.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Validar la existencia de alertas basadas en consultas que busquen transacciones de cuentas de máquina (sub: "service-account-*" / isMachineToken: true) fuera de sus rangos normales de frecuencia.
+4. Plantilla de Mitigación y Corrección
+Configuración Segura (Consulta de correlación en SIEM - Elasticsearch):
+JSON
+// BIEN: Regla que detecta llamadas atípicas originadas por cuentas de servicios en ubicaciones IP inusuales
+{
+  "query": {
+    "bool": {
+      "must": [
+        { "term": { "user.type": "service_account" } }
+      ],
+      "must_not": [
+        { "term": { "network.ip_subnet": "10.0.0.0/8" } } // El tráfico legítimo de la cuenta debe ser solo interno
+      ]
+    }
+  },
+  "alert": {
+    "title": "Alerta: Uso de cuenta de servicio fuera del segmento de red seguro de la nube",
+    "severity": "CRITICAL"
+  }
+}
+PA-08-05-1499 (AUDIT-MON-0019) — Omisión de Firma Digital en Exportaciones de Logs para Procesos Judiciales (Chain of Custody Failure)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+Cuando un incidente de seguridad se judicializa, los registros de logs sirven como prueba en los tribunales. Si los logs son exportados en formato de texto plano sin una firma digital o sellado de tiempo criptográfico que garantice la cadena de custodia (Chain of Custody), la defensa legal de un atacante podrá argumentar que las pruebas fueron modificadas por los mismos administradores del sistema con posterioridad al incidente, invalidando su admisibilidad en el proceso judicial.
+2. Puntos Clave de Verificación (Checklist)
+Asegurar que el software o script de extracción de evidencias de logs calcule y certifique de manera criptográfica la suma de control de la exportación utilizando claves asimétricas de seguridad.
+Guardar la firma digital resultante junto con los metadatos de autoría de la exportación en una bitácora protegida.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Comprobar la presencia de rutinas de firma asimétrica (crypto.sign) en los sistemas y scripts administrativos de exportación de telemetría forense.
+4. Plantilla de Mitigación y Corrección
+Código Seguro (TypeScript - Firma asimétrica de evidencias):
+TypeScript
+import crypto from 'crypto';
+import fs from 'fs';
+function exportAuditEvidenceSecure(logFilePath: string, privateKeyPem: string): { evidencePath: string, signaturePath: string } {
+  const logData = fs.readFileSync(logFilePath);
+  // BIEN: Generación de firma digital criptográfica utilizando RSA-SHA256 para validación de la cadena de custodia judicial
+  const signer = crypto.createSign('SHA256');
+  signer.update(logData);
+  const signature = signer.sign(privateKeyPem, 'base64');
+  const signaturePath = `${logFilePath}.sig`;
+  fs.writeFileSync(signaturePath, signature);
+  return {
+    evidencePath: logFilePath,
+    signaturePath
+  };
+}
+PA-08-05-1500 (AUDIT-MON-0020) — Falta de Registro de Eventos de Rotación o Revocación de Certificados SSL/TLS y Claves Criptográficas
+Severidad: ALTO
+Dominio Relacionado: Dominio 8: Auditoría, Registro (Logging) y Gestión de Excepciones Operacionales
+1. Contexto y Detalle Técnico
+La expiración o revocación no controlada de certificados SSL/TLS o de las claves criptográficas del sistema de cifrado de la aplicación puede causar caídas masivas del servicio o, en el peor de los casos, dejar la comunicación vulnerable a la interceptación de datos. La ausencia de logs de auditoría automatizados y de alertas que notifiquen con antelación el estado de ciclo de vida de los certificados impide la prevención oportuna de incidentes de indisponibilidad.
+2. Puntos Clave de Verificación (Checklist)
+Comprobar que el servicio de orquestación de claves (Key Vault, KMS) registre de manera inmutable los eventos de rotación, expiración y revocación de secretos criptográficos.
+Disparar alertas automáticas con suficiente antelación (ej. 30 días antes del vencimiento del certificado) para garantizar la continuidad operativa de los servicios de red.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección (IaC): Verificar en la configuración de la nube (AWS KMS / Azure KeyVault) la habilitación del registro de auditoría de eventos de vencimiento o desactivación de claves criptográficas.
+4. Plantilla de Mitigación y Corrección
+Configuración Segura (Terraform - Alerta de expiración de certificado en AWS):
+Terraform
+# BIEN: Alerta métrica que monitoriza el tiempo restante de validez del certificado y notifica al equipo antes de su vencimiento
+resource "aws_cloudwatch_metric_alarm" "cert_expiry_alarm" {
+  alarm_name          = "Alerta-Expiracion-Certificado-SSL"
+  comparison_operator = "LessThanOrEqualToThreshold"
+  evaluation_periods  = 1
+  metric_name         = "DaysToExpiry"
+  namespace           = "AWS/CertificateManager"
+  period              = 86400 # 24 horas (evaluación diaria)
+  statistic           = "Minimum"
+  threshold           = 30 # Disparar alerta 30 días antes de que expire el certificado
+  alarm_actions       = ["arn:aws:sns:us-east-1:123456789012:security-alerts"]
+  dimensions = {
+    CertificateArn = "arn:aws:acm:us-east-1:123456789012:certificate/abc123xyz"
+  }
+}

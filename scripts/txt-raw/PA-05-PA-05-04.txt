@@ -1,0 +1,929 @@
+﻿DOMINIO 5: ARQUITECTURA DE RED, COMUNICACIONES Y SERVICIOS DISTRIBUIDOS
+Subdominio 5.4: Seguridad en Arquitecturas Orientadas a Eventos, Mensajería (Message Brokers), WebSockets y Protocolos IoT (Puntos 861 a 880)
+Contexto y Detalle Técnico General del Subdominio Este subdominio aborda la seguridad en la capa de transporte distribuida y asíncrona. En sistemas modernos, la comunicación ya no se limita a peticiones síncronas HTTP/REST. El uso masivo de WebSockets, agentes de mensajería (como Apache Kafka o RabbitMQ) y protocolos ligeros para internet de las cosas (como MQTT o CoAP) introduce nuevos vectores de ataque. La falta de validación de orígenes en conexiones dúplex (CSWSH), la ausencia de cifrado de payloads sensibles en colas compartidas, la inyección de comandos en metadatos de eventos, la vulnerabilidad de SSRF a través de webhooks dinámicos y la ausencia de políticas estrictas de encolado de mensajes de error (Dead Letter Queues) son fallas críticas que se mitigan en esta sección mediante implementaciones y configuraciones robustas de nivel de producción.
+PA-05-04-861: Secuestro de Conexión WebSocket (Cross-Site WebSocket Hijacking - CSWSH)
+Severidad: Alta
+Mapeo CWE: CWE-1385 (Missing Origin Validation in WebSockets)
+Métricas Operacionales: Mitigar el establecimiento de túneles dúplex no autorizados validando de forma estricta la cabecera Origin contra una lista blanca inmutable antes de promover (upgrade) la conexión HTTP a WebSocket.
+Código Vulnerable (JavaScript/Node.js ws)
+JavaScript
+// MAL: El servidor acepta conexiones WebSocket de cualquier origen.
+// Un sitio malicioso puede abrir un socket en nombre del usuario víctima aprovechando la sesión activa.
+const WebSocket = require('ws');
+const http = require('http');
+const server = http.createServer();
+const wss = new WebSocket.Server({ noServer: true });
+server.on('upgrade', (request, socket, head) => {
+  // Se promueve la conexión directamente sin validar el origen de la consulta (Origin)
+  wss.handleUpgrade(request, socket, head, (ws) => {
+    wss.emit('connection', ws, request);
+  });
+});
+Código Optimizado (JavaScript/Node.js ws)
+JavaScript
+// BIEN: Interceptar la petición de actualización (upgrade) y contrastar la cabecera Origin
+// contra un conjunto explícito y restringido de dominios corporativos autorizados.
+const WebSocket = require('ws');
+const http = require('http');
+const server = http.createServer();
+const wss = new WebSocket.Server({ noServer: true });
+const ALLOWED_ORIGINS = new Set(['https://internal.mycorp.com', 'https://app.mycorp.com']);
+server.on('upgrade', (request, socket, head) => {
+  const origin = request.headers['origin'];
+  // Validar estrictamente el origen antes de realizar el handshake de WebSocket
+  if (!origin || !ALLOWED_ORIGINS.has(origin)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(request, socket, head, (ws) => {
+    wss.emit('connection', ws, request);
+  });
+});
+PA-05-04-862: Exposición de Endpoints de Apache Kafka sin Cifrado ni Autenticación (SASL/PLAIN sobre texto plano)
+Severidad: Crítica
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: Garantizar que todas las conexiones al clúster de Kafka exijan cifrado TLS y autenticación robusta por SASL/SCRAM-SHA-512.
+Código Vulnerable (Go)
+Go
+// MAL: Configurar un productor de Kafka utilizando el protocolo de texto plano (PLAINTEXT)
+// sin credenciales de acceso ni negociación TLS, exponiendo eventos corporativos a la red.
+package main
+import (
+"github.com/segmentio/kafka-go"
+)
+func getVulnerableWriter() *kafka.Writer {
+return &kafka.Writer{
+Addr:     kafka.TCP("kafka-broker.local:9092"),
+Topic:    "financial-transactions",
+Balancer: &kafka.LeastBytes{},
+// Sin TLS ni SASL configurado
+}
+}
+Código Optimizado (Go)
+Go
+// BIEN: Configurar el cliente de Kafka para requerir obligatoriamente transporte cifrado (TLS)
+// y autenticación SASL utilizando mecanismos de hash seguros como SCRAM-SHA-512.
+package main
+import (
+"crypto/tls"
+"crypto/x509"
+"io/ioutil"
+"log"
+"github.com/segmentio/kafka-go"
+"github.com/segmentio/kafka-go/sasl/scram"
+)
+func getSecureWriter() *kafka.Writer {
+// Configurar mecanismo SASL SCRAM-SHA-512
+mechanism, err := scram.Mechanism(scram.SHA512, "secure-app-user", "SuperSecurePassword123!")
+if err != nil {
+log.Fatalf("Error al inicializar SASL: %v", err)
+}
+// Cargar certificado de la CA corporativa para validar el broker de Kafka
+caCert, err := ioutil.ReadFile("/etc/ssl/certs/kafka-ca.pem")
+if err != nil {
+log.Fatalf("Error al cargar CA: %v", err)
+}
+caCertPool := x509.NewCertPool()
+caCertPool.AppendCertsFromPEM(caCert)
+tlsConfig := &tls.Config{
+RootCAs:            caCertPool,
+MinVersion:         tls.VersionTLS13, // Exigir TLS 1.3
+InsecureSkipVerify: false,
+}
+transport := &kafka.Transport{
+SASL: mechanism,
+TLS:  tlsConfig,
+}
+return &kafka.Writer{
+Addr:      kafka.TCP("kafka-broker.secure.local:9093"), // Puerto TLS estándar de Kafka
+Topic:     "financial-transactions",
+Balancer:  &kafka.LeastBytes{},
+Transport: transport,
+}
+}
+PA-05-04-863: Inyección de Mensajes en Colas AMQP (RabbitMQ Message Injection)
+Severidad: Alta
+Mapeo CWE: CWE-20 (Improper Input Validation)
+Métricas Operacionales: Sanitizar y validar de forma estricta los payloads JSON antes de su publicación en el Exchange para impedir que metadatos maliciosos de origen alteren la lógica de los consumidores de la cola.
+Código Vulnerable (Python)
+Python
+# MAL: Tomar un payload directamente desde una petición web y enviarlo a una cola AMQP
+# sin validar su estructura, permitiendo la inyección de parámetros de control.
+from flask import Flask, request
+import pika
+import json
+app = Flask(__name__)
+@app.route('/publish', methods=['POST'])
+def publish_message():
+    raw_data = request.data # Entrada cruda del cliente
+    connection = pika.BlockingConnection(pika.ConnectionParameters('localhost'))
+    channel = connection.channel()
+    # Publicación directa sin estructurar ni sanitizar
+    channel.basic_publish(exchange='', routing_key='task_queue', body=raw_data)
+    connection.close()
+    return "Event published"
+Código Optimizado (Python)
+Python
+# BIEN: Deserializar el payload, validarlo rigurosamente contra un esquema estructurado (dataclass/Pydantic)
+# y reconstruir un objeto sanitizado antes de su serialización y publicación final en la cola.
+from flask import Flask, request, jsonify
+from pydantic import BaseModel, Field, ValidationError
+import pika
+import json
+app = Flask(__name__)
+class EventModel(BaseModel):
+    transaction_id: str = Field(..., pattern="^[a-fA-F0-9]{32}$")
+    amount: float = Field(..., gt=0.0)
+    currency: str = Field(..., min_length=3, max_length=3)
+@app.route('/publish', methods=['POST'])
+def publish_message_secure():
+    try:
+        # Validar rigurosamente la entrada usando un esquema estricto
+        validated_event = EventModel(**request.json)
+    except ValidationError as e:
+        return jsonify({"error": "Invalid payload format", "details": e.errors()}), 400
+    connection = pika.BlockingConnection(pika.ConnectionParameters(
+        host='rabbitmq.secure.local',
+        credentials=pika.PlainCredentials('app_publisher', 'SecurePassword987!')
+    ))
+    channel = connection.channel()
+    # Publicar únicamente la representación controlada y limpia del modelo de datos
+    channel.basic_publish(
+        exchange='events_exchange',
+        routing_key='transactions.new',
+        body=validated_event.model_dump_json(),
+        properties=pika.BasicProperties(
+            delivery_mode=2, # Persistente
+            content_type='application/json'
+        )
+    )
+    connection.close()
+    return jsonify({"status": "success", "msg": "Event securely enqueued"})
+PA-05-04-864: Declaración de Recursos de Mensajería sin Privilegios Restringidos en RabbitMQ
+Severidad: Media
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Forzar el principio de menor privilegio en los accesos de RabbitMQ, impidiendo que cuentas de usuario de lectura de eventos puedan declarar o modificar estructuras de colas y exchanges dinámicamente.
+Código Vulnerable (Java)
+Java
+// MAL: El consumidor de mensajes declara dinámicamente exchanges y colas arbitrarias.
+// Si el consumidor es comprometido, puede reconfigurar el broker y desviar flujos de datos.
+import org.springframework.amqp.core.AmqpAdmin;
+import org.springframework.amqp.core.Queue;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+@Service
+public class InsecureQueueDeclarer {
+    @Autowired
+    private AmqpAdmin amqpAdmin;
+    public void listenAndDeclare(String untrustedQueueName) {
+        // Un atacante que controle el parámetro puede crear recursos ad-hoc en el broker
+        Queue queue = new Queue(untrustedQueueName, true);
+        amqpAdmin.declareQueue(queue);
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Separar las responsabilidades de administración (aprovisionamiento por IaC/Terraform)
+// del código del consumidor. Los microservicios solo deben consumir de recursos estáticos preexistentes.
+import org.springframework.amqp.rabbit.annotation.RabbitListener;
+import org.springframework.stereotype.Service;
+@Service
+public class SecureQueueConsumer {
+    // El consumidor no declara nada; asume que el recurso existe y su cuenta
+    // solo posee permisos de lectura (Read-Only) en el broker configurado.
+    @RabbitListener(queues = "transactions.finalized.queue")
+    public void processOrder(String messagePayload) {
+        // Lógica de procesamiento segura
+        System.out.println("Processing secure event payload: " + messagePayload);
+    }
+}
+PA-05-04-865: SSRF en Sistemas de Webhooks Salientes (Falta de Validación de IP de Destino)
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Mitigar el acceso a recursos de red internos (metadatos de AWS, servicios locales en localhost) prohibiendo de manera tajante el envío de webhooks hacia rangos de IPs privadas, reservadas o bucles de retorno (loopback).
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: Enviar peticiones HTTP POST (Webhooks) directamente a la URL que defina el usuario
+// sin validar la resolución IP del destino. Permite atacar la red interna corporativa.
+import axios from 'axios';
+async function sendWebhook(userSuppliedUrl: string, payload: any) {
+    // Si userSuppliedUrl es "http://169.254.169.254/latest/meta-data/" (SSRF AWS)
+    await axios.post(userSuppliedUrl, payload);
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Resolver DNS de la URL destino y contrastar que la dirección IP resultante
+// no pertenezca a bloques RFC 1918 (privadas), direcciones loopback o locales antes de realizar el request.
+import axios from 'axios';
+import * as dns from 'dns/promises';
+import { URL } from 'url';
+import ipRangeCheck from 'ip-range-check';
+// Bloques de red no permitidos para webhooks salientes públicos
+const FORBIDDEN_RANGES = [
+    '127.0.0.0/8', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16',
+    '0.0.0.0/8', '169.254.0.0/16', '::1/128', 'fc00::/7'
+];
+async function sendWebhookSecure(userSuppliedUrl: string, payload: any) {
+    const parsedUrl = new URL(userSuppliedUrl);
+    const hostname = parsedUrl.hostname;
+    // 1. Resolver DNS del host de destino
+    const lookupResult = await dns.lookup(hostname);
+    const targetIp = lookupResult.address;
+    // 2. Comprobar si la IP resuelta pertenece a un rango restringido o privado
+    if (ipRangeCheck(targetIp, FORBIDDEN_RANGES)) {
+        throw new Error("Security Violation: Webhook target points to a restricted IP address range");
+    }
+    // 3. Ejecutar la solicitud HTTP asegurando un tiempo de espera (timeout) bajo
+    await axios.post(userSuppliedUrl, payload, {
+        timeout: 3000,
+        maxRedirects: 0 // Prevenir bypasses mediante redirecciones HTTP maliciosas
+    });
+}
+PA-05-04-866: Exposición de Brókers MQTT sin Autenticación y con Tópicos Comodín Abiertos (#)
+Severidad: Crítica
+Mapeo CWE: CWE-284 (Improper Access Control)
+Métricas Operacionales: Prohibir el acceso anónimo en servidores de mensajería IoT (MQTT) e inhabilitar las suscripciones generalistas que involucren comodines de nivel múltiple (#) para evitar la exfiltración masiva de datos telemétricos.
+Código Vulnerable (Python)
+Python
+# MAL: Suscribirse a un broker MQTT expuesto públicamente sin credenciales
+# usando el comodín global '#', lo que descarga todo el tráfico telemétrico de la empresa.
+import paho.mqtt.client as mqtt
+def on_connect(client, userdata, flags, rc):
+    # Suscripción generalista que lee absolutamente todos los tópicos del ecosistema IoT
+    client.subscribe("#")
+client = mqtt.Client()
+client.on_connect = on_connect
+client.connect("mqtt-broker-unprotected.local", 1883, 60)
+client.loop_forever()
+Código Optimizado (Python)
+Python
+# BIEN: Requerir TLS mutuo (mTLS) o credenciales SASL con ACLs estrictas por cliente.
+# Suscribirse únicamente al canal específico necesario utilizando validación de tópicos puntuales.
+import paho.mqtt.client as mqtt
+import ssl
+def on_connect(client, userdata, flags, rc):
+    # Suscripción estricta y dirigida a un canal de datos acotado
+    client.subscribe("telemetry/devices/device-uuid-1234/metrics")
+client = mqtt.Client(client_id="SecureConsumerApp-001", transport="tcp")
+client.on_connect = on_connect
+# Forzar credenciales de acceso robustas
+client.username_pw_set(username="iot-consumer-agent", password="SecureHMACPasswordToken-99")
+# Exigir transporte TLS mutuo (mTLS) para autenticación y cifrado robusto
+client.tls_set(
+    ca_certs="/etc/ssl/certs/iot-ca-root.crt",
+    certfile="/etc/ssl/certs/client-app.crt",
+    keyfile="/etc/ssl/certs/client-app.key",
+    cert_reqs=ssl.CERT_REQUIRED,
+    tls_version=ssl.PROTOCOL_TLSv1_2
+)
+client.connect("mqtt.secure.mycorp.com", 8883, 60) // Puerto MQTTS seguro
+client.loop_forever()
+PA-05-04-867: Ataques de Denegación de Servicio en WebSockets por Tramas Gigantes (Capped Frame Size)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Restringir el tamaño máximo permitido para tramas binarias o de texto en los sockets (máximo 128KB) para evitar el agotamiento de memoria del servidor por desbordamiento de búfer.
+Código Vulnerable (JavaScript/Node.js ws)
+JavaScript
+// MAL: Configurar un servidor WebSocket sin establecer límites en el tamaño de las tramas (frames).
+// Un atacante puede enviar tramas de 2GB de datos para colapsar y derribar la instancia de Node.js.
+const WebSocket = require('ws');
+const wss = new WebSocket.Server({ 
+  port: 8080 
+  // Sin limitaciones de tamaño configuradas
+});
+Código Optimizado (JavaScript/Node.js ws)
+JavaScript
+// BIEN: Definir el límite máximo del mensaje entrante (maxPayload) en el constructor del servidor 
+// y controlar el cierre de la conexión si un frame supera la cuota de recursos preestablecida.
+const WebSocket = require('ws');
+const wss = new WebSocket.Server({ 
+  port: 8080,
+  maxPayload: 131072 // Limitar de manera estricta el payload entrante a un máximo de 128 KB
+});
+wss.on('connection', (ws) => {
+  ws.on('message', (message) => {
+    // Procesar de manera segura el mensaje sabiendo que su tamaño está controlado
+    console.log('Processed safe micro-message');
+  });
+  // Manejar excepciones de desbordamiento de payload de forma controlada
+  ws.on('error', (err) => {
+    if (err.message && err.message.includes('max payload')) {
+        ws.close(1009, "Message payload size limit violated");
+    }
+  });
+});
+PA-05-04-868: Inyección de Código Malicioso mediante Mensajes WebSocket sin Sanitizar (XSS Doméstico)
+Severidad: Alta
+Mapeo CWE: CWE-79 (Improper Neutralization of Input During Web Page Generation)
+Métricas Operacionales: Asegurar la sanitización estricta de cualquier flujo de texto recibido por WebSocket antes de incorporarlo al DOM del cliente para prevenir ataques de Cross-Site Scripting (XSS).
+Código Vulnerable (HTML/JavaScript Cliente)
+HTML
+<!-- MAL: Recibir texto de un socket e inyectarlo directamente utilizando innerHTML. 
+Un atacante que controle un nodo del socket puede inyectar scripts maliciosos de robo de cookies. -->
+<div id="chat-messages"></div>
+<script>
+  const socket = new WebSocket('wss://api.mycorp.com/chat');
+  socket.onmessage = function(event) {
+      const chat = document.getElementById('chat-messages');
+      // Vulnerabilidad crítica: Inyección directa de HTML crudo
+      chat.innerHTML += `<p>${event.data}</p>`; 
+  };
+</script>
+Código Optimizado (HTML/JavaScript Cliente)
+HTML
+<!-- BIEN: Utilizar el método textContent o APIs de renderizado seguro para evitar la interpretación 
+del texto como etiquetas ejecutables de HTML. -->
+<div id="chat-messages"></div>
+<script>
+  const socket = new WebSocket('wss://api.mycorp.com/chat');
+  socket.onmessage = function(event) {
+      const chat = document.getElementById('chat-messages');
+      const paragraph = document.createElement('p');
+      // textContent codifica automáticamente los caracteres especiales (<, >, &, ")
+      paragraph.textContent = event.data; 
+      chat.appendChild(paragraph);
+  };
+</script>
+PA-05-04-869: SSRF mediante Configuración Dinámica de Conectores en Apache Kafka Connect
+Severidad: Crítica
+Mapeo CWE: CWE-918 (Server-Side Request Forgery)
+Métricas Operacionales: Restringir el acceso a la API REST de Kafka Connect mediante autenticación estricta, y deshabilitar la parametrización libre de direcciones URL de red en los conectores para evitar el escaneo de servicios internos.
+Código Vulnerable (JSON Payload a REST API de Kafka Connect)
+JSON
+// MAL: El endpoint REST de Kafka Connect está expuesto públicamente sin controles,
+// permitiendo que cualquier usuario declare un conector que apunte a servicios internos de infraestructura.
+POST /connectors HTTP/1.1
+Host: kafka-connect-internal.local:8083
+Content-Type: application/json
+{
+  "name": "malicious-http-source",
+  "config": {
+    "connector.class": "io.confluent.connect.http.HttpSourceConnector",
+    "tasks.max": "1",
+    "http.request.url": "http://169.254.169.254/latest/meta-data/iam/security-credentials/", // Acceso a metadatos de AWS
+    "kafka.topic": "exfiltrated-aws-keys"
+  }
+}
+Código Optimizado (Apache Kafka Connect Configuration)
+Properties
+# BIEN: En el archivo de propiedades del Worker de Kafka Connect (connect-distributed.properties),
+# bloquear la posibilidad de alteración dinámica de la configuración de conectores a través de APIs no seguras
+# y restringir los conectores permitidos a una lista blanca de clases locales.
+# 1. Deshabilitar la reconfiguración dinâmica de propiedades sensibles del sistema
+# que involucren redireccionamientos de red no validados por plantillas locales
+connector.client.config.override.policy=None
+# 2. Exigir autenticación mutua (mTLS) en la API REST de administración
+listeners=https://kafka-connect-internal.secure.local:8443
+ssl.client.auth=required
+ssl.truststore.location=/var/private/ssl/kafka.connect.truststore.jks
+ssl.truststore.password=SecureJksPassphrase331!
+PA-05-04-870: Deserialización Insegura de payloads de eventos en Consumidores JMS (ActiveMQ / HornetQ)
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Configurar la propiedad de confianza de tipos (Trusted Packages) en los receptores JMS para rechazar la instanciación de clases arbitrarias no registradas explícitamente en el sistema.
+Código Vulnerable (Java / JMS Consumer)
+Java
+// MAL: El consumidor lee un objeto serializado de Java directamente desde una cola ActiveMQ.
+// Si un atacante inyecta un payload serializado con gadgets maliciosos en la cola, logrará RCE.
+import javax.jms.*;
+import org.apache.activemq.ActiveMQConnectionFactory;
+public class InsecureJMSConsumer {
+    public void consume() throws Exception {
+        ActiveMQConnectionFactory factory = new ActiveMQConnectionFactory("tcp://localhost:61616");
+        Connection connection = factory.createConnection();
+        Session session = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+        Queue queue = session.createQueue("jobs_queue");
+        MessageConsumer consumer = consumer = session.createConsumer(queue);
+        Message message = consumer.receive();
+        if (message instanceof ObjectMessage) {
+            // Vulnerabilidad de deserialización ciega de objetos arbitrarios
+            Object obj = ((ObjectMessage) message).getObject(); 
+        }
+    }
+}
+Código Optimizado (Java / JMS Consumer)
+Java
+// BIEN: Configurar el ConnectionFactory para definir una lista restrictiva de paquetes
+// autorizados a deserializarse (Allowlist) utilizando políticas estrictas de ActiveMQ.
+import javax.jms.*;
+import org.apache.activemq.ActiveMQConnectionFactory;
+import java.util.Arrays;
+public class SecureJMSConsumer {
+    public void consumeSecure() throws Exception {
+        ActiveMQConnectionFactory factory = new ActiveMQConnectionFactory("tcp://activemq.secure.local:61616");
+        // Configurar políticas de seguridad de deserialización estricta
+        factory.setTrustAllPackages(false); // Deshabilitar confianza ciega global
+        factory.setTrustedPackages(Arrays.asList(
+            "java.lang",
+            "java.util",
+            "com.mycorp.dto" // Únicamente clases DTO de transporte de nuestro dominio
+        ));
+        Connection connection = factory.createConnection("app_subscriber", "StrongPassword456!");
+        connection.start();
+        Session session = connection.createSession(false, Session.AUTO_ACKNOWLEDGE);
+        Queue queue = session.createQueue("jobs_queue");
+        MessageConsumer consumer = session.createConsumer(queue);
+        Message message = consumer.receive();
+        if (message instanceof ObjectMessage) {
+            Object obj = ((ObjectMessage) message).getObject(); // Ahora es seguro contra gadgets externos
+        }
+    }
+}
+PA-05-04-871: Envenenamiento de Cola por Procesamiento Infinito (Falta de Configuración de Dead Letter Queue - DLQ)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Garantizar que todos los flujos asíncronos posean políticas de reintentos máximos (máximo 3) y desvío automático a una Dead Letter Queue (DLQ) para evitar el colapso del procesamiento (poison message loop).
+Código Vulnerable (C#/.NET MassTransit)
+C#
+// MAL: El consumidor procesa el mensaje pero no implementa límites de reintento estructurados
+// ni colas de descarte. Un mensaje corrupto generará un bucle infinito de caídas del microservicio.
+using MassTransit;
+using System.Threading.Tasks;
+public class InsecureOrderConsumer : IConsumer<OrderEvent> {
+    public Task Consume(ConsumeContext<OrderEvent> context) {
+        // Si el formato del contenido genera una excepción de parseo imprevista,
+        // el mensaje vuelve a la cola indefinidamente bloqueando el procesamiento de otros mensajes.
+        throw new System.FormatException("Unexpected inner event structure");
+    }
+}
+Código Optimizado (C#/.NET MassTransit)
+C#
+// BIEN: Implementar un middleware de políticas de reintentos acotado y configurar
+// explícitamente el desvío automático a una cola de error (Dead Letter Queue) asociada.
+using MassTransit;
+using System;
+using System.Threading.Tasks;
+public class SecureOrderConsumer : IConsumer<OrderEvent> {
+    public Task Consume(ConsumeContext<OrderEvent> context) {
+        // Validación preliminar estricta para evitar bloqueos
+        if (context.Message == null || string.IsNullOrEmpty(context.Message.OrderId)) {
+            // Descartar de inmediato para evitar reintentos de mensajes fundamentalmente corruptos
+            throw new ArgumentException("Unrecoverable data discrepancy in event payload");
+        }
+        return Task.CompletedTask;
+    }
+}
+// Configuración del Endpoint en el arranque de la aplicación (Program.cs)
+public class BusConfigurator {
+    public static void Configure(IBusRegistrationConfigurator x) {
+        x.AddConsumer<SecureOrderConsumer>();
+        x.UsingRabbitMq((context, cfg) => {
+            cfg.Host("rabbitmq://rabbitmq.secure.local");
+            cfg.ReceiveEndpoint("orders-processing-queue", e => {
+                // Configurar límite de 3 reintentos con intervalo incremental
+                e.UseMessageRetry(r => r.Interval(3, TimeSpan.FromSeconds(5)));
+                // MassTransit por defecto creará y enrutará los mensajes fallidos después
+                // de agotar los reintentos hacia la cola "orders-processing-queue_error" (DLQ)
+                e.ConfigureConsumer<SecureOrderConsumer>(context);
+            });
+        });
+    }
+}
+public class OrderEvent {
+    public string OrderId { get; set; }
+}
+PA-05-04-872: Vulnerabilidad de Amplificación de Tráfico en Servidores CoAP (IoT)
+Severidad: Alta
+Mapeo CWE: CWE-406 (Insufficient Control of Network Message Volume / Amplification)
+Métricas Operacionales: Prevenir ataques de denegación de servicio distribuido (DDoS) bloqueando peticiones CoAP que utilicen direcciones IP de origen falsificadas (spoofed UDP) mediante la exigencia obligatoria del protocolo DTLS (CoAPS).
+Código Vulnerable (Go / CoAP Server)
+Go
+// MAL: Levantar un servidor CoAP estándar sobre UDP sin mecanismos de autenticación ni DTLS.
+// Un atacante puede suplantar IPs y usar el servidor como un nodo amplificador de tráfico UDP.
+package main
+import (
+"log"
+coap "github.com/plgd-dev/go-coap/v3"
+"github.com/plgd-dev/go-coap/v3/message"
+"github.com/plgd-dev/go-coap/v3/mux"
+)
+func main() {
+r := mux.NewRouter()
+r.HandleFunc("/telemetry", func(w mux.ResponseWriter, r *mux.Message) {
+w.SetResponse(message.StatusContent, message.TextPlain, []byte("Acknowledged telemetry state"))
+})
+// Vulnerable: Expone el protocolo CoAP directamente sobre UDP plano
+log.Fatal(coap.ListenAndServe("udp", ":5683", r))
+}
+Código Optimizado (Go / CoAP Server)
+Go
+// BIEN: Configurar CoAP seguro (CoAPS) utilizando DTLS sobre UDP, garantizando
+// la autenticidad y el cifrado mutuo de los dispositivos clientes mediante TLS/DTLS Handshake.
+package main
+import (
+"crypto/tls"
+"crypto/x509"
+"io/ioutil"
+"log"
+coap "github.com/plgd-dev/go-coap/v3"
+"github.com/plgd-dev/go-coap/v3/message"
+"github.com/plgd-dev/go-coap/v3/mux"
+"github.com/pion/dtls/v2"
+)
+func main() {
+r := mux.NewRouter()
+r.HandleFunc("/telemetry", func(w mux.ResponseWriter, r *mux.Message) {
+w.SetResponse(message.StatusContent, message.TextPlain, []byte("Securely recorded telemetry state"))
+})
+// Configurar DTLS (CoAPS)
+cert, err := tls.LoadX509KeyPair("/etc/ssl/certs/coap-server.crt", "/etc/ssl/certs/coap-server.key")
+if err != nil {
+log.Fatalf("Error loading credentials: %v", err)
+}
+caCert, err := ioutil.ReadFile("/etc/ssl/certs/iot-devices-ca.crt")
+if err != nil {
+log.Fatalf("Error loading device CA: %v", err)
+}
+caCertPool := x509.NewCertPool()
+caCertPool.AppendCertsFromPEM(caCert)
+dtlsConfig := &dtls.Config{
+Certificates: []tls.Certificate{cert},
+ClientCAs:    caCertPool,
+ClientAuth:   dtls.RequireAndVerifyClientCert, // Exigir obligatoriamente mTLS
+}
+// Iniciar servidor seguro bajo CoAPS
+log.Fatal(coap.ListenAndServeDTLS("udp", ":5684", dtlsConfig, r))
+}
+PA-05-04-873: Falta de Cifrado a Nivel de Aplicación en Payloads de Colas Compartidas (Zero-Trust Violation)
+Severidad: Alta
+Mapeo CWE: CWE-311 (Missing Encryption of Sensitive Data)
+Métricas Operacionales: Asegurar el cumplimiento de políticas Zero-Trust cifrando los payloads de datos sensibles con criptografía de clave simétrica (AES-GCM-256) antes de enviarlos a intermediarios de mensajería (Kafka/RabbitMQ) administrados por terceros.
+Código Vulnerable (Go)
+Go
+// MAL: Escribir información financiera de tarjetas de crédito en texto plano dentro de una cola.
+// Si el servidor de mensajería es comprometido, toda la data sensible queda expuesta de inmediato.
+package main
+import (
+"encoding/json"
+"github.com/segmentio/kafka-go"
+)
+type CreditCardPayload struct {
+CardNumber string `json:"card_number"`
+CVV        string `json:"cvv"`
+}
+func writePlaintextEvent(writer *kafka.Writer, cc CreditCardPayload) error {
+data, _ := json.Marshal(cc)
+return writer.WriteMessages(context.Background(), kafka.Message{
+Value: data, // Expone datos financieros en texto plano
+})
+}
+Código Optimizado (Go)
+Go
+// BIEN: Aplicar cifrado simétrico robusto AES-GCM-256 a la estructura del mensaje
+// antes de enviarlo al Broker. Solo los consumidores autorizados con la clave de descifrado podrán leer el payload.
+package main
+import (
+"context"
+"crypto/aes"
+"crypto/cipher"
+"crypto/rand"
+"encoding/json"
+"errors"
+"io"
+"github.com/segmentio/kafka-go"
+)
+type CreditCardPayload struct {
+CardNumber string `json:"card_number"`
+CVV        string `json:"cvv"`
+}
+// Clave de cifrado de producción gestionada por KMS (Key Management Service)
+var appSecretKey = []byte("A-32-Byte-Ultra-Secure-Key-1234") 
+func writeEncryptedEvent(writer *kafka.Writer, cc CreditCardPayload) error {
+plaintext, err := json.Marshal(cc)
+if err != nil {
+return err
+}
+// Inicializar cifrador AES-GCM
+block, err := aes.NewCipher(appSecretKey)
+if err != nil {
+return err
+}
+gcm, err := cipher.NewGCM(block)
+if err != nil {
+return err
+}
+// Generar un Vector de Inicialización (nonce) aleatorio único por cada mensaje
+nonce := make([]byte, gcm.NonceSize())
+if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
+return err
+}
+// Cifrar el payload y empaquetar el nonce junto al ciphertext
+ciphertext := gcm.Seal(nonce, nonce, plaintext, nil)
+return writer.WriteMessages(context.Background(), kafka.Message{
+Value: ciphertext, // El broker únicamente almacena bytes cifrados incomprensibles
+})
+}
+PA-05-04-874: Falta de Validación de Firma en Receptores de Webhooks (Signature Spoofing)
+Severidad: Crítica
+Mapeo CWE: CWE-347 (Improper Verification of Cryptographic Signature)
+Métricas Operacionales: Garantizar la autenticidad e integridad de las llamadas entrantes de webhooks de terceros mediante la validación obligatoria de firmas criptográficas HMAC (SHA-256) en la cabecera de la solicitud.
+Código Vulnerable (Python)
+Python
+# MAL: Procesar un webhook de pago del proveedor (ej. Stripe) directamente desde la petición HTTP.
+# Un atacante puede suplantar la petición y simular que ha realizado un pago exitoso de manera fraudulenta.
+from flask import Flask, request, jsonify
+app = Flask(__name__)
+@app.route('/stripe-webhook', methods=['POST'])
+def handle_webhook():
+    payload = request.json
+    # Vulnerabilidad extrema: Confianza ciega en los datos de entrada sin verificar firma digital
+    if payload['type'] == 'payment_intent.succeeded':
+        activate_premium_account(payload['data']['customer_id'])
+    return jsonify(success=True)
+Código Optimizado (Python)
+Python
+# BIEN: Validar la firma digital recibida en las cabeceras (Stripe-Signature) utilizando la clave secreta
+# (Signing Secret) provista por el proveedor mediante algoritmos nativos o librerías del SDK oficial.
+from flask import Flask, request, jsonify
+import stripe
+import os
+app = Flask(__name__)
+# Inicializar claves desde variables de entorno inmutables
+stripe.api_key = os.getenv("STRIPE_API_KEY")
+ENDPOINT_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET") # Secreto HMAC de confianza
+@app.route('/stripe-webhook', methods=['POST'])
+def handle_webhook_secure():
+    payload = request.data
+    sig_header = request.headers.get('Stripe-Signature')
+    if not sig_header:
+        return jsonify({"error": "Unsigned request layout forbidden"}), 400
+    try {
+        # El SDK de Stripe valida la integridad del payload y la expiración temporal del timestamp
+        event = stripe.Webhook.construct_event(
+            payload, sig_header, ENDPOINT_SECRET
+        )
+    except ValueError as e:
+        return jsonify({"error": "Invalid payload body structure"}), 400
+    except stripe.error.SignatureVerificationError as e:
+        return jsonify({"error": "Cryptographic fingerprint mismatch"}), 400
+    # Lógica de procesamiento segura basada en el evento autenticado
+    if event['type'] == 'payment_intent.succeeded':
+        activate_premium_account(event['data']['object']['customer'])
+    return jsonify(success=True)
+def activate_premium_account(customer_id): pass
+PA-05-04-875: Vulnerabilidad de Secuestro de Conexión WebSocket mediante Tokens de un Solo Uso Predecibles
+Severidad: Alta
+Mapeo CWE: CWE-330 (Use of Insufficiently Random Values)
+Métricas Operacionales: Asegurar que los tokens temporales de handshake para sesiones WebSockets sean de alta entropía (criptográficamente fuertes) y posean una expiración estricta inferior a 60 segundos.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: Generar tokens de WebSocket basados en algoritmos deterministas o secuenciales.
+// Permite a un atacante calcular tokens activos de otros usuarios y secuestrar sus sesiones persistentes.
+import { v4 as uuidv4 } from 'uuid'; // v4 no siempre usa generadores criptográficos fuertes en entornos antiguos
+function generateInsecureWsToken(userId: string): string {
+    // Generar un token con baja entropía basado en timestamp y un UUID secuencial
+    return `WSTOKEN-${userId}-${Date.now()}-${uuidv4()}`;
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Usar generadores de números pseudoaleatorios criptográficamente fuertes (CSPRNG)
+// como crypto.randomBytes de Node.js, almacenando el hash en una base de datos de sesión volátil (Redis) con TTL corto.
+import * as crypto from 'crypto';
+interface SessionTokenDetails {
+    token: string;
+    expiresAt: number;
+}
+function generateSecureWsToken(userId: string): SessionTokenDetails {
+    // Generar un token criptográfico de alta entropía (256 bits)
+    const secureToken = crypto.randomBytes(32).toString('hex');
+    // El token debe poseer una vida útil extremadamente reducida para mitigar ataques de replay
+    const expirationPeriod = 30 * 1000; // 30 segundos de vigencia máxima
+    const expiresAt = Date.now() + expirationPeriod;
+    // Persistir secureToken en Redis como clave (con TTL de 30s) apuntando a userId
+    // RedisClient.set(`ws_token:${secureToken}`, userId, 'PX', expirationPeriod);
+    return {
+        token: secureToken,
+        expiresAt: expiresAt
+    };
+}
+PA-05-04-876: Asociación Arbitraria a Canales en Socket.IO (Authorization Bypass)
+Severidad: Alta
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Impedir la auto-suscripción de clientes web a salas (rooms) restringidas de Socket.IO, requiriendo validación previa de autorizaciones en el lado del servidor antes de admitir cualquier adhesión de canal.
+Código Vulnerable (JavaScript/Node.js Socket.IO)
+JavaScript
+// MAL: Permitir que el cliente solicite unirse a cualquier canal arbitrario de datos.
+// Un cliente puede unirse a canales privados enviando el identificador del canal desde la consola web.
+const io = require('socket.io')(3000);
+io.on('connection', (socket) => {
+  socket.on('join-room', (roomName) => {
+    // Vulnerabilidad crítica: Admisión automática sin verificar la relación Usuario-Sala
+    socket.join(roomName);
+    console.log(`User joined: ${roomName}`);
+  });
+});
+Código Optimizado (JavaScript/Node.js Socket.IO)
+JavaScript
+// BIEN: interceptar la petición de suscripción a canales, validar la sesión
+// y verificar en el repositorio de base de datos si el usuario cuenta con permisos de lectura para esa sala.
+const io = require('socket.io')(3000);
+const { checkUserAccessToRoom } = require('./authzService'); 
+// Middleware global de Socket.IO para autenticar el socket
+io.use((socket, next) => {
+    const token = socket.handshake.auth.token;
+    // Decodificar y verificar token de sesión
+    const user = verifySessionToken(token);
+    if (!user) {
+        return next(new Error("Authentication failure"));
+    }
+    socket.user = user; // Almacenar datos del usuario en la instancia del socket
+    next();
+});
+io.on('connection', (socket) => {
+  socket.on('join-room', async (roomName) => {
+    try {
+        // Validar de forma exhaustiva si el usuario posee privilegios sobre el recurso
+        const hasAccess = await checkUserAccessToRoom(socket.user.id, roomName);
+        if (!hasAccess) {
+            socket.emit('error-message', { error: "Security exception: Unauthorized room access" });
+            return;
+        }
+        socket.join(roomName);
+        socket.emit('joined', { room: roomName });
+    } catch (e) {
+        socket.emit('error-message', { error: "Internal processing error" });
+    }
+  });
+});
+PA-05-04-877: Denegación de Servicio por Agotamiento de Recursos en WebSockets (Falta de Control de Inactividad)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Evitar la saturación del pool de conexiones del servidor WebSocket cerrando proactivamente los sockets que presenten inactividad prolongada (falta de pings/pongs).
+Código Vulnerable (Python / FastAPI WebSockets)
+Python
+# MAL: El endpoint de WebSocket mantiene la conexión viva indefinidamente sin verificar
+# si el cliente sigue enviando señales de control o si la sesión ha quedado huérfana.
+from fastapi import FastAPI, WebSocket
+app = FastAPI()
+@app.websocket("/ws/stream")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    while True:
+        # El servidor espera infinitamente por datos del cliente sin controlar timeouts,
+        # consumiendo descriptores de archivo y memoria por sockets inactivos o zombies.
+        data = await websocket.receive_text()
+        await websocket.send_text(f"Processed: {data}")
+Código Optimizado (Python / FastAPI WebSockets)
+Python
+# BIEN: Implementar un manejador de timeouts de lectura asíncrona (con un intervalo prudencial)
+# para desconectar e invalidar automáticamente sockets que dejen de interactuar con el servidor.
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+import asyncio
+app = FastAPI()
+# Timeout máximo de espera para recibir un paquete de datos del cliente (ej. 60 segundos)
+WEBSOCKET_READ_TIMEOUT = 60.0
+@app.websocket("/ws/stream")
+async def websocket_endpoint_secure(websocket: WebSocket):
+    await websocket.accept()
+    try:
+        while True:
+            # Envolver la lectura del socket en un controlador de tiempo límite (timeout)
+            try:
+                data = await asyncio.wait_for(
+                    websocket.receive_text(), 
+                    timeout=WEBSOCKET_READ_TIMEOUT
+                )
+                await websocket.send_text(f"Processed safely: {data}")
+            except asyncio.TimeoutError:
+                # El cliente ha excedido el periodo permitido de inactividad
+                await websocket.close(code=1008, reason="Connection idle timeout exceeded")
+                break
+    except WebSocketDisconnect:
+        # Cierre controlado de la conexión por parte del cliente
+        pass
+PA-05-04-878: Inyección de Cabeceras SMTP en Pasarelas de Correo Electrónico Corporativas (SMTP Injection)
+Severidad: Alta
+Mapeo CWE: CWE-93 (Improper Neutralization of CRLF Sequences)
+Métricas Operacionales: Sanitizar cualquier secuencia de retorno de carro y salto de línea (CRLF, \r\n) en parámetros del usuario inyectados en cabeceras SMTP para evitar el envío no autorizado de correos masivos (Spam relay).
+Código Vulnerable (PHP)
+PHP
+// MAL: Concatenar parámetros de entrada del usuario en las cabeceras adicionales de la función mail().
+// Un atacante puede enviar un CRLF seguido de un "Bcc: victims@target.com" para enviar correos spam.
+<?php
+$to = "admin@mycorp.com";
+$subject = "Feedback Form Update";
+$user_email = $_POST['email']; // Si vale "attacker@test.com\r\nBcc: target@spam.com"
+// Inyección directa de cabeceras SMTP adicionales
+$headers = "From: " . $user_email;
+mail($to, $subject, "New user feedback submitted.", $headers);
+?>
+Código Optimizado (PHP)
+PHP
+// BIEN: Filtrar rigurosamente los parámetros de entrada eliminando secuencias de control CRLF
+// y utilizar librerías robustas y actualizadas de abstracción de correo (ej. PHPMailer) que sanitizan de fábrica.
+<?php
+use PHPMailer\PHPMailer\PHPMailer;
+use PHPMailer\PHPMailer\Exception;
+require 'vendor/autoload.php';
+$mail = new PHPMailer(true);
+try {
+    // Sanitización proactiva de cualquier carácter de control del sistema en las variables de entrada
+    $user_email = filter_input(INPUT_POST, 'email', FILTER_VALIDATE_EMAIL);
+    if (!$user_email) {
+        throw new Exception("Security Alert: Invalid email address format");
+    }
+    $mail->isSMTP();
+    $mail->Host       = 'smtp.secure.mycorp.com';
+    $mail->SMTPAuth   = true;
+    $mail->Username   = 'mail_relay_user';
+    $mail->Password   = 'StrongCorporateRelayPass99!';
+    $mail->SMTPSecure = PHPMailer::ENCRYPTION_STARTTLS;
+    $mail->Port       = 587;
+    // Configuración segura del destinatario y remitente sin riesgo de inyecciones de cabecera
+    $mail->setFrom('noreply@mycorp.com', 'Corporate Feedback');
+    $mail->addAddress('admin@mycorp.com');
+    $mail->addReplyTo($user_email);
+    $mail->isHTML(false); // Forzar texto plano para prevenir inyecciones de código HTML/XSS en clientes de correo
+    $mail->Subject = 'Feedback Form Update';
+    $mail->Body    = 'New user feedback submitted.';
+    $mail->send();
+} catch (Exception $e) {
+    // Loguear error de forma interna de manera genérica
+}
+?>
+PA-05-04-879: CORS Laxo en Endpoints de gRPC-Web (Cross-Origin Exposure)
+Severidad: Alta
+Mapeo CWE: CWE-942 (Permissive Decisions on Referencing to Sensitive Resource)
+Métricas Operacionales: Garantizar que los proxies de pasarela de gRPC-Web (como Envoy o proxy reverso corporativo) restrinjan la cabecera Access-Control-Allow-Origin únicamente a dominios de confianza, rechazando el uso de comodines (*) o la copia directa del origen del cliente.
+Código Vulnerable (Configuración de Envoy Proxy para gRPC-Web)
+YAML
+# MAL: Permitir CORS sin restricciones en la configuración del proxy de gRPC.
+# Cualquier aplicación web de un dominio malicioso puede consumir los servicios internos de gRPC en nombre de un usuario.
+static_resources:
+  listeners:
+  - name: grpc_web_listener
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          route_config:
+            virtual_hosts:
+            - name: default_route
+              domains: ["*"]
+              cors:
+                allow_origin_string_match:
+                - safe_regex:
+                    google_re2: {}
+                    regex: ".*" # Vulnerabilidad crítica: Permite cualquier origen externo
+                allow_methods: GET, PUT, DELETE, POST, OPTIONS
+                allow_headers: keep-alive,user-agent,cache-control,content-type,content-transfer-encoding,custom-header-1,x-accept-content-transfer-encoding,x-accept-response-streaming,x-user-agent,x-grpc-web,grpc-timeout
+Código Optimizado (Configuración de Envoy Proxy para gRPC-Web)
+YAML
+# BIEN: Restringir las peticiones CORS únicamente a dominios corporativos autorizados,
+# y configurar el proxy para no permitir la devolución dinámica de cabeceras relajadas en producción.
+static_resources:
+  listeners:
+  - name: grpc_web_listener
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          route_config:
+            virtual_hosts:
+            - name: restricted_route
+              domains: ["grpc-api.mycorp.com"]
+              cors:
+                allow_origin_string_match:
+                - exact: "https://app.mycorp.com" # Exigir coincidencia exacta con el origen de la app oficial
+                - exact: "https://admin.mycorp.com"
+                allow_methods: POST, OPTIONS # gRPC-Web requiere POST y preflight OPTIONS
+                allow_headers: keep-alive,user-agent,cache-control,content-type,content-transfer-encoding,x-grpc-web,grpc-timeout
+                expose_headers: grpc-status,grpc-message
+                max_age: "1728000"
+PA-05-04-880: Fuga de Credenciales y Secretos en Registros Centralizados de Eventos (Event Log Leakage)
+Severidad: Alta
+Mapeo CWE: CWE-532 (Insertion of Sensitive Information into Log File)
+Métricas Operacionales: Implementar transformadores de log personalizados (Log Appenders) para detectar y enmascarar automáticamente patrones sensibles (tokens, contraseñas, hashes, números de tarjeta) antes de enviarlos a herramientas de analítica y almacenamiento centralizado.
+Código Vulnerable (Java / Logback custom filter)
+Java
+// MAL: El publicador de eventos registra el contenido completo del mensaje en los logs de la aplicación.
+// Si un evento contiene datos personales, contraseñas o tokens, estos se almacenan en texto plano en la infraestructura de logs.
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+public class EventPublisher {
+    private static final Logger logger = LoggerFactory.getLogger(EventPublisher.class);
+    public void publish(String eventTopic, String rawJsonPayload) {
+        // Vulnerabilidad: Loguear de forma cruda el payload que contiene información secreta
+        logger.info("Publishing event to {}: Payload={}", eventTopic, rawJsonPayload);
+    }
+}
+Código Optimizado (Java / Logback custom filter with Pattern Masking)
+XML
+<!-- BIEN: Configurar un formateador personalizado de Logback en el archivo logback.xml 
+que aplique expresiones regulares para enmascarar automáticamente valores sensibles. -->
+<configuration>
+    <appender name="SECURE_CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="ch.qos.logback.classic.encoder.PatternLayoutEncoder">
+            <pattern>
+                <!-- Aplicar filtros de enmascaramiento para "password", "token" y patrones de tarjetas -->
+                %d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %replace(%msg){'("password"\s*:\s*")[^"]*(")', '$1******$2'}%n
+            </pattern>
+        </encoder>
+    </appender>
+    <root level="INFO">
+        <appender-ref ref="SECURE_CONSOLE" />
+    </root>
+</configuration>

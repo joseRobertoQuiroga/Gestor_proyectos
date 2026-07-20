@@ -1,0 +1,834 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 6: VALIDACIÓN DE DATOS, SANITIZACIÓN Y MANEJO DE ENTRADAS DE USUARIO
+Subdominio 6.5: Procesamiento Inseguro de XML y Vulnerabilidades de Entidades Externas XML (XXE) (Puntos 1081 a 1100)
+Contexto y Detalle Técnico General del Subdominio
+El procesamiento inseguro de XML ocurre cuando un analizador (parser) XML procesa documentos que contienen referencias a entidades externas o definiciones de tipo de documento (DTD) sin configurar de manera restrictiva sus propiedades de resolución de esquemas. Al procesar un documento malicioso, el motor XML puede intentar resolver referencias URI externas locales o remotas definidas en la sección SYSTEM de las entidades. Esto permite a un atacante leer archivos arbitrarios del sistema de archivos del servidor (como /etc/passwd o credenciales de la nube), realizar escaneo de puertos internos y falsificación de peticiones del lado del servidor (SSRF), o provocar la denegación de servicio (DoS) del entorno mediante ataques de expansión de entidades recursivas (comúnmente denominados "Billion Laughs" o "XML Bomb").
+La mitigación definitiva para las vulnerabilidades de tipo XXE consiste en desactivar por completo el procesamiento de DTD externas (disallow-doctype-decl) o, en escenarios donde los DTD sean estrictamente necesarios, inhabilitar la resolución de entidades externas (external-general-entities y external-parameter-entities) y forzar el uso de resolvedores seguros y vacíos.
+PA-06-05-1081: Inyección de Entidades Externas XML (XXE) en Java usando DocumentBuilderFactory
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Eliminación del 100% de fugas de archivos del sistema operativo mediante la desactivación explícita de declaraciones DOCTYPE en la factoría de parseo.
+Código Vulnerable (Java)
+Java
+// MAL: Configurar DocumentBuilderFactory de forma predeterminada permite el procesamiento de DTDs externos.
+// Un atacante puede enviar un XML con una entidad SYSTEM que apunte a archivos confidenciales del sistema local.
+package com.governance.audit.xml;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Document;
+import java.io.InputStream;
+public class XmlParserVulnerable {
+    public Document parseUserXml(InputStream xmlStream) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        // Vulnerable por defecto: no restringe la declaración de doctypes ni entidades externas
+        DocumentBuilder db = dbf.newDocumentBuilder(); 
+        return db.parse(xmlStream);
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Configurar la factoría para deshabilitar por completo las declaraciones DOCTYPE de forma atómica.
+package com.governance.audit.xml;
+import javax.xml.parsers.DocumentBuilder;
+import javax.xml.parsers.DocumentBuilderFactory;
+import javax.xml.parsers.ParserConfigurationException;
+import org.w3c.dom.Document;
+import java.io.InputStream;
+public class XmlParserSecure {
+    public Document parseUserXmlSecure(InputStream xmlStream) throws Exception {
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        try {
+            // BIEN: Deshabilitar por completo la inclusión de DOCTYPEs externos
+            String FEATURE = "http://apache.org/xml/features/disallow-doctype-decl";
+            dbf.setFeature(FEATURE, true);
+            // Mitigación adicional en caso de que los DOCTYPEs no puedan deshabilitarse por requerimiento de negocio
+            dbf.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            dbf.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            dbf.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+            dbf.setXIncludeAware(false);
+            dbf.setExpandEntityReferences(false);
+        } catch (ParserConfigurationException e) {
+            throw new SecurityException("No se pudo configurar de forma segura el parser XML.", e);
+        }
+        DocumentBuilder db = dbf.newDocumentBuilder();
+        return db.parse(xmlStream);
+    }
+}
+PA-06-05-1082: Procesamiento de XML Inseguro en C# usando XmlDocument con XmlUrlResolver (.NET legacy)
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Prevención de ataques SSRF y lectura no autorizada de recursos locales mediante la anulación del resolvedor de red del parseador XML.
+Código Vulnerable (C#)
+C#
+// MAL: En versiones antiguas de .NET Framework (pre-4.5.2), XmlDocument procesa DTDs de forma nativa.
+// Si se utiliza un XmlUrlResolver por defecto, el motor intentará resolver cualquier red local o remota declarada.
+using System.IO;
+using System.Xml;
+public class LegacyXmlHandler
+{
+    public void ProcessVulnerableXml(string xmlPayload)
+    {
+        XmlDocument doc = new XmlDocument();
+        // Vulnerable: Permite DTDs y utiliza un resolvedor URL activo por defecto
+        doc.XmlResolver = new XmlUrlResolver(); 
+        doc.LoadXml(xmlPayload);
+    }
+}
+Código Optimizado (C#)
+C#
+// BIEN: Anular el resolvedor de URLs configurando la propiedad XmlResolver a null,
+// o configurar XmlReaderSettings para prohibir explícitamente el procesamiento de DTDs.
+using System.IO;
+using System.Xml;
+public class LegacyXmlHandlerSecure
+{
+    public void ProcessSecureXml(string xmlPayload)
+    {
+        XmlReaderSettings settings = new XmlReaderSettings
+        {
+            // BIEN: Prohibir de forma estricta el procesamiento de cualquier etiqueta DTD
+            DtdProcessing = DtdProcessing.Prohibit,
+            // BIEN: Impedir la resolución de esquemas mediante la anulación del resolvedor
+            XmlResolver = null
+        };
+        using (StringReader sr = new StringReader(xmlPayload))
+        using (XmlReader reader = XmlReader.Create(sr, settings))
+        {
+            XmlDocument doc = new XmlDocument();
+            doc.Load(reader); // Procesamiento inmune a inyección de entidades y SSRF
+        }
+    }
+}
+PA-06-05-1083: Resolución de Entidades Externas en Python usando la biblioteca lxml
+Severidad: Alta
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Prevención de fugas de variables de entorno y archivos locales de configuración del sistema web mediante el bloqueo de red en el parser.
+Código Vulnerable (Python)
+Python
+# MAL: Por defecto, lxml procesa entidades de forma predeterminada si se activan banderas de carga de red,
+# o si se procesa el documento sin deshabilitar de forma explícita la resolución interna de entidades.
+from lxml import etree
+def parse_user_metadata(xml_bytes):
+    # Vulnerable: Permite resolver entidades y realizar peticiones de red si el archivo lo solicita
+    parser = etree.XMLParser(resolve_entities=True, no_network=False)
+    root = etree.fromstring(xml_bytes, parser=parser)
+    return root.find('username').text
+Código Optimizado (Python)
+Python
+# BIEN: Configurar el parser XML de lxml para no resolver entidades externas y bloquear el acceso a red.
+from lxml import etree
+def parse_user_metadata_secure(xml_bytes):
+    # BIEN: Forzar resolve_entities a False y aislar el proceso de la red externa
+    parser = etree.XMLParser(
+        resolve_entities=False, 
+        no_network=True,
+        remove_blank_text=True
+    )
+    try:
+        root = etree.fromstring(xml_bytes, parser=parser)
+        username_node = root.find('username')
+        if username_node is None or not username_node.text:
+            raise ValueError("Nodo username no encontrado en el payload.")
+        return username_node.text
+    except etree.XMLSyntaxError as e:
+        raise ValueError("Estructura XML inválida o maliciosa detectada.") from e
+PA-06-05-1084: Procesamiento XML Inseguro en PHP usando DOMDocument
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Prevención de inyecciones ciegas (Out-of-band XXE) mediante la inhabilitación del cargador de entidades de libxml.
+Código Vulnerable (PHP)
+PHP
+// MAL: Aunque libxml 2.9.0+ deshabilita la carga de entidades externas por defecto,
+// aplicaciones con configuraciones globales heredadas o llamadas explícitas a libxml_disable_entity_loader(false)
+// permiten la inyección directa de payloads maliciosos.
+$xmlData = $_POST['xml_payload'];
+$dom = new DOMDocument();
+// Vulnerable: Si la carga de entidades está habilitada en el ecosistema o se omiten las banderas de aislamiento
+$dom->loadXML($xmlData); 
+$info = $dom->getElementsByTagName('info')->item(0)->nodeValue;
+echo "Información procesada: " . $info;
+Código Optimizado (PHP)
+PHP
+// BIEN: Configurar explícitamente libxml para ignorar entidades externas y deshabilitar la carga remota de esquemas,
+// además de sanitizar la captura de errores para no revelar rutas físicas del servidor.
+$xmlData = $_POST['xml_payload'];
+// BIEN: Desactivar explícitamente la carga de entidades externas (necesario en PHP < 8.0)
+if (\PHP_VERSION_ID < 80000) {
+    libxml_disable_entity_loader(true);
+}
+$dom = new DOMDocument();
+// BIEN: Usar constantes nativas de libxml para impedir la carga de entidades (LIBXML_NONET, LIBXML_NOENT)
+$options = LIBXML_NONET | LIBXML_NOENT | LIBXML_DTDLOAD;
+libxml_use_internal_errors(true); // Captura interna de errores para prevenir fugas de pathing
+if (!$dom->loadXML($xmlData, $options)) {
+    libxml_clear_errors();
+    throw new Exception("Error de validación: Estructura del XML comprometida.");
+}
+$nodes = $dom->getElementsByTagName('info');
+if ($nodes->length === 0) {
+    throw new Exception("Estructura XML faltante.");
+}
+$info = $nodes->item(0)->nodeValue;
+echo "Información procesada de forma segura: " . htmlspecialchars($info, ENT_QUOTES, 'UTF-8');
+PA-06-05-1085: Parseo XML Inseguro en Node.js usando la librería libxmljs
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Erradicación de la carga dinámica de diccionarios locales y SSRF en microservicios basados en JavaScript/Node.js.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: Habilitar la propiedad 'noent' (No Entities) de libxmljs. A pesar de su nombre,
+// configurar 'noent: true' le indica al motor libxml que sustituya (resuelva) entidades internas y externas,
+// activando por completo el vector de ataque XXE.
+const libxmljs = require('xml2js'); // o libxmljs de forma nativa
+const express = require('express');
+const app = express();
+app.post('/parse-xml', express.text({ type: 'application/xml' }), (req, res) => {
+  // Vulnerable: Configurar noent en true procesa y expande entidades externas
+  const xmlDoc = libxmljs.parseXml(req.body, { noent: true, dtdload: true }); 
+  res.send(xmlDoc.toString());
+});
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Desactivar por completo las opciones de resolución de entidades externas ('noent: false')
+// y deshabilitar la resolución de esquemas remotos ('network: false').
+const libxmljs = require('libxmljs2'); // Versión mantenida y fortificada de libxmljs
+const express = require('express');
+const app = WebApp();
+function WebApp() {
+  const app = express();
+  app.post('/parse-xml', express.text({ type: 'application/xml' }), (req, res) => {
+    try {
+      // BIEN: Configuración estricta de aislamiento del motor de parsing
+      const xmlDoc = libxmljs.parseXml(req.body, {
+        noent: false,      // No expande entidades externas ni de parámetros
+        dtdload: false,    // No carga DTDs de orígenes externos
+        net: false,        // Deshabilita conexiones de red salientes durante el parseo
+        nonet: true        // Fuerza el bloqueo total de peticiones HTTP/FTP del motor
+      });
+      res.type('xml').send(xmlDoc.toString());
+    } catch (err) {
+      res.status(400).send('Estructura XML inválida o maliciosa.');
+    }
+  });
+  return app;
+}
+PA-06-05-1086: Vulnerabilidad XXE en Java al usar XMLInputFactory (StAX Parsing)
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Bloqueo del procesamiento recursivo y resolución remota en implementaciones de lectura basadas en flujos continuos.
+Código Vulnerable (Java)
+Java
+// MAL: El lector XMLInputFactory para parseo basado en eventos (StAX) viene con la resolución de
+// soporte para entidades externas habilitada por defecto en múltiples implementaciones del runtime.
+package com.governance.audit.xml;
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLStreamReader;
+import java.io.InputStream;
+public class StaxParserVulnerable {
+    public void processEvents(InputStream xmlStream) throws Exception {
+        XMLInputFactory factory = XMLInputFactory.newInstance();
+        // Vulnerable: Procesa entidades externas definas en el input por defecto
+        XMLStreamReader reader = factory.createXMLStreamReader(xmlStream); 
+        while (reader.hasNext()) {
+            reader.next();
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Deshabilitar el soporte de entidades externas (SUPPORT_DTD) y desactivar de forma explícita
+// la propiedad IS_SUPPORTING_EXTERNAL_ENTITIES en la instancia de XMLInputFactory.
+package com.governance.audit.xml;
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLStreamReader;
+import java.io.InputStream;
+public class StaxParserSecure {
+    public void processEventsSecure(InputStream xmlStream) throws Exception {
+        XMLInputFactory factory = XMLInputFactory.newInstance();
+        // BIEN: Configuración del motor para bloquear resolución externa y desactivar DTDs
+        factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        XMLStreamReader reader = factory.createXMLStreamReader(xmlStream);
+        while (reader.hasNext()) {
+            reader.next();
+        }
+    }
+}
+PA-06-05-1087: Insecuencia en C++ al usar el analizador XML Xerces-C++
+Severidad: Alta
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Aislamiento del runtime de aplicaciones nativas de misión crítica contra fugas de descriptores de archivos locales.
+Código Vulnerable (C++)
+C++
+// MAL: El parser SAX2 de Xerces-C++ por defecto permite e intenta resolver la carga de esquemas
+// y DTDs remotos. Si se hereda el comportamiento estándar, el backend es vulnerable a XXE y DoS de memoria.
+#include <xercesc/parsers/SAX2XMLReader.hpp>
+#include <xercesc/util/PlatformUtils.hpp>
+using namespace xercesc;
+void parse_document_vulnerable(const char* xml_file) {
+    XMLPlatformUtils::Initialize();
+    SAX2XMLReader* parser = XMLReaderFactory::createXMLReader();
+    // Vulnerable: No se configura el bloqueo de DTDs ni de resolución de entidades
+    parser->parse(xml_file); 
+    delete parser;
+}
+Código Optimizado (C++)
+C++
+// BIEN: Configurar explícitamente las propiedades de la interfaz SAX2 para denegar la resolución de entidades
+// y desactivar la inclusión de esquemas externos.
+#include <xercesc/parsers/SAX2XMLReader.hpp>
+#include <xercesc/util/PlatformUtils.hpp>
+#include <xercesc/sax2/XMLReaderFactory.hpp>
+using namespace xercesc;
+void parse_document_secure(const char* xml_file) {
+    XMLPlatformUtils::Initialize();
+    SAX2XMLReader* parser = XMLReaderFactory::createXMLReader();
+    if (parser) {
+        // BIEN: Deshabilitar el procesamiento de esquemas y entidades externas
+        parser->setFeature(XMLUni::fgXercesDisableDefaultEntityResolution, true);
+        parser->setFeature(XMLUni::fgSAX2CoreValidation, false); // Apagar validación de DTD externa
+        parser->setFeature(XMLUni::fgXercesSchema, false);        // Bloquear esquemas remotos
+        try {
+            parser->parse(xml_file);
+        } catch (...) {
+            delete parser;
+            throw;
+        }
+        delete parser;
+    }
+}
+PA-06-05-1088: Vulnerabilidad de Denegación de Servicio (Billion Laughs) en Ruby con REXML
+Severidad: Alta
+Mapeo CWE: CWE-776 (Improper Restriction of Entity Reference)
+Métricas Operacionales: Prevención de agotamiento crítico de memoria y CPU (DoS) mediante la desactivación de expansión de entidades recursivas.
+Código Vulnerable (Ruby)
+Ruby
+# MAL: REXML de forma nativa en implementaciones antiguas carece de un límite riguroso para la expansión de entidades.
+# Un atacante puede definir una entidad que se referencia a sí misma 10 veces de forma exponencial (XML Bomb),
+# lo que consume gigabytes de RAM en segundos, colgando el proceso de Ruby de forma permanente.
+require 'rexml/document'
+def process_xml_invoice(xml_data)
+  # Vulnerable: El parser expande cualquier entidad recursiva inline sin límite superior de memoria
+  doc = REXML::Document.new(xml_data)
+  return doc.root.elements['total'].text
+end
+Código Optimizado (Ruby)
+Ruby
+# BIEN: Utilizar Nokogiri o configurar límites estrictos de procesamiento a nivel de biblioteca.
+# Alternativamente, rechazar proactivamente documentos que contengan la definición de etiquetas ENTITY o DOCTYPE.
+require 'rexml/document'
+def process_xml_invoice_secure(xml_data)
+  # BIEN: Validación de entrada mediante análisis estático rápido para interceptar DoS y XXE
+  if xml_data.include?('<!ENTITY') || xml_data.include?('<!DOCTYPE')
+    raise SecurityError, "Uso no autorizado de entidades o declaraciones de tipo de documento en el XML."
+  end
+  doc = REXML::Document.new(xml_data)
+  total_element = doc.root.elements['total']
+  if total_element.nil? || total_element.text.nil?
+    raise ArgumentError, "Estructura de factura inválida."
+  end
+  return total_element.text
+end
+PA-06-05-1089: Mitigación de Desbordamiento de Entidades en Go usando encoding/xml
+Severidad: Media
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Garantizar que los serializadores del lenguaje Go permanezcan inmunes a la manipulación de DTDs.
+Código Vulnerable (Go)
+Go
+// MAL: El decodificador estándar xml.Decoder de Go no evalúa entidades externas del sistema de forma predeterminada,
+// pero procesa directivas DTD locales. Si se implementan resolvedores manuales o se ignora la directiva de seguridad,
+// el sistema puede exponerse a ataques de inyección y recursividad.
+package main
+import (
+"encoding/xml"
+"io"
+"net/http"
+)
+type Config struct {
+Value string `xml:"value"`
+}
+func HandleConfigXML(w http.ResponseWriter, r *http.Request) {
+var conf Config
+decoder := xml.NewDecoder(r.Body)
+// Vulnerable: Procesa y acepta libremente declaraciones DTD de entrada
+_ = decoder.Decode(&conf) 
+w.Write([]byte(conf.Value))
+}
+Código Optimizado (Go)
+Go
+// BIEN: Configurar el decodificador para deshabilitar explícitamente el procesamiento de DTDs de entrada
+// anulando el analizador ante cualquier token de Entity o Doctype.
+package main
+import (
+"encoding/xml"
+"errors"
+"net/http"
+)
+type SecureConfig struct {
+Value string `xml:"value"`
+}
+func HandleConfigXMLSecure(w http.ResponseWriter, r *http.Request) {
+var conf SecureConfig
+decoder := xml.NewDecoder(r.Body)
+// BIEN: Limitar el tamaño máximo de lectura del Body para mitigar bombas XML a nivel de buffer de entrada
+limitedReader := io.LimitReader(r.Body, 1024*1024) // Máximo 1MB de carga
+secureDecoder := xml.NewDecoder(limitedReader)
+// BIEN: Interceptar dinámicamente los tokens de tipo Doctype o Entity durante la lectura secuencial
+for {
+t, err := secureDecoder.Token()
+if err != nil {
+if err.Error() == "EOF" {
+break
+}
+http.Error(w, "Error de parseo", http.StatusBadRequest)
+return
+}
+switch t.(type) {
+case xml.Directive: // Interceptamos declaraciones directas <!DOCTYPE y directivas internas
+http.Error(w, "El uso de directivas o DTD está prohibido en este endpoint.", http.StatusForbidden)
+return
+}
+}
+}
+PA-06-05-1090: Inyección XXE en Java usando SAXParserFactory
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Aislamiento de procesadores basados en eventos SAX utilizados para análisis de alta velocidad de datos entrantes de APIs de integración.
+Código Vulnerable (Java)
+Java
+// MAL: El motor de parseo SAX de Java por defecto carga y resuelve referencias remotas
+// lo que expone los endpoints que procesan archivos grandes a ataques de inyección ciega.
+package com.governance.audit.xml;
+import javax.xml.parsers.SAXParser;
+import javax.xml.parsers.SAXParserFactory;
+import org.xml.sax.helpers.DefaultHandler;
+import java.io.InputStream;
+public class SaxParserVulnerable {
+    public void parseStream(InputStream input) throws Exception {
+        SAXParserFactory factory = SAXParserFactory.newInstance();
+        // Vulnerable por defecto
+        SAXParser parser = factory.newSAXParser(); 
+        parser.parse(input, new DefaultHandler());
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Configurar la factoría de SAXParser para deshabilitar las entidades generales y las de parámetros,
+// forzando un entorno hermético libre de ejecuciones reflexivas.
+package com.governance.audit.xml;
+import javax.xml.parsers.SAXParser;
+import javax.xml.parsers.SAXParserFactory;
+import org.xml.sax.helpers.DefaultHandler;
+import java.io.InputStream;
+public class SaxParserSecure {
+    public void parseStreamSecure(InputStream input) throws Exception {
+        SAXParserFactory factory = SAXParserFactory.newInstance();
+        // BIEN: Desactivar la resolución de esquemas remotos y procesamiento de DTDs en SAX
+        factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        SAXParser parser = factory.newSAXParser();
+        parser.parse(input, new DefaultHandler());
+    }
+}
+PA-06-05-1091: Inyección XXE en PHP usando SimpleXMLElement
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Bloqueo de la inyección de entidades en microservicios monolíticos PHP mediante la inhabilitación del motor libxml subyacente.
+Código Vulnerable (PHP)
+PHP
+// MAL: El constructor SimpleXMLElement carga directamente un string XML.
+// Si el entorno libxml permite entidades, se procesará el archivo exponiendo recursos del servidor de forma directa.
+$xmlPayload = $_POST['xml_payload'];
+// Vulnerable: Procesamiento implícito de entidades definidas en el string XML
+$xmlElement = new SimpleXMLElement($xmlPayload); 
+echo "Elemento: " . $xmlElement->title;
+Código Optimizado (PHP)
+PHP
+// BIEN: Configurar de forma explícita el entorno libxml antes del procesamiento
+// y usar constantes seguras para restringir la inclusión de DTDs.
+$xmlPayload = $_POST['xml_payload'];
+if (\PHP_VERSION_ID < 80000) {
+    libxml_disable_entity_loader(true); // Desactivar resolución externa
+}
+// Configurar el recolector de errores internos para no fugar información de diagnóstico
+libxml_use_internal_errors(true);
+try {
+    // BIEN: Utilizar banderas explícitas que prohíben el procesamiento de entidades externas (LIBXML_NONET, LIBXML_NOENT)
+    $xmlElement = new SimpleXMLElement($xmlPayload, LIBXML_NONET | LIBXML_NOENT | LIBXML_DTDLOAD);
+    if ($xmlElement === false) {
+        throw new Exception("Payload XML mal formado.");
+    }
+    echo "Elemento seguro: " . htmlspecialchars($xmlElement->title, ENT_QUOTES, 'UTF-8');
+} catch (Exception $e) {
+    libxml_clear_errors();
+    throw new SecurityException("Intento de ataque de inyección XML detectado.");
+}
+PA-06-05-1092: Resolución de Entidades Externas XML en Python con xml.sax
+Severidad: Alta
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Aseguramiento de analizadores basados en eventos de Python contra fugas de información.
+Código Vulnerable (Python)
+Python
+# MAL: El lector SAX de la librería estándar 'xml.sax' viene configurado
+# para resolver referencias externas si se le proveen entradas de fuentes no confiables de forma directa.
+import xml.sax
+def run_parser_vulnerable(xml_string):
+    handler = xml.sax.ContentHandler()
+    # Vulnerable: El analizador creado por defecto procesa entidades sin deshabilitarlas activamente
+    parser = xml.sax.make_parser()
+    parser.setContentHandler(handler)
+    parser.feed(xml_string)
+Código Optimizado (Python)
+Python
+# BIEN: Desactivar explícitamente los resolvedores de entidades externas de los metadatos de configuración de SAX.
+import xml.sax
+from xml.sax.handler import feature_external_ges, feature_external_pes
+def run_parser_secure(xml_string):
+    handler = xml.sax.ContentHandler()
+    parser = xml.sax.make_parser()
+    # BIEN: Modificar los flags del parseador para prohibir entidades generales y de parámetros
+    parser.setFeature(feature_external_ges, False)
+    parser.setFeature(feature_external_pes, False)
+    # Definir un resolvedor de entidades vacío para garantizar el bloqueo de peticiones externas
+    parser.setEntityResolver(xml.sax.handler.EntityResolver())
+    parser.setContentHandler(handler)
+    parser.feed(xml_string)
+PA-06-05-1093: Configuración Insegura de XmlTextReader en .NET con DtdProcessing.Parse
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Prevención de secuestro de control del runtime y denegación de servicio por recursión infinita de esquemas XML.
+Código Vulnerable (C#)
+C#
+// MAL: Configurar la propiedad DtdProcessing en 'DtdProcessing.Parse' habilita de forma explícita
+// la lectura y compilación de directivas DTD locales o externas, exponiendo la API a vectores XXE.
+using System.IO;
+using System.Xml;
+public class ConfigReader
+{
+    public static void ReadData(Stream stream)
+    {
+        XmlTextReader reader = new XmlTextReader(stream);
+        // Vulnerable: Permite el análisis explícito de declaraciones DTD maliciosas
+        reader.DtdProcessing = DtdProcessing.Parse; 
+        while (reader.Read()) {
+            // Lógica interna
+        }
+    }
+}
+Código Optimizado (C#)
+C#
+// BIEN: Configurar 'DtdProcessing.Prohibit' o 'DtdProcessing.Ignore' para descartar
+// de forma automática cualquier payload que defina o requiera procesamiento de esquemas de datos estructurados.
+using System.IO;
+using System.Xml;
+public class ConfigReaderSecure
+{
+    public static void ReadDataSecure(Stream stream)
+    {
+        // BIEN: Utilizar el creador seguro XmlReader con una configuración de bloqueo total
+        XmlReaderSettings settings = new XmlReaderSettings
+        {
+            // Bloquea por completo cualquier inclusión de DTDs en el documento de entrada
+            DtdProcessing = DtdProcessing.Prohibit, 
+            XmlResolver = null // Evita que se realicen solicitudes HTTP/FTP salientes
+        };
+        using (XmlReader reader = XmlReader.Create(stream, settings))
+        {
+            while (reader.Read()) {
+                // Lógica interna segura
+            }
+        }
+    }
+}
+PA-06-05-1094: Vulnerabilidad XXE e Inyección XSLT en Java usando TransformerFactory
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Bloqueo de ejecuciones arbitrarias de código del sistema por renderizado dinámico de hojas de estilo (XSLT).
+Código Vulnerable (Java)
+Java
+// MAL: TransformerFactory procesa hojas de estilo XML sin mitigar o apagar el uso de recursos externos.
+// Un atacante puede definir directivas XSLT maliciosas que ejecuten código local mediante scripts embebidos en el payload XML.
+package com.governance.audit.xml;
+import javax.xml.transform.Transformer;
+import javax.xml.transform.TransformerFactory;
+import javax.xml.transform.stream.StreamResult;
+import javax.xml.transform.stream.StreamSource;
+import java.io.StringReader;
+import java.io.StringWriter;
+public class XsltTransformerVulnerable {
+    public String transformData(String xmlInput, String xsltInput) throws Exception {
+        TransformerFactory factory = TransformerFactory.newInstance();
+        // Vulnerable: Carga recursos remotos y permite scripts maliciosos inline
+        Transformer transformer = factory.newTransformer(new StreamSource(new StringReader(xsltInput)));
+        StringWriter writer = new StringWriter();
+        transformer.transform(new StreamSource(new StringReader(xmlInput)), new StreamResult(writer));
+        return writer.toString();
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Habilitar de manera estricta el procesamiento seguro (XMLConstants.FEATURE_SECURE_PROCESSING)
+// en la factoría y desactivar el acceso a protocolos de red para stylesheets.
+package com.governance.audit.xml;
+import javax.xml.XMLConstants;
+import javax.xml.transform.Transformer;
+import javax.xml.transform.TransformerFactory;
+import javax.xml.transform.stream.StreamResult;
+import javax.xml.transform.stream.StreamSource;
+import java.io.StringReader;
+import java.io.StringWriter;
+public class XsltTransformerSecure {
+    public String transformDataSecure(String xmlInput, String xsltInput) throws Exception {
+        TransformerFactory factory = TransformerFactory.newInstance();
+        // BIEN: Configurar límites estrictos de memoria y denegar la ejecución de funciones externas/scripts inline
+        factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+        // BIEN: Bloquear de forma explícita el acceso a recursos del sistema y endpoints remotos
+        factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+        factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_STYLESHEET, "");
+        Transformer transformer = factory.newTransformer(new StreamSource(new StringReader(xsltInput)));
+        StringWriter writer = new StringWriter();
+        transformer.transform(new StreamSource(new StringReader(xmlInput)), new StreamResult(writer));
+        return writer.toString();
+    }
+}
+PA-06-05-1095: Exposición a XXE indirecto en Node.js mediante el uso inseguro de la librería xml2js
+Severidad: Alta
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Reducción del vector de inyección indirecta mediante la inhabilitación del procesamiento de atributos de entidades en el ecosistema del framework.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: El módulo 'xml2js' si se alimenta con un XML que contiene definiciones DTD
+// puede llegar a procesar o propagar estas definiciones si el parser subyacente de SAX (sax-js)
+// está configurado de forma permisiva o hereda referencias globales de objetos.
+const xml2js = require('xml2js');
+function parseConfigVulnerable(xmlPayload) {
+    const parser = new xml2js.Parser();
+    // Vulnerable: No valida la presencia previa de etiquetas de control DOCTYPE ni restringe la profundidad
+    parser.parseString(xmlPayload, (err, result) => {
+        if (err) throw err;
+        console.log(result);
+    });
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Implementar un validador que detecte y rechace la presencia de etiquetas DTD/ENTITY
+// antes de pasar el payload al parser de xml2js, garantizando la seguridad en profundidad.
+const xml2js = require('xml2js');
+function parseConfigSecure(xmlPayload) {
+    // BIEN: Inspección estricta para bloquear inyecciones directas o ciegas
+    const docTypeRegex = /<!DOCTYPE|<!ENTITY/i;
+    if (docTypeRegex.test(xmlPayload)) {
+        throw new Error("Estructura XML prohibida: Declaración de DTD o Entidades externas no permitida.");
+    }
+    // Configuración con límites de seguridad del parser
+    const parser = new xml2js.Parser({
+        explicitArray: false,
+        ignoreAttrs: true // Reduce vectores secundarios de polución de propiedades
+    });
+    parser.parseString(xmlPayload, (err, result) => {
+        if (err) {
+            throw new Error("Error en la estructura del documento XML.");
+        }
+        return result;
+    });
+}
+PA-06-05-1096: Inyección XXE en Java usando SchemaFactory (Esquemas de Validación XML)
+Severidad: Alta
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Prevención de SSRF por descarga remota de esquemas de validación de terceros (.xsd).
+Código Vulnerable (Java)
+Java
+// MAL: SchemaFactory es utilizado para compilar esquemas de validación .xsd.
+// Si se procesa un archivo xsd que declare recursos externos de forma directa,
+// el compilador resolverá las entidades y realizará llamadas arbitrarias a red.
+package com.governance.audit.xml;
+import javax.xml.XMLConstants;
+import javax.xml.validation.Schema;
+import javax.xml.validation.SchemaFactory;
+import java.io.File;
+public class SchemaValidatorVulnerable {
+    public Schema compileSchema(File schemaFile) throws Exception {
+        // Vulnerable: Permite la resolución de esquemas remotos e importaciones no validadas
+        SchemaFactory factory = SchemaFactory.newInstance(XMLConstants.W3C_XML_SCHEMA_NS_URI);
+        return factory.newSchema(schemaFile);
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Configurar explícitamente resolvedores vacíos y aplicar propiedades restrictivas
+// a la factoría de esquemas para bloquear la carga remota de recursos.
+package com.governance.audit.xml;
+import javax.xml.XMLConstants;
+import javax.xml.validation.Schema;
+import javax.xml.validation.SchemaFactory;
+import org.xml.sax.SAXNotRecognizedException;
+import org.xml.sax.SAXNotSupportedException;
+import java.io.File;
+public class SchemaValidatorSecure {
+    public Schema compileSchemaSecure(File schemaFile) throws Exception {
+        SchemaFactory factory = SchemaFactory.newInstance(XMLConstants.W3C_XML_SCHEMA_NS_URI);
+        try {
+            // BIEN: Configuración estricta de mitigación para impedir acceso a red y archivos del SO
+            factory.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+            factory.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+        } catch (SAXNotRecognizedException | SAXNotSupportedException e) {
+            throw new SecurityException("No se pudieron configurar las restricciones del compilador de esquemas.", e);
+        }
+        return factory.newSchema(schemaFile);
+    }
+}
+PA-06-05-1097: Enforzamiento del uso de defusedxml en Python
+Severidad: Alta
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Garantía de protección de forma nativa contra inyección XXE, Billion Laughs y sobrecarga de CPU en todo el entorno Python.
+Código Vulnerable (Python)
+Python
+# MAL: Utilizar parsers estándar como xml.etree.ElementTree o xml.dom.minidom con fuentes externas,
+# ya que carecen de mitigaciones automáticas contra ataques de denegación de servicio (Billion Laughs)
+# o resolución silenciosa de entidades en múltiples arquitecturas.
+import xml.etree.ElementTree as ET
+def process_untrusted_xml(xml_data):
+    # Vulnerable por diseño de la biblioteca estándar de Python
+    root = ET.fromstring(xml_data)
+    return root.attrib
+Código Optimizado (Python)
+Python
+# BIEN: Implementar la biblioteca 'defusedxml', diseñada de forma específica
+# para mitigar todas las vulnerabilidades de entidades y DoS en parsers estándar de Python.
+import defusedxml.ElementTree as SafeET
+from defusedxml.common import EntitiesForbidden
+def process_untrusted_xml_secure(xml_data):
+    try:
+        # BIEN: Parseo seguro inmune a XXE y bombas XML recursivas de forma nativa
+        root = SafeET.fromstring(xml_data)
+        return root.attrib
+    except EntitiesForbidden as e:
+        # Registro automático del intento de intrusión en telemetría
+        log_security_threat("Intento de inyección XXE mediante el uso de entidades prohibidas.")
+        raise ValueError("Operación cancelada debido a una violación de seguridad en el payload XML.")
+def log_security_threat(msg):
+    print(f"[SECURITY THREAT] {msg}")
+PA-06-05-1098: Denegación de Servicio por Profundidad Recursiva en C++ usando TinyXML2
+Severidad: Media
+Mapeo CWE: CWE-776 (Improper Restriction of Entity Reference)
+Métricas Operacionales: Prevención de desbordamiento de pila (Stack Overflow) en aplicaciones de bajo nivel embebidas al procesar documentos XML anidados.
+Código Vulnerable (C++)
+C++
+// MAL: TinyXML2 no resuelve entidades externas por diseño, pero es vulnerable a pánicos del sistema
+// por agotamiento de memoria o desbordamiento de pila debido a llamadas recursivas profundas
+// si el payload entrante tiene un nivel de anidación extremo (ej. 10,000 etiquetas abiertas recursivamente).
+#include <tinyxml2.h>
+#include <iostream>
+using namespace tinyxml2;
+void load_xml_metadata_vulnerable(const char* raw_xml) {
+    XMLDocument doc;
+    // Vulnerable: Carga el string sin verificar la profundidad física del contenido
+    doc.Parse(raw_xml); 
+}
+Código Optimizado (C++)
+C++
+// BIEN: Implementar un analizador de profundidad rápido antes de instanciar el analizador XML
+// para limitar el anidamiento máximo de etiquetas abiertas a un nivel tolerable de negocio.
+#include <tinyxml2.h>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+void load_xml_metadata_secure(const std::string& raw_xml) {
+    // BIEN: Validar la profundidad máxima de anidación de etiquetas XML antes del parsing
+    int depth = 0;
+    int max_depth = 50; // Umbral de negocio más que suficiente para estructuras válidas
+    for (size_t i = 0; i < raw_xml.length(); ++i) {
+        if (raw_xml[i] == '<' && i + 1 < raw_xml.length()) {
+            if (raw_xml[i + 1] != '/' && raw_xml[i + 1] != '!' && raw_xml[i + 1] != '?') {
+                depth++;
+                if (depth > max_depth) {
+                    throw std::runtime_error("Peligro de seguridad: Exceso en la profundidad máxima de anidación XML.");
+                }
+            } else if (raw_xml[i + 1] == '/') {
+                depth--;
+            }
+        }
+    }
+    tinyxml2::XMLDocument doc;
+    doc.Parse(raw_xml.c_str());
+}
+PA-06-05-1099: Procesamiento XML Inseguro en Ruby con Nokogiri
+Severidad: Alta
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Bloqueo de fuga de rutas de entorno locales de desarrollo y microservicios en producción.
+Código Vulnerable (Ruby)
+Ruby
+# MAL: Invocar el parsing con opciones de carga remota (DTDLOAD) y permitir el reemplazo
+# de entidades sin aislamiento de red activa en Nokogiri.
+require 'nokogiri'
+def parse_report_vulnerable(xml_data)
+  # Vulnerable: Habilita el procesamiento de entidades e importación de esquemas de red
+  doc = Nokogiri::XML(xml_data) do |config|
+    config.noent.nonet # noent permite la expansión interna de entidades
+  end
+  doc.to_s
+end
+Código Optimizado (Ruby)
+Ruby
+# BIEN: Utilizar configuraciones restrictivas de Nokogiri (strict, nonet, noent desactivado)
+# para evitar que el analizador evalúe variables del sistema de archivos local.
+require 'nokogiri'
+def parse_report_secure(xml_data)
+  # BIEN: Bloquear explícitamente cualquier llamada a red externa y la expansión de entidades
+  doc = Nokogiri::XML(xml_data) do |config|
+    config.strict.nonet
+    config.options |= Nokogiri::XML::ParseOptions::NOENT_OFF # Deshabilita reemplazo de entidades
+  end
+  # Validación estricta del resultado
+  if doc.errors.any?
+    raise SecurityError, "Error de análisis estructural en el documento XML."
+  end
+  doc.to_s
+end
+PA-06-05-1100: Vulnerabilidad XXE en Spring Boot (Java) al usar Jaxb2Marshaller
+Severidad: Crítica
+Mapeo CWE: CWE-611 (Improper Restriction of XML External Entity Reference)
+Métricas Operacionales: Erradicación del secuestro de peticiones internas (SSRF) en APIs de Spring que utilicen mapeadores JAXB heredados.
+Código Vulnerable (Java)
+Java
+// MAL: El Jaxb2Marshaller de Spring por defecto si no se le configuran filtros explícitos
+// procesará cualquier flujo XML entrante mediante un motor interno expuesto a entidades externas.
+package com.governance.audit.xml;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.oxm.jaxb.Jaxb2Marshaller;
+@Configuration
+public class JaxbConfiguration {
+    @Bean
+    public Jaxb2Marshaller marshallerVulnerable() {
+        Jaxb2Marshaller marshaller = new Jaxb2Marshaller();
+        marshaller.setContextPath("com.governance.audit.model");
+        // Vulnerable: La instancia creada no contiene bloqueos para DTDs ni entidades externas
+        return marshaller;
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Configurar e inyectar de manera explícita propiedades seguras de procesamiento XML
+// (XMLInputFactory o XMLReader) dentro del Marshaller de Spring para desactivar la inyección de entidades.
+package com.governance.audit.xml;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.oxm.jaxb.Jaxb2Marshaller;
+import java.util.HashMap;
+import java.util.Map;
+@Configuration
+public class JaxbConfigurationSecure {
+    @Bean
+    public Jaxb2Marshaller marshallerSecure() {
+        Jaxb2Marshaller marshaller = new Jaxb2Marshaller();
+        marshaller.setContextPath("com.governance.audit.model");
+        // BIEN: Configurar de forma estricta las propiedades de marshalling para bloquear procesamiento externo
+        Map<String, Object> properties = new HashMap<>();
+        properties.put("javax.xml.stream.XMLInputFactory.supportDTD", false);
+        properties.put("javax.xml.stream.XMLInputFactory.isSupportingExternalEntities", false);
+        marshaller.setMarshallerProperties(properties);
+        return marshaller;
+    }
+}

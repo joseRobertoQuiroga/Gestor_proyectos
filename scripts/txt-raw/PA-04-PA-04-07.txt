@@ -1,0 +1,460 @@
+﻿Subdominio 4.7: Manejo de Errores, Registro de Eventos (Logging) y Auditoría (PA-04-07-721 a 740)
+Este subdominio establece las especificaciones técnicas obligatorias para la implementación de un sistema robusto de gestión de excepciones, generación de logs de auditoría y monitoreo activo en producción, asegurando que no se expongan datos del sistema y que las actividades maliciosas queden registradas bajo el estándar de producción extrema (RULE-0001).
+PA-04-07-721: Exposición de Trazas de Error Detalladas (Stack Trace Leakage)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-209 (Generation of Error Message Containing Sensitive Information)
+Métricas Operacionales: Reducción a 0% de respuestas HTTP con volcados de código, consultas SQL fallidas o trazas de ejecución en el cliente.
+1. Contexto y Detalle Técnico
+La exposición de trazas de error de ejecución internas (stack traces), variables del sistema, rutas de directorios locales o detalles sintácticos de bases de datos proporciona a los atacantes un mapa detallado del backend. Esto facilita el descubrimiento de vulnerabilidades y componentes desactualizados. Se debe centralizar la captura de excepciones para retornar un identificador genérico de incidente (ticket ID) al cliente y escribir el detalle real en los logs del servidor.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar un manejador global de excepciones (Global Exception Handler) en el framework para interceptar cualquier fallo no controlado.
+[ ] Garantizar que las respuestas de error destinadas al usuario tengan un formato unificado y neutro, libre de nombres de clases, funciones o archivos.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / Express)
+JavaScript
+// MAL: El middleware de error por defecto expone el objeto 'err' completo al cliente
+app.use((err, req, res, next) => {
+    res.status(500).json({ 
+        error: err.message, 
+        stack: err.stack // ERROR: Muestra la arquitectura del código al exterior
+    });
+});
+Código Optimizado (Node.js / Express)
+TypeScript
+import { Request, Response, NextFunction } from 'express';
+import { v4 as uuidv4 } from 'uuid';
+import { logger } from './logger';
+// BIEN: Interceptor global que sanitiza la salida y registra el error con un ID de trazabilidad
+app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+    const errorReferenceId = uuidv4();
+    // 1. Registrar el detalle real de la traza de forma interna y aislada
+    logger.error(`Error de Sistema [ID: ${errorReferenceId}]: ${err.message}`, {
+        stack: err.stack,
+        path: req.path,
+        method: req.method
+    });
+    // 2. Retornar una respuesta neutral y de formato seguro para el consumo público
+    res.status(500).json({
+        status: "Error",
+        message: "Ha ocurrido un error interno en el servidor.",
+        referenceId: errorReferenceId // Útil para que soporte técnico ubique el log interno
+    });
+});
+PA-04-07-722: Falta de Logs en Eventos Críticos de Seguridad (Inadequate Audit Logging)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-778 (Insufficient Logging)
+Métricas Operacionales: Registrar el 100% de los intentos fallidos de autenticación, cambios de privilegios y accesos a datos altamente sensibles.
+1. Contexto y Detalle Técnico
+Un sistema que no documenta los eventos críticos de seguridad actúa a ciegas. Si ocurre un incidente, resulta imposible realizar análisis forenses o identificar el alcance de la brecha. Se exige registrar de manera estructurada los hitos de autenticación, cambios en autorizaciones, accesos a información confidencial y modificaciones en los estados de configuración del sistema.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Registrar el evento con la siguiente metadata mínima: quién (ID de usuario o IP), qué (acción), cuándo (marca de tiempo confiable) y el resultado (éxito/fallo).
+[ ] Prohibir el registro de contraseñas, tokens de sesión o números de tarjetas bancarias en dichos eventos de auditoría.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python)
+Python
+import logging
+from datetime import datetime, timezone
+# BIEN: Función estandarizada para registrar eventos de auditoría críticos de forma consistente
+def log_security_event(user_id: str, action: str, ip_address: str, status: str, details: str):
+    audit_logger = logging.getLogger("security_audit")
+    # Formato estructurado JSON para facilitar su ingesta en un SIEM
+    event_payload = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "actor": user_id,
+        "action": action,
+        "source_ip": ip_address,
+        "status": status,
+        "details": details
+    }
+    audit_logger.warning(event_payload) # Nivel de severidad apropiado para auditorías de seguridad
+PA-04-07-723: Desincronización de Relojes del Sistema (Clock Desynchronization / Missing NTP)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-361 (Time and State)
+Métricas Operacionales: Mantener la desviación temporal de los logs de la infraestructura por debajo de 50 milisegundos respecto a la hora universal coordinada.
+1. Contexto y Detalle Técnico
+Si los servidores de aplicación y las bases de datos no sincronizan sus relojes mediante el protocolo NTP (Network Time Protocol), las marcas de tiempo (timestamps) diferirán entre componentes. Esto imposibilita la correlación de eventos de red y registros de accesos durante una auditoría forense ante un incidente de seguridad.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar y habilitar de forma mandatoria un daemon de sincronización horaria (como chrony o ntpd) apuntando a servidores NTP seguros de referencia mundial.
+[ ] Utilizar marcas de tiempo de alta precisión formateadas bajo el estándar ISO 8601 en UTC para todos los logs.
+3. Plantilla de Mitigación y Corrección
+Comando de Configuración (Debian/Ubuntu Server)
+Bash
+# BIEN: Instalar y verificar la sincronización estricta del reloj del sistema vía Chrony
+sudo apt install chrony -y
+sudo chronyc tracking
+PA-04-07-724: Almacenamiento Local de Logs con Permisos de Escritura Abiertos (Insecure Log Permissions)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-732 (Incorrect Permission Assignment for Critical Resource)
+Métricas Operacionales: Reducción a 0% de los archivos de registro locales modificables por usuarios del sistema no privilegiados.
+1. Contexto y Detalle Técnico
+Si los archivos de registro locales de la aplicación poseen permisos de lectura o escritura permisivos, procesos o usuarios locales maliciosos del servidor podrían borrar, modificar o inyectar logs falsos para ocultar evidencia de un compromiso. Los archivos de log deben ser de solo lectura para el sistema central de logs y no manipulables por el usuario del runtime de la aplicación.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar los permisos de los directorios de logs a permisos restrictivos estricto (ej. 0640 o 0600).
+[ ] Asegurar que el propietario del proceso del servidor no sea el mismo que el propietario del archivo final de logs históricos.
+3. Plantilla de Mitigación y Corrección
+Comando de Configuración (Linux Bash)
+Bash
+# BIEN: Modificar los permisos de los directorios de trazas para evitar manipulación externa
+sudo chown -R root:appgroup /var/log/mycorp-app/
+sudo chmod 750 /var/log/mycorp-app/
+sudo chmod 640 /var/log/mycorp-app/*.log
+PA-04-07-725: Ausencia de Almacenamiento Centralizado de Logs de Auditoría (No Centralized Logging)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-778 (Insufficient Logging)
+Métricas Operacionales: Expatriación y transmisión del 100% de los logs de seguridad a un entorno aislado e inmutable en menos de 10 segundos.
+1. Contexto y Detalle Técnico
+Si los registros permanecen exclusivamente en los servidores web locales de manera persistente, un atacante que obtenga privilegios de administrador (root) en dicha máquina podrá limpiar las bitácoras lógicas locales para eliminar la evidencia de su actividad. Se exige el reenvío inmediato y cifrado de los registros hacia una ubicación centralizada de almacenamiento (SIEM, syslog seguro o depósitos de almacenamiento aislados).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Emplear agentes ligeros de recolección de logs (como FluentBit, Filebeat o Vector) para canalizar las trazas de forma asíncrona hacia repositorios seguros.
+[ ] Asegurar la transmisión de logs mediante protocolos seguros de transporte cifrado (Syslog sobre TLS o HTTPS).
+3. Plantilla de Mitigación y Corrección
+Configuración de Reenvío Seguro (Vector Agent - vector.yaml)
+YAML
+# BIEN: Configuración para exfiltrar logs de forma asíncrona hacia un repositorio aislado
+sources:
+  app_logs:
+    type: "file"
+    include: ["/var/log/mycorp-app/*.log"]
+sinks:
+  siem_central:
+    type: "http"
+    inputs: ["app_logs"]
+    uri: "https://siem-collector.internal.mycorp.com/v1/logs"
+    encoding:
+      codec: "json"
+    tls:
+      verify_certificate: true
+PA-04-07-726: Rotación Deficiente de Archivos de Registro (Inadequate Log Rotation)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Evitar fallos de servicio de producción por desbordamiento de espacio en disco debido a logs infinitos.
+1. Contexto y Detalle Técnico
+La falta de políticas de rotación de logs de la aplicación de producción genera un incremento sin límites en el consumo de disco duro, derivando en caídas por falta de espacio de almacenamiento físico. Asimismo, facilita que un atacante sature el disco provocando una denegación de servicio (DoS) voluntaria.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Establecer un mecanismo de rotación periódica de archivos de logs basado en tamaño máximo de archivo y antigüedad.
+3. Plantilla de Mitigación y Corrección
+Configuración de Rotación (Logrotate - /etc/logrotate.d/mycorp-app)
+Plaintext
+# BIEN: Configuración de rotación segura con compresión para evitar desbordamientos de disco
+/var/log/mycorp-app/*.log {
+    daily
+    rotate 14
+    size 100M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 appuser appgroup
+}
+PA-04-07-727: Registro de Parámetros de Consultas Sensibles en Logs de Base de Datos (Database Log Leaks)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-532 (Insertion of Sensitive Information into Log File)
+Métricas Operacionales: Garantizar la ausencia de sentencias SQL con parámetros crudos sensibles expuestos en los registros de depuración de la base de datos.
+1. Contexto y Detalle Técnico
+Las bases de datos relacionales permiten habilitar opciones de depuración profunda (como log_statement = 'all') que registran todas las consultas entrantes. Si las consultas del backend concatenan texto de forma insegura o la base de datos registra los parámetros vinculados de las consultas de inicio de sesión, las contraseñas planas de los usuarios quedarán expuestas en las bitácoras lógicas de la propia base de datos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Deshabilitar el logging de consultas generales completas que involucren tablas con información sensible (como credenciales de usuario) en entornos productivos.
+3. Plantilla de Mitigación y Corrección
+Configuración del Motor de Base de Datos (PostgreSQL - postgresql.conf)
+Ini, TOML
+# BIEN: Limitar el logging de comandos SQL a DDL o cambios estructurales críticos
+# Evitar 'all' para que no guarde los payloads de 'INSERT' o 'SELECT' de datos sensibles en disco
+log_statement = 'ddl' 
+PA-04-07-728: Excepciones No Controladas que Causan Fugas de Recursos de Sistema (Resource Leak on Exception)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-775 (Missing Release of File Descriptor or Directory Stream after Exception)
+Métricas Operacionales: Mantener en 0 el recuento de fugas de sockets o descriptores de archivos durante estados de error.
+1. Contexto y Detalle Técnico
+Cuando ocurre un error o excepción lúdica antes de que se liberen los recursos asignados (tales como conexiones de base de datos, manejadores de archivos locales o sockets de red), estos pueden permanecer abiertos e inutilizables en memoria. Eventualmente, esto consume los descriptores de archivos disponibles en el sistema operativo, paralizando la aplicación.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar el uso de estructuras de liberación garantizada como bloques try-with-resources (Java), bloques using (C#) o sentencias with (Python).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java)
+Java
+// MAL: Si ocurre un error al leer el archivo, la conexión del stream de red nunca se cierra
+public void readData(String path) throws IOException {
+    FileInputStream stream = new FileInputStream(path);
+    int data = stream.read();
+    // Si falla la línea previa, el descriptor se fuga permanentemente
+    stream.close();
+}
+Código Optimizado (Java)
+Java
+// BIEN: Autocierre forzado de recursos mediante la estructura try-with-resources
+import java.io.FileInputStream;
+import java.io.IOException;
+public class ResourceHandler {
+    public void readDataSecure(String path) {
+        // El recurso implementa AutoCloseable y se liberará sin importar excepciones intermedias
+        try (FileInputStream stream = new FileInputStream(path)) {
+            int data = stream.read();
+        } catch (IOException e) {
+            // Manejar la excepción de forma segura
+        }
+    }
+}
+PA-04-07-729: Manipulación del Formato de Logs mediante Entradas de Control (Log Sanitization Failure)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-117 (Improper Output Sanitization for Logs)
+Métricas Operacionales: Filtrar el 100% de caracteres especiales o de escape terminal antes de registrar datos dinámicos.
+1. Contexto y Detalle Técnico
+Un vector de ataque consiste en enviar comandos de escape de terminal (ANSI escape codes) o caracteres especiales dentro de los inputs de usuario. Si estos se escriben de forma cruda en los logs, un atacante podría corromper la representación visual de la terminal de administración o explotar debilidades lógicas de parseadores de bitácoras basados en comandos regex.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Reemplazar caracteres no imprimibles y códigos de color de terminal de los inputs dinámicos de usuario que ingresan a los logs.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Limpieza preventiva de parámetros dinámicos que se inyectan en logs
+export function sanitizeLogData(input: string): string {
+    // Eliminar saltos de línea (CRLF) para evitar inyecciones de líneas falsas en logs
+    const noNewLines = input.replace(/[\r\n]+/g, ' ');
+    // Escapar caracteres html y remover elementos de control no estándar
+    return noNewLines.replace(/[^\w\s@.-]/gi, '');
+}
+PA-04-07-730: Deshabilitación Insegura de SSL/TLS en Controladores de Conexión a Base de Datos (Insecure DB Connection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: Forzar el 100% de canales encriptados TLS para conexiones internas entre el backend y los clústeres de base de datos.
+1. Contexto y Detalle Técnico
+Deshabilitar la verificación de certificados TLS en los adaptadores de bases de datos de producción (usando opciones como sslmode=disable o rejectUnauthorized=false) anula la protección contra ataques de intermediario (MitM). Esto permite interceptar credenciales de base de datos o paquetes de consultas en texto plano dentro de la propia red interna de la nube.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar el modo SSL/TLS a verificaciones estrictas (verify-full o rejectUnauthorized: true).
+[ ] Proveer al contenedor de la aplicación los archivos CA (Certificate Authority) correctos del cluster de base de datos.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / pg-pool)
+TypeScript
+import { Pool } from 'pg';
+import * as fs from 'fs';
+// BIEN: Configuración estricta que exige y verifica el certificado CA del servidor de base de datos
+const pool = new Pool({
+  user: process.env.DB_USER,
+  host: process.env.DB_HOST,
+  database: process.env.DB_NAME,
+  password: process.env.DB_PASSWORD,
+  port: 5432,
+  ssl: {
+    rejectUnauthorized: true, // No permite conexiones sin certificado verificado
+    ca: fs.readFileSync('/certs/db-ca.pem').toString() // Ruta de la autoridad de confianza
+  }
+});
+PA-04-07-731: Exposición de Métricas de Monitoreo Internas sin Autenticación (Exposed Metrics Endpoints)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-200 (Exposure of Sensitive Information to an Unauthorized Actor)
+Métricas Operacionales: Denegar el acceso público a endpoints de recolección de telemetría (como Prometheus o Spring Actuator).
+1. Contexto y Detalle Técnico
+Las herramientas de telemetría y monitoreo de backend (ej. /actuator/prometheus o /metrics) exponen información altamente sensible. Esta incluye el consumo de CPU de la máquina host, estadísticas del recolector de basura (garbage collector), descriptores abiertos de archivos y rutas internas de dependencias de la infraestructura, lo cual puede ser utilizado para planificar ataques.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Proteger los endpoints de métricas de telemetría mediante autenticación básica o tokens robustos.
+[ ] Restringir las peticiones entrantes a dichos endpoints de monitorización de forma exclusiva para la red interna o balanceadores seguros.
+3. Plantilla de Mitigación y Corrección
+Configuración de Mitigación (Spring Boot Security)
+Java
+// BIEN: Exponer endpoints de monitoreo solo a conexiones que cumplan con autenticación robusta
+@Bean
+public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+    http
+        .authorizeHttpRequests(authorize -> authorize
+            .requestMatchers("/actuator/**").hasRole("MONITORING_SYSTEM")
+            .anyRequest().authenticated()
+        )
+        .httpBasic(Customizer.withDefaults());
+    return http.build();
+}
+PA-04-07-732: Generación Ineficiente de Identificadores de Correlación (Weak Trace IDs)
+Severidad: BAJA (Low)
+Mapeo CWE: CWE-330 (Use of Insufficiently Random Values)
+Métricas Operacionales: Garantizar que el identificador de correlación utilice un formato de entropía segura (mínimo UUIDv4).
+1. Contexto y Detalle Técnico
+Los identificadores de correlación vinculan las peticiones que atraviesan múltiples microservicios. Si estos IDs se generan mediante métodos deterministas o secuenciales, los atacantes pueden adivinar la secuencia de peticiones anteriores. Esto les permite reconstruir flujos de llamadas o correlacionar logs internos a través de ataques de sincronización temporal.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar un generador de números pseudoaleatorios criptográficamente seguro (CSPRNG) para la asignación de IDs de correlación.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go)
+Go
+package main
+import (
+"crypto/rand"
+"fmt"
+)
+// BIEN: Función CSPRNG nativa para la generación de identificadores de seguimiento únicos
+func GenerateCorrelationID() (string, error) {
+b := make([]byte, 16)
+_, err := rand.Read(b)
+if err != nil {
+return "", err
+}
+// Formatear como UUIDv4 estándar de alta entropía
+return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:]), nil
+}
+PA-04-07-733: Uso Inseguro de Consola Estándar para Logs en Entornos Multihilo (Synchronous System.out Leaks)
+Severidad: BAJA (Low) / MEDIA (Medium)
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Reducción a 0 del uso de métodos sincrónicos como System.out.println o console.log en el backend productivo.
+1. Contexto y Detalle Técnico
+El uso directo de métodos de consola síncronos genera bloqueos (thread blocking) en entornos de alta concurrencia. Al ser bloqueantes, reducen drásticamente el rendimiento del sistema operativo bajo cargas intensas de solicitudes y exponen la salida a depósitos genéricos e inseguros.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar librerías de registro asíncronas con buffers administrados (como Logback o Winston).
+3. Plantilla de Mitigación y Corrección
+Configuración de Mitigación (Java Logback - logback.xml)
+XML
+<!-- BIEN: Redirigir trazas de forma asíncrona para prevenir bloqueos de CPU en producción -->
+<configuration>
+    <appender name="FILE" class="ch.qos.logback.core.FileAppender">
+        <file>/var/log/app/output.log</file>
+        <encoder>
+            <pattern>%d{yyyy-MM-dd HH:mm:ss.SSS} [%thread] %-5level %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+    <appender name="ASYNC" class="ch.qos.logback.classic.AsyncAppender">
+        <appender-ref ref="FILE" />
+        <queueSize>512</queueSize>
+        <discardingThreshold>0</discardingThreshold>
+    </appender>
+    <root level="INFO">
+        <appender-ref ref="ASYNC" />
+    </root>
+</configuration>
+PA-04-07-734: Divulgación de Credenciales de Bases de Datos en Fallos de Inicialización (Startup Exception Leak)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-522 (Insufficiently Protected Credentials)
+Métricas Operacionales: Blindar la consola del contenedor evitando el volcado de cadenas de conexión en caso de fallos de inicialización del pool.
+1. Contexto y Detalle Técnico
+Durante el arranque de una aplicación, un error de conexión con la base de datos (por ejemplo, por host inalcanzable) puede provocar que los adaptadores de base de datos impriman en la salida estándar la cadena de conexión completa de origen, exponiendo usuarios, contraseñas y claves de acceso de los entornos de producción en los logs de la consola del orquestador (como Kubernetes o Docker).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Capturar cualquier excepción que ocurra durante la instanciación de la conexión del cliente a la base de datos para omitir la cadena cruda en el error devuelto al motor de logs del host.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js)
+TypeScript
+import { createConnection } from 'typeorm';
+// BIEN: Captura controlada del error de arranque para suprimir credenciales sensibles de la consola
+async function initializeDatabase() {
+    try {
+        await createConnection({
+            type: "postgres",
+            url: process.env.DATABASE_URL, // Cadena que incluye credenciales secretas
+            logging: false
+        });
+    } catch (error: any) {
+        // ERROR CONTROLADO: Impedir que se imprima 'error.message' o la url cruda
+        console.error("Fallo crítico: No se pudo establecer la conexión inicial con el motor de base de datos.");
+        process.exit(1); // Finalizar ejecución inmediatamente
+    }
+}
+PA-04-07-735: Procesamiento de Entrada No Sanitizada en Mensajes de Log de Formato (Log Injection Vulnerability)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-117 (Improper Output Sanitization for Logs)
+Métricas Operacionales: Impedir la ejecución de comandos de interpretación interna dentro del motor de logs.
+1. Contexto y Detalle Técnico
+Vulnerabilidad crítica evidenciada en incidentes históricos (como Log4Shell). Si el motor de logs de la aplicación de producción evalúa dinámicamente parámetros e instrucciones dentro de los mensajes de error recibidos de la entrada del usuario, un atacante puede inyectar instrucciones maliciosas para ejecutar código arbitrario a nivel de sistema de archivos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar versiones actualizadas de librerías de logs que no permitan la ejecución dinámica de búsquedas de red (como LDAP, JNDI o DNS) dentro del analizador del texto del log.
+3. Plantilla de Mitigación y Corrección
+Configuración del Runtime (Java JVM Argument)
+Bash
+# BIEN: Deshabilitar de forma absoluta la resolución de nombres de red dinámica en Log4j2
+java -Dlog4j2.formatMsgNoLookups=true -jar myapp.jar
+PA-04-07-736: Omisión de Registros de Auditoría para Cambios en Configuraciones de Seguridad (No Security Config Logs)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-778 (Insufficient Logging)
+Métricas Operacionales: Garantizar el registro inmutable de cualquier modificación que afecte el funcionamiento de los cortafuegos o controles de acceso lógicos.
+1. Contexto y Detalle Técnico
+Los cambios realizados por administradores de TI en configuraciones de cortafuegos de aplicaciones web (WAF), reglas de red o inhabilitación temporal de controles de seguridad deben tratarse con la máxima severidad. Si no se auditan, un administrador malicioso o una cuenta administrativa comprometida podrían deshabilitar las protecciones del sistema sin dejar rastro de su intrusión.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Registrar cualquier alteración que apague o flexibilice reglas de cortafuegos o permisos lógicos mediante flujos de auditoría inmutables.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go)
+Go
+package main
+import (
+"fmt"
+"time"
+)
+// BIEN: Auditores de configuración lúdica para registrar modificaciones de infraestructura
+func LogConfigurationChange(adminID string, ruleID string, changeType string) {
+timestamp := time.Now().UTC().Format(time.RFC3339)
+// Forzar salida directa de advertencia crítica para alertar de inmediato a los analistas de seguridad
+fmt.Printf("[ALERTA DE SEGURIDAD CRÍTICA] [%s] Admin: %s alteró la regla de seguridad: %s. Tipo: %s\n",
+timestamp, adminID, ruleID, changeType)
+}
+PA-04-07-737: Ausencia de Control de Alertas de Alta Densidad (Log Storm / Missing Rate Limiting on Logging)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Prevenir la saturación de espacio en los agentes de logging debido a bucles de logs causados por fallas repetitivas.
+1. Contexto y Detalle Técnico
+Un bucle infinito o un ataque automatizado de fuerza bruta puede provocar la generación masiva de millones de entradas de error de log en segundos (log storming). Esto no solo agota los límites de almacenamiento, sino que satura los canales de red de los agentes recolectores, bloqueando el procesamiento de eventos legítimos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar un mecanismo de limitación de tasa (rate limiter) en el emisor de logs de eventos repetitivos o de errores de comunicación.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python)
+Python
+from collections import defaultdict
+import time
+# Almacén temporal de control de frecuencia en memoria
+log_history = defaultdict(list)
+# BIEN: Filtro lógico para evitar la inundación de logs ante fallos recurrentes en un corto período de tiempo
+def rate_limited_log_error(component_name: str, message: str):
+    now = time.time()
+    # Limpiar eventos con antigüedad mayor a 60 segundos
+    log_history[component_name] = [t for t in log_history[component_name] if now - t < 60]
+    if len(log_history[component_name]) < 10:
+        log_history[component_name].append(now)
+        print(f"ERROR [{component_name}]: {message}")
+    elif len(log_history[component_name]) == 10:
+        log_history[component_name].append(now)
+        print(f"WARN [{component_name}]: Límite de logs alcanzado. Trazas adicionales serán silenciadas por 1 minuto.")
+PA-04-07-738: Omisión de Logs en Escalamiento de Privilegios Administrativos (Elevation Privilege Logging Failure)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-778 (Insufficient Logging)
+Métricas Operacionales: Auditoría exhaustiva en tiempo real ante la elevación de privilegios de usuario.
+1. Contexto y Detalle Técnico
+Cuando un usuario normal eleva de manera exitosa sus privilegios (por ejemplo, mediante suplantación de identidad autorizada, uso de tokens administrativos temporales o cambio de alcance del perfil), el proceso debe registrarse de manera mandatoria con un nivel de severidad de alarma de seguridad. Si se omite, los analistas de seguridad no tendrán visibilidad de la delegación de permisos críticos en producción.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Registrar de forma unívoca y con nivel de severidad crítico el identificador del usuario que solicita la elevación de permisos, los parámetros del target y la justificación o referencia del ticket asociado.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python)
+Python
+# BIEN: Auditoría explícita de elevación de privilegios en el backend
+def elevate_user_session(operator_id: str, target_user_id: str, reason: str):
+    # Registrar el evento antes de ejecutar el cambio en base de datos
+    logger.critical({
+        "event": "USER_PRIVILEGE_ELEVATION",
+        "operator": operator_id,
+        "target": target_user_id,
+        "justification": reason,
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    })
+    # Proceder con la asignación temporal
+    db.assign_temporary_admin_role(target_user_id)
+PA-04-07-739: Exposición de Direcciones IP Internas en Mensajes de Respuesta de Error (Internal IP Disclosure)
+Severidad: BAJA (Low)
+Mapeo CWE: CWE-200 (Exposure of Sensitive Information to an Unauthorized Actor)
+Métricas Operacionales: Excluir direcciones IP del espacio de direccionamiento privado de las respuestas HTTP expuestas al usuario.
+1. Contexto y Detalle Técnico
+Los errores que exponen direcciones IP privadas (ej. 10.x.x.x o 172.16.x.x) de la topología interna de la red de microservicios o servidores proxy facilitan a los atacantes el mapeo de la infraestructura interna de la nube corporativa, permitiéndoles enfocar ataques dirigidos en caso de vulnerabilidades de falsificación de peticiones del lado del servidor (SSRF).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar el backend para ocultar rutas IP internas o nombres de DNS privados en las salidas HTTP destinadas al cliente.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (TypeScript / Interceptor Express)
+TypeScript
+// BIEN: Reemplazar cualquier patrón de red interna antes de enviar la respuesta de error al cliente
+export function maskInternalNetworkInfo(errorMessage: string): string {
+    const privateIpPattern = /\b(10|127|172\.(1[6-9]|2[0-9]|3[0-1])|192\.168)\.\d{1,3}\.\d{1,3}\b/g;
+    return errorMessage.replace(privateIpPattern, "[INTERNAL_HOST]");
+}
+PA-04-07-740: Falta de Pruebas de Integridad en los Sistemas de Almacenamiento de Logs (Missing Log Integrity Check)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-353 (Missing Cryptographic Signature)
+Métricas Operacionales: Detección automatizada de intentos de alteración o borrado de registros históricos en los repositorios de centralización.
+1. Contexto y Detalle Técnico
+Si los logs almacenados en repositorios centrales se guardan de forma plana sin mecanismos de firma criptográfica o almacenamiento a nivel de bloque no reescribible (WORM - Write Once, Read Many), un atacante persistente con acceso al servidor de logs podría modificar directamente los archivos históricos de registro para eliminar las pruebas del ataque.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Emplear políticas de inmutabilidad basadas en hardware o configuración a nivel de nube (como AWS S3 Object Lock en modo Compliance).
+[ ] Firmar criptográficamente los bloques de logs periódicamente para garantizar su integridad.
+3. Plantilla de Mitigación y Corrección
+Configuración de Infraestructura de Nube (AWS CLI - Habilitación de Object Lock)
+Bash
+# BIEN: Crear un bucket S3 de logs con protección de inmutabilidad estricta (Object Lock)
+aws s3api create-bucket \
+    --bucket mycorp-security-audit-logs \
+    --region us-east-1 \
+    --object-lock-enabled-for-bucket

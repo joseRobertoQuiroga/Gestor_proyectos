@@ -1,0 +1,112 @@
+﻿Subdominio 3.6: Vulnerabilidades de Canales Laterales (Timing Attacks) en la Comparación de Firmas y Hashes (PA-03-06-501 a PA-03-06-520)
+Este subdominio evalúa la susceptibilidad de la aplicación a ataques de canales laterales basados en tiempo (Timing Attacks), específicamente durante la validación de firmas criptográficas (p. ej., HMAC), hashes, códigos de verificación de tokens y contraseñas, donde un proceso de comparación no constante puede revelar información sobre el secreto esperado.
+A continuación, se presentan los 20 puntos de control detallados para este subdominio:
+PA-03-06-501: Comparación No Constante de Firmas de Mensaje HMAC (Non-Constant Time HMAC Validation)
+Descripción: Validación de firmas criptográficas HMAC utilizando operadores de comparación estándar de strings u objetos (como el operador == o el método String.equals()) que terminan su ejecución en el primer byte o carácter que no coincide (fail-fast).
+Mecanismo de Fallo: Un atacante puede enviar firmas modificadas de manera incremental byte por byte y medir de forma precisa las diferencias de tiempo en la respuesta de la API (a nivel de micro o nanosegundos). Al encontrar el carácter correcto, el tiempo de procesamiento se incrementa sutilmente antes de fallar en el siguiente carácter. Esto permite deducir una firma HMAC válida para un payload malicioso de forma completamente interactiva sin conocer la clave secreta.
+Patrón de Detección: Código de verificación que realiza comparaciones lineales del tipo if (receivedSignature.equals(computedSignature)).
+Mitigación: Utilizar un método de comparación en tiempo constante que evalúe siempre la totalidad de los bytes, como MessageDigest.isEqual(a, b) en Java o funciones equivalentes en otros lenguajes.
+PA-03-06-502: Validación Vulnerable a Ataques de Sincronización en Tokens de Restablecimiento de Contraseña
+Descripción: Comparación directa de tokens de un solo uso (OTPs) o códigos de recuperación enviados por el usuario contra el registro de la base de datos usando búsquedas indexadas de texto plano o comparaciones rápidas de strings.
+Mecanismo de Fallo: Los tokens de restablecimiento suelen ser cadenas aleatorias de alta entropía. Si la aplicación utiliza un operador de comparación que se interrumpe al detectar el primer carácter incorrecto, un atacante puede explotar la diferencia de milisegundos para adivinar el token carácter por carácter, permitiendo el secuestro de cuentas de usuario (account takeover).
+Patrón de Detección: Uso de operadores estándar de comparación (== o ===) para verificar tokens de autenticación sensibles enviados en parámetros HTTP.
+Mitigación: Aplicar comparaciones seguras de tiempo constante en el backend o calcular un hash intermedio del token de entrada y compararlo con el hash guardado en base de datos.
+PA-03-06-503: Exposición de API Webhooks sin Validación Constante de Firmas de Terceros
+Descripción: Procesamiento de webhooks de plataformas externas (p. ej., Stripe, GitHub, PayPal) donde la verificación de la firma digital de la cabecera HTTP no se realiza con algoritmos de tiempo constante.
+Mecanismo de Fallo: Permite a un atacante remoto falsificar notificaciones de pago o cambios de estado de infraestructura. Al usar ataques de sincronización, el atacante puede determinar las firmas correctas aceptadas por el endpoint del webhook y eludir la validación del secreto compartido.
+Patrón de Detección: Rutas de webhooks que consumen cabeceras como X-Hub-Signature o Stripe-Signature y las comparan directamente con cadenas de texto plano locales.
+Mitigación: Emplear las funciones de comparación segura de firmas provistas de forma nativa por los SDKs oficiales de los proveedores (p. ej., Webhook.Signature.verifyHeader con comparadores de tiempo constante).
+PA-03-06-504: Vulnerabilidades de Tiempo en la Validación de API Keys de Acceso Integrado
+Descripción: Comprobación de API Keys enviadas por clientes externos en cabeceras de autorización (X-API-Key) mediante lógica condicional secuencial de strings en memoria.
+Mecanismo de Fallo: Si las API Keys son de longitud fija y el comparador se detiene al primer fallo, el atacante puede descubrir claves válidas midiendo el tiempo de respuesta promedio de las peticiones fallidas. Esto le otorga acceso inmediato a recursos privilegiados de la API de forma silenciosa.
+Patrón de Detección: Validaciones que iteran sobre una lista en memoria o tablas clave-valor aplicando comparaciones directas de cadenas de texto.
+Mitigación: Utilizar funciones de hash (como SHA-256) sobre la clave de API entrante antes de compararla, y procesar la coincidencia del hash utilizando un comparador seguro de tiempo constante.
+PA-03-06-505: Exposición a Ataques de Sincronización en la Validación de Cabeceras JWT
+Descripción: Validación manual o parsing no seguro de la firma criptográfica o cabeceras críticas del token JWT utilizando funciones de cadena de propósito general.
+Mecanismo de Fallo: Al comprobar los componentes del JWT (como el payload firmado de la sesión), la asimetría temporal en las rutinas de decodificación y verificación de la firma permite a un atacante inferir si los campos o la firma están bien construidos de forma progresiva.
+Patrón de Detección: Implementaciones de middleware de seguridad personalizadas que ejecutan validaciones manuales de tokens sin usar librerías de seguridad maduras y probadas.
+Mitigación: Delegar la validación y comparación de firmas de tokens JWT de forma exclusiva en librerías estándar consolidadas del framework de seguridad.
+PA-03-06-506: Comparación Insegura de Hashes de Archivos o Checksums de Integridad
+Descripción: Verificación de la integridad de parches de software, binarios o archivos subidos mediante la comparación de sus hashes SHA-256 usando validaciones tradicionales de tipo string.
+Mecanismo de Fallo: Un atacante que intente inyectar un binario troyanizado con un checksum modificado puede explotar las diferencias de tiempo para deducir un hash aceptable por el cargador de actualizaciones, puenteando los controles de integridad del software.
+Patrón de Detección: Lógica del sistema de despliegue que valida el hash esperado contra el obtenido de forma directa con computedHash.equals(uploadedHash).
+Mitigación: Asegurar que los hashes de integridad de archivos se traten como arreglos de bytes y se verifiquen mediante comparadores criptográficos seguros de tiempo constante.
+PA-03-06-507: Comparación Insegura de Códigos de Autenticación de Doble Factor (2FA / TOTP)
+Descripción: Verificación del código TOTP o HOTP de 6 u 8 dígitos introducido por el usuario mediante operaciones aritméticas estándar o comparaciones de cadenas directas.
+Mecanismo de Fallo: Dado el espacio de búsqueda reducido de un código de 6 dígitos, si el comparador de tokens es vulnerable a ataques de tiempo, un atacante puede acelerar el descubrimiento del código correcto dentro de la ventana de tiempo de validez del token, logrando evadir la seguridad del doble factor.
+Patrón de Detección: Código de validación 2FA que convierte el código de entrada y el generado a string y ejecuta computedOtp.equals(userOtp).
+Mitigación: Implementar la validación de los dígitos numéricos mediante comparadores estandarizados de tiempo constante diseñados para OTPs en las librerías de seguridad.
+PA-03-06-508: Desfases de Tiempo en la Descompresión de Archivos y Detección de Bomba Zip (Zip Bomb)
+Descripción: Exposición de asimetrías de tiempo severas durante el procesamiento y validación inicial de cabeceras de archivos comprimidos cargados en el backend.
+Mecanismo de Fallo: Un atacante puede enviar archivos comprimidos modificados para observar cuánto tiempo tarda el servidor en procesar o rechazar las firmas del archivo. La detección tardía de tamaños de descompresión anómalos permite deducir restricciones lógicas internas del backend y facilita ataques de denegación de servicio específicos.
+Patrón de Detección: Métodos de validación que analizan estructuras internas de archivos subidos y retornan excepciones de tamaño o formato tras realizar operaciones de lectura costosas.
+Mitigación: Validar los metadatos y tamaños de forma previa e instantánea en tiempo constante, o rechazar inmediatamente cualquier archivo que supere los límites del buffer de lectura inicial.
+PA-03-06-509: Fugas de Tiempo en Consultas SQL de Búsqueda de Usuarios (User Enumeration via SQL Timing)
+Descripción: Variaciones drásticas en los tiempos de respuesta de consultas a bases de datos dependiendo de la existencia del registro buscado en tablas indexadas.
+Mecanismo de Fallo: Si la consulta SQL requiere realizar operaciones costosas (como uniones de tablas o subconsultas adicionales) solo cuando el registro del usuario existe, un atacante puede medir sistemáticamente los retardos de respuesta para recopilar e identificar una lista de e-mails o usernames válidos en el sistema.
+Patrón de Detección: Diferencias medibles en el tiempo de ejecución de consultas de login entre usuarios existentes y no existentes.
+Mitigación: Asegurar que los flujos de autenticación e inicialización de consultas realicen estructuras de joins y búsquedas estandarizadas e independientes del éxito del login del usuario buscado.
+PA-03-06-510: Optimización de Compiladores que Neutraliza Comparadores de Tiempo Constante
+Descripción: El uso de funciones personalizadas de tiempo constante escritas de forma ingenua que terminan siendo optimizadas y simplificadas por el compilador o la máquina virtual (JVM, V8) en tiempo de ejecución para volver a ser de tipo fail-fast.
+Mecanismo de Fallo: Los compiladores modernos buscan de forma activa optimizar bucles y operaciones lógicas redundantes. Si un desarrollador escribe un bucle for de comparación constante de forma manual, el compilador puede optimizar el código binario resultante aplicando un atajo de salida rápida, reintroduciendo silenciosamente la vulnerabilidad de ataque de tiempo.
+Patrón de Detección: Implementaciones manuales de funciones del tipo:
+Java
+boolean constantTimeEquals(byte[] a, byte[] b) {
+    boolean result = true;
+    for (int i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) result = false; // El compilador puede optimizar esto
+    }
+    return result;
+}
+Mitigación: Utilizar exclusivamente implementaciones nativas robustas provistas directamente por la plataforma criptográfica del sistema o del lenguaje (como crypto.timingSafeEqual en Node.js o MessageDigest.isEqual en Java) que están escritas para evitar optimizaciones del compilador.
+PA-03-06-511: Comparación de Longitud de Cadenas Previa a la Comparación del Secreto
+Descripción: Comprobación rápida de la longitud (length) de dos firmas o contraseñas como paso previo a realizar la comparación de tiempo constante.
+Mecanismo de Fallo: Si el método de comparación descarta de forma instantánea la validación si la longitud de la cadena enviada difiere de la longitud del secreto esperado, el atacante puede determinar con exactitud la longitud exacta del token o hash secreto simplemente midiendo la diferencia de tiempo que toma este control de longitud rápido.
+Patrón de Detección: Estructuras lógicas en comparadores seguros que incluyen el atajo if (a.length != b.length) return false; al inicio del método.
+Mitigación: Si las longitudes difieren, realizar una comparación ficticia de tiempo constante de la entrada contra un hash o secreto simulado local con la misma longitud esperada para neutralizar la fuga de información sobre la longitud real.
+PA-03-06-512: Ataques de Sincronización en la Verificación de Claves de Cifrado de Sesión
+Descripción: Procesamiento de validación de claves de descifrado de sesión en el que el servidor valida los bloques de padding de forma secuencial y no constante.
+Mecanismo de Fallo: Permite a un atacante que altere los bytes del ciphertext de la sesión deducir de forma iterativa el contenido o valor de la clave de sesión o tokens de sesión midiendo si el fallo de padding ocurre de forma temprana o tardía en el flujo de procesamiento.
+Patrón de Detección: Excepciones de descifrado específicas que se lanzan a destiempo según el byte erróneo del payload.
+Mitigación: Capturar todas las excepciones de descifrado de forma genérica y forzar que el flujo de retorno consuma un tiempo unificado e idéntico para fallos de padding y fallos de integridad.
+PA-03-06-513: Uso de Operadores Lógicos de Cortocircuito en Rutinas Criptográficas
+Descripción: Uso de operadores lógicos condicionales estándar (como && o ||) en la evaluación de múltiples componentes criptográficos, firmas o tokens del sistema.
+Mecanismo de Fallo: Los operadores de cortocircuito interrumpen la evaluación de la expresión lógica completa en cuanto el primer operando determina el resultado final (p. ej., en valido && firmaCorrecta, si valido es falso, no se evalúa firmaCorrecta). Esto introduce asimetrías de tiempo críticas explotables por canales de sincronización.
+Patrón de Detección: Declaración de condiciones compuestas del tipo if (checkUser(u) && checkSignature(s)).
+Mitigación: Utilizar operadores que fuercen la evaluación completa de todos los términos (como los operadores de bits & y |) o separar las comprobaciones de forma que siempre se ejecute el coste computacional total en cada petición.
+PA-03-06-514: Fugas de Tiempo en la Resolución de Direcciones IP y Consultas DNS en la API
+Descripción: Procesamiento de llamadas a APIs de integración que realizan búsquedas de resolución inversa de DNS de la dirección IP de origen de la petición durante la fase de autorización.
+Mecanismo de Fallo: Las búsquedas de DNS externas introducen retardos impredecibles y masivos en comparación con los accesos locales. Un atacante puede explotar estos retardos para deducir qué rangos de red o IPs están permitidos dentro de la lógica del sistema de listas blancas.
+Patrón de Detección: Uso de funciones bloqueantes de resolución de nombres de host en caliente como InetAddress.getByName(ip).getHostName().
+Mitigación: Almacenar y comparar direcciones IP utilizando su formato numérico crudo de 32 bits (IPv4) o 128 bits (IPv6) directamente en memoria, prohibiendo resoluciones DNS dinámicas en tiempo de ejecución de autenticación.
+PA-03-06-515: Ataques de Sincronización en la Verificación de Certificados de Cliente (mTLS)
+Descripción: Omisión de validación constante durante la fase de validación de la cadena de confianza y extensiones personalizadas del certificado digital del cliente en canales mTLS.
+Mecanismo de Fallo: Un cliente malicioso que presente certificados manipulados con extensiones complejas puede forzar procesos de parsing computacionalmente asimétricos, identificando políticas internas del servidor o validando qué atributos del certificado han sido analizados con éxito por el validador del backend.
+Patrón de Detección: Logs detallados de conexión TLS que muestran variaciones de tiempo significativas durante la validación del protocolo de enlace (handshake).
+Mitigación: Asegurar que los perfiles de validación de mTLS se gestionen directamente en el balanceador de carga o proxy de entrada con políticas estáticas unificadas y de alto rendimiento.
+PA-03-06-516: Fugas de Sincronización en Procesamiento de Serializaciones Binarias (Java/Python Pickle)
+Descripción: Verificación de la integridad o validez de objetos binarios serializados de entrada que ejecutan la validación de tipos e instanciación de forma perezosa e incremental.
+Mecanismo de Fallo: Si la validación de la estructura del objeto binario falla progresivamente en las etapas finales del des-serializador, un atacante puede deducir la validez de las cabeceras internas y campos serializados midiendo las diferencias de nanosegundos en la respuesta de error del servidor.
+Patrón de Detección: Carga directa de flujos de datos no validados en deserializadores nativos sin filtros de tipos estáticos previos.
+Mitigación: Utilizar formatos de intercambio de datos deterministas y no ejecutables (como JSON o Protocol Buffers) con validaciones de esquema estrictas ejecutadas de forma centralizada y unificada.
+PA-03-06-517: Diferencias de Tiempo en Operaciones de Firma Asimétrica (RSA/ECC Key Generation & Signing)
+Descripción: Ejecución de firmas asimétricas o desencriptaciones en el backend que carecen de mecanismos de ofuscación o enmascaramiento (blinding).
+Mecanismo de Fallo: Debido a las propiedades matemáticas de RSA u operaciones de curvas elípticas, el tiempo de procesamiento de la firma varía sutilmente dependiendo del valor de los bits de la clave privada involucrados en el cálculo. Un atacante con capacidad de realizar millones de mediciones del tiempo de firma puede reconstruir matemáticamente los bits de la clave privada del servidor.
+Patrón de Detección: Uso de proveedores criptográficos antiguos o no optimizados que carecen de algoritmos defensivos de ocultación de tiempo (cryptographic blinding).
+Mitigación: Utilizar proveedores criptográficos modernos y certificados (como OpenSSL de última generación o Bouncy Castle configurado de forma segura) que aplican de manera predeterminada técnicas de blinding para uniformizar el tiempo de ejecución de operaciones asimétricas.
+PA-03-06-518: Vulnerabilidades de Sincronización en la Comprobación de Expiración de Tokens
+Descripción: Validación de la fecha de caducidad (exp) de tokens de sesión que aplica lógica de comparación asimétrica respecto a la validación de integridad de la firma.
+Mecanismo de Fallo: Si la aplicación rechaza un token debido a su expiración de fecha de forma previa a validar si la firma criptográfica es legítima, un atacante puede determinar si un token de sesión falsificado corresponde a una firma correcta existente simplemente variando el campo de tiempo y observando la velocidad de respuesta del error.
+Patrón de Detección: Código de middleware de tokens que ejecuta validaciones de tiempo lógico antes de invocar la firma criptográfica del token de entrada.
+Mitigación: Validar siempre la integridad matemática y criptográfica de la firma del token como primer paso absoluto antes de analizar cualquier reclamación o metadato temporal interno.
+PA-03-06-519: Exposición de Tiempos de Respuesta Asimétricos en Mecanismos de Recuperación de Cuentas
+Descripción: Respuestas del sistema que informan si un correo de restablecimiento de contraseña ha sido enviado consumiendo tiempos sustancialmente distintos según si el correo existe o no en la base de datos.
+Mecanismo de Fallo: Si la aplicación inicia y espera síncronamente el proceso de conexión y envío del servidor de e-mail (que tarda varios segundos) solo cuando el usuario existe en el sistema, un atacante puede descubrir de inmediato qué correos están registrados midiendo la respuesta instantánea frente a la respuesta tardía.
+Patrón de Detección: Flujo de código donde el método de envío de correo se ejecuta de manera síncrona dentro de la petición del hilo HTTP principal.
+Mitigación: Ejecutar todo proceso de envío de correos, notificaciones o generación de tokens de forma asíncrona mediante colas de tareas en segundo plano (background workers) y retornar un mensaje y tiempo de respuesta idénticos e inmediatos en ambos escenarios.
+PA-03-06-520: Exposición a Ataques de Sincronización en Sistemas de Archivos Virtuales y Almacenes de Objetos
+Descripción: Acceso a recursos de almacenamiento local o S3 donde la verificación de permisos y existencia del archivo se realiza con validaciones de ruta secuenciales propensas a diferencias medibles de respuesta.
+Mecanismo de Fallo: Un atacante puede deducir la existencia de rutas de carpetas privadas de otros usuarios observando si el fallo de acceso denegado es inmediato o demora unos milisegundos más debido a la verificación física del recurso en disco, facilitando el mapeo de directorios protegidos.
+Patrón de Detección: Diferencias de tiempo notables al intentar acceder a rutas prohibidas existentes vs. rutas prohibidas no existentes.
+Mitigación: Diseñar la capa de control de acceso para validar los permisos de manera abstracta e instantánea a nivel de base de datos o sesión de usuario, antes de intentar cualquier operación de acceso físico a las carpetas del sistema de archivos o buckets.
+¿Continuamos de la misma manera con el desarrollo detallado de los 20 puntos de control para el Subdominio 3.7: Inyección de Datos y Configuración Incorrecta en Motores de Plantillas y Generación de Documentos (Insecure Template Engines & PDF/Office Generation) (PA-03-07-521 a PA-03-07-540)?

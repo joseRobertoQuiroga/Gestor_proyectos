@@ -1,0 +1,877 @@
+﻿DOMINIO 7: CONTROL DE ACCESO, AUTENTICACIÓN Y GESTIÓN DE AUTORIZACIÓN
+Subdominio 7.8: Federación de Identidades (OIDC/SAML), Autenticación Multifactor (MFA) y Flujos de Registro y Recuperación de Cuentas (PA-07-08-1341 a PA-07-08-1360)
+🛑 PA-07-08-1341 — Bypass de MFA por Omisión de Estado de Verificación en Endpoints de Negocio
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación implementa un flujo de Autenticación Multifactor (MFA), pero limita la verificación del segundo factor exclusivamente a la pantalla de inicio de sesión. Los endpoints de lógica de negocio asumen que cualquier sesión autenticada con un token de acceso inicial tiene privilegios totales, permitiendo que un atacante que robe un token parcial (primer factor) realice transacciones críticas sin completar el MFA.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se permite realizar una transferencia sensible validando únicamente la sesión básica
+app.post('/api/transactions/transfer', ensureAuthenticated, async (req: any, res) => {
+  const { recipientAccount, amount } = req.body;
+  // Error: No se valida si el usuario completó la autenticación del segundo factor (MFA)
+  const tx = await prisma.transaction.create({
+    data: { userId: req.user.id, recipientAccount, amount }
+  });
+  return res.json(tx);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Implementar un middleware que fuerce la comprobación del estado del MFA en endpoints críticos
+const requireMfaCompleted = (req: any, res: any, next: any) => {
+  if (!req.user || req.user.mfaStatus !== 'VERIFIED') {
+    return res.status(403).json({ 
+      error: 'MFA_REQUIRED', 
+      message: 'Esta operación requiere la validación activa de su segundo factor de autenticación.' 
+    });
+  }
+  next();
+};
+// Aplicar el middleware de control estricto de MFA a la ruta sensible
+app.post('/api/transactions/transfer', 
+  ensureAuthenticated, 
+  requireMfaCompleted, 
+  async (req: any, res) => {
+    const { recipientAccount, amount } = req.body;
+    const tx = await prisma.transaction.create({
+      data: { userId: req.user.id, recipientAccount, amount }
+    });
+    return res.json(tx);
+});
+🛑 PA-07-08-1342 — Vulnerabilidad de XML External Entity (XXE) en el Procesamiento de Aserciones SAML
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El endpoint que procesa la respuesta del Proveedor de Identidad (IdP) mediante SAML no restringe la resolución de entidades externas XML ni deshabilita la directiva DOCTYPE. Esto permite a un atacante enviar una aserción SAML manipulada que obligue al backend a leer archivos locales del servidor o realizar peticiones internas de red (SSRF).
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Procesamiento de la aserción SAML XML con configuración por defecto expuesta a XXE
+import libxmljs from 'libxmljs';
+app.post('/saml/acs', async (req, res) => {
+  const samlResponseBase64 = req.body.SAMLResponse;
+  const xmlString = Buffer.from(samlResponseBase64, 'base64').toString('utf8');
+  // Vulnerable: Libxmljs procesa entidades externas por defecto si no se deshabilitan explícitamente
+  const xmlDoc = libxmljs.parseXml(xmlString); 
+  const assertion = xmlDoc.get('//saml:Assertion');
+  return res.json({ status: 'Processing', data: assertion?.toString() });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Deshabilitar la resolución de entidades y la carga de DTD de forma estricta en el parser XML
+import libxmljs from 'libxmljs';
+app.post('/saml/acs', async (req, res) => {
+  const samlResponseBase64 = req.body.SAMLResponse;
+  if (!samlResponseBase64 || typeof samlResponseBase64 !== 'string') {
+    return res.status(400).json({ error: 'InvalidSAMLResponse' });
+  }
+  const xmlString = Buffer.from(samlResponseBase64, 'base64').toString('utf8');
+  try {
+    // Configurar el parseo desactivando de forma rígida la carga de entidades externas (noent: false, dtdload: false)
+    const xmlDoc = libxmljs.parseXml(xmlString, {
+      nonet: true,    // Bloquear conexiones de red durante el parseo
+      noent: false,   // Impedir la sustitución de entidades
+      dtdload: false, // Deshabilitar la carga de DTDs externas
+      nocdata: true
+    });
+    const assertion = xmlDoc.get('//saml:Assertion');
+    if (!assertion) {
+      return res.status(400).json({ error: 'AssertionNotFound' });
+    }
+    return res.json({ status: 'Processed' });
+  } catch (err) {
+    return res.status(400).json({ error: 'MalformedOrMaliciousXML' });
+  }
+});
+🛑 PA-07-08-1343 — Bypass de Firma SAML por Falta de Validación de Certificado y Confianza Ciega
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La lógica de validación de SAML comprueba que la aserción contenga una firma, pero no valida si el certificado utilizado para firmar corresponde al Proveedor de Identidad (IdP) configurado oficialmente. Esto permite a un atacante autofirmar una aserción manipulada con su propia clave privada y obtener acceso total al sistema.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se verifica la firma utilizando el certificado incrustado en el XML, sin contrastar con el de confianza
+import xmlCrypto from 'xml-crypto';
+import { DOMParser } from 'xmldom';
+app.post('/saml/login', (req, res) => {
+  const xml = Buffer.from(req.body.SAMLResponse, 'base64').toString();
+  const doc = new DOMParser().parseFromString(xml);
+  const signature = doc.getElementsByTagNameNS('http://www.w3.org/2000/09/xmldsig#', 'Signature')[0];
+  const sig = new xmlCrypto.SignedXml();
+  sig.keyInfoProvider = new xmlCrypto.FileKeyInfo(); // Utiliza la info de la firma sin validar el origen real
+  sig.loadSignature(signature);
+  // El validador confirma que el XML no fue alterado, pero la firma podría pertenecer al atacante
+  const isValid = sig.checkSignature(xml);
+  if (isValid) {
+    return res.json({ success: true, user: 'compromised' });
+  }
+  return res.status(401).send();
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validar el XML usando de forma estricta únicamente la clave pública del IdP de confianza preconfigurado
+import xmlCrypto from 'xml-crypto';
+import { DOMParser } from 'xmldom';
+import fs from 'fs';
+// Cargar el certificado oficial del IdP desde un almacenamiento seguro local
+const IDP_PUBLIC_CERT = fs.readFileSync('/etc/ssl/certs/saml_idp.pem', 'utf8');
+app.post('/saml/login', (req, res) => {
+  const xml = Buffer.from(req.body.SAMLResponse, 'base64').toString();
+  const doc = new DOMParser().parseFromString(xml);
+  const signature = doc.getElementsByTagNameNS('http://www.w3.org/2000/09/xmldsig#', 'Signature')[0];
+  if (!signature) {
+    return res.status(400).json({ error: 'SignatureMissing' });
+  }
+  const sig = new xmlCrypto.SignedXml();
+  sig.loadSignature(signature);
+  // Forzar el uso exclusivo de la clave pública oficial del IdP, ignorando los metadatos del atacante en el XML
+  const isValid = sig.checkSignature(xml, IDP_PUBLIC_CERT);
+  if (!isValid) {
+    return res.status(401).json({ error: 'InvalidSignatureOriginMismatch' });
+  }
+  return res.json({ success: true });
+});
+🛑 PA-07-08-1344 — Vulnerabilidad de CSRF en Flujos de OAuth2/OIDC por Omisión o Predicibilidad del Parámetro "state"
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La omisión, estaticidad o baja aleatoriedad del parámetro state en los flujos de autorización de OAuth2 permite a un atacante forzar la vinculación de su propia cuenta de identidad externa (ej. Google, Github) a la sesión de la víctima, logrando el control total de los recursos una vez que el flujo se completa de forma involuntaria.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Redirección al proveedor de identidad sin utilizar un parámetro state dinámico
+app.get('/auth/google', (req, res) => {
+  const authorizationUrl = `https://accounts.google.com/o/oauth2/v2/auth?` +
+    `client_id=${process.env.GOOGLE_CLIENT_ID}` +
+    `&redirect_uri=https://app.com/auth/google/callback` +
+    `&response_type=code` +
+    `&scope=email` +
+    `&state=static-app-state-value`; // El parámetro static no mitiga el ataque CSRF
+  res.redirect(authorizationUrl);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Generación dinámica y almacenamiento en sesión del parámetro state con entropía fuerte
+import crypto from 'crypto';
+app.get('/auth/google', (req: any, res) => {
+  // Generar un state seguro y criptográfico para evitar fijación
+  const secureState = crypto.randomBytes(16).toString('hex');
+  // Guardar el state en la sesión del usuario en el servidor
+  req.session.oauthState = secureState;
+  const authorizationUrl = `https://accounts.google.com/o/oauth2/v2/auth?` +
+    `client_id=${process.env.GOOGLE_CLIENT_ID}` +
+    `&redirect_uri=https://app.com/auth/google/callback` +
+    `&response_type=code` +
+    `&scope=email` +
+    `&state=${secureState}`; // Enlace criptográfico de sesión
+  res.redirect(authorizationUrl);
+});
+// Endpoint de recepción del Callback
+app.get('/auth/google/callback', (req: any, res) => {
+  const { code, state } = req.query;
+  // Validar de forma estricta que el state de retorno coincida con el almacenado originalmente
+  if (!state || state !== req.session.oauthState) {
+    return res.status(400).json({ error: 'CSRF_Detection_OAuthStateMismatch' });
+  }
+  // Invalidar el state de forma inmediata para impedir su reuso
+  delete req.session.oauthState;
+  // Continuar con el intercambio de tokens de forma segura
+  return res.json({ status: 'AuthenticationApproved' });
+});
+🛑 PA-07-08-1345 — Fuga de Tokens de Recuperación de Contraseña mediante Cabecera "Referer"
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La página de asignación de nueva contraseña que procesa el token de recuperación (reset_token) incrustado en la URL contiene referencias a recursos externos de terceros (como scripts CDN, imágenes de ayuda u hojas de estilo externas) sin configurar políticas de restricción de procedencia de red, provocando el envío pasivo del token confidencial en la cabecera Referer.
+2. Evidencia del Hallazgo
+HTML
+<!-- INSEGURO: La página que recibe el token en la URL carga scripts externos, fugando el token en la cabecera Referer -->
+<!-- URL: https://app.com/reset-password?token=9f31a20ba911 -->
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Reset Password</title>
+  <!-- El navegador enviará "Referer: https://app.com/reset-password?token=9f31a20ba911" al CDN -->
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/bootstrap/5.3.0/css/bootstrap.min.css">
+</head>
+<body>
+  <!-- Contenido -->
+</body>
+</html>
+3. Refactorización Segura Propuesta
+HTML
+<!-- SEGURO: Configurar la directiva estricta de control de Referrer-Policy en la cabecera HTML o HTTP -->
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <!-- Indicar al navegador que no envíe el referer bajo ninguna circunstancia externa -->
+  <meta name="referrer" content="no-referrer">
+  <title>Reset Password</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/bootstrap/5.3.0/css/bootstrap.min.css" referrerpolicy="no-referrer">
+</head>
+<body>
+  <!-- Contenido -->
+</body>
+</html>
+🛑 PA-07-08-1346 — Fuerza Bruta contra Códigos de Recuperación/MFA por Falta de Rate Limiting
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El backend no limita los intentos de verificación de los códigos de un solo uso (OTP o MFA de 6 dígitos). Un atacante puede emplear ataques automatizados de diccionario de números para validar de forma rápida cualquier código en su intervalo de validez temporal de 5 a 10 minutos.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: El endpoint de validación de códigos de segundo factor no restringe la tasa de consultas
+app.post('/api/auth/verify-mfa', async (req, res) => {
+  const { code, userId } = req.body;
+  // No hay ningún componente de control o limitación de consumo de intentos (rate limiting)
+  const isMfaValid = await authenticator.verify(code, userId);
+  if (isMfaValid) {
+    return res.json({ success: true });
+  }
+  return res.status(401).json({ error: 'IncorrectCode' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Limitar estrictamente los intentos de verificación mediante rate limiting basado en IP y cuenta
+import rateLimit from 'express-rate-limit';
+const mfaVerifyLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000, // Ventana de 5 minutos
+  max: 5,                  // Bloquear tras 5 intentos fallidos consecutivamente
+  message: { error: 'TooManyFailedAttemptsMfaLocked' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+app.post('/api/auth/verify-mfa', 
+  mfaVerifyLimiter, 
+  async (req: any, res) => {
+    const { code, userId } = req.body;
+    const isMfaValid = await authenticator.verify(code, userId);
+    if (isMfaValid) {
+      // Limpiar los contadores de intentos tras una verificación exitosa
+      mfaVerifyLimiter.resetKey(req.ip);
+      return res.json({ success: true });
+    }
+    return res.status(401).json({ error: 'IncorrectVerificationCode' });
+});
+🛑 PA-07-08-1347 — Reuso de Tokens de Recuperación de Cuenta sin Caducidad Ni Invalidez Dinámica
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La validación de tokens de recuperación de cuenta comprueba su vigencia por tiempo de vida, pero no invalida dinámicamente el token tras su primer uso exitoso. Esto permite a un tercero reutilizar el enlace de recuperación interceptado mientras el intervalo de tiempo permanezca activo.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Permite procesar cambios de clave sin expirar explícitamente el token de forma persistente
+app.post('/api/auth/reset-password', async (req, res) => {
+  const { token, newPassword } = req.body;
+  const resetRequest = await prisma.passwordReset.findFirst({
+    where: { token, expiresAt: { gte: new Date() } }
+  });
+  if (!resetRequest) return res.status(400).json({ error: 'InvalidToken' });
+  // Error: Se actualiza la contraseña del usuario, pero no se borra ni se marca como usado el token
+  await prisma.user.update({
+    where: { id: resetRequest.userId },
+    data: { password: await hashPassword(newPassword) }
+  });
+  return res.json({ message: 'Password reset successful' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Invalidar irreversiblemente el token mediante transaccionalidad atómica antes de procesar cambios
+app.post('/api/auth/reset-password', async (req, res) => {
+  const { token, newPassword } = req.body;
+  try {
+    await prisma.$transaction(async (tx) => {
+      // 1. Obtener y asegurar que el token esté activo, no usado y no expirado
+      const resetRequest = await tx.passwordReset.findFirst({
+        where: { token, used: false, expiresAt: { gte: new Date() } }
+      });
+      if (!resetRequest) {
+        throw new Error('TokenInvalidOrAlreadyUsed');
+      }
+      // 2. Marcar el token como consumido inmediatamente para evitar condiciones de carrera
+      await tx.passwordReset.update({
+        where: { id: resetRequest.id },
+        data: { used: true }
+      });
+      // 3. Aplicar de forma coordinada el cambio de credencial
+      const hashedNewPassword = await hashPassword(newPassword);
+      await tx.user.update({
+        where: { id: resetRequest.userId },
+        data: { password: hashedNewPassword }
+      });
+    });
+    return res.json({ message: 'PasswordSuccessfullyReset' });
+  } catch (error: any) {
+    return res.status(400).json({ error: 'ResetOperationFailedTokenInvalidated' });
+  }
+});
+🛑 PA-07-08-1348 — Enumeración de Cuentas mediante Respuestas Dispares en Flujos de Registro y Recuperación
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La API proporciona descripciones de error excesivamente detalladas en función de si el identificador del usuario (correo o teléfono) ya existe en la base de datos de registro. Esto permite a atacantes automatizar un barrido de información (Account Enumeration) para aislar usuarios existentes.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Mensajes diferenciados según la existencia del recurso en el flujo de recuperación
+app.post('/api/auth/forgot-password', async (req, res) => {
+  const { email } = req.body;
+  const user = await prisma.user.findUnique({ where: { email } });
+  // Fuga de información: El atacante comprueba inequívocamente qué cuentas están registradas
+  if (!user) {
+    return res.status(404).json({ error: 'UserDoesNotExistInDatabase' });
+  }
+  await sendResetEmail(email);
+  return res.json({ message: 'Email sent successfully' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Respuesta estandarizada y opaca que mitiga de forma total la enumeración de credenciales
+app.post('/api/auth/forgot-password', async (req, res) => {
+  const { email } = req.body;
+  try {
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (user) {
+      // Procesar el flujo de forma asíncrona para evitar ataques de temporización (timing attacks)
+      await sendResetEmail(user.email);
+    }
+  } catch (err) {
+    // Registrar el error únicamente en servidores internos para soporte
+    console.error('Password reset background processing error');
+  }
+  // Retornar exactamente la misma respuesta genérica sin importar la existencia real de la cuenta
+  return res.json({ 
+    message: 'Si el correo electrónico ingresado coincide con una cuenta activa, recibirá un enlace de recuperación en breve.' 
+  });
+});
+🛑 PA-07-08-1349 — Omisión de Validación de PKCE en Flujos de Autorización OAuth2 (Authorization Server)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El servidor de autorización del ecosistema OAuth2 permite el intercambio de códigos de autorización por tokens de acceso en clientes públicos (como aplicaciones móviles o SPAs) sin validar la presencia del parámetro PKCE (Proof Key for Code Exchange). Esto expone el código de autorización a interceptación y secuestro de sesión (Authorization Code Interception Attack).
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se emite el token de acceso sin corroborar la clave de verificación PKCE
+app.post('/oauth/token', async (req, res) => {
+  const { code, client_id } = req.body;
+  const authCodeRecord = await prisma.authCode.findUnique({ where: { code } });
+  if (!authCodeRecord) return res.status(400).json({ error: 'InvalidCode' });
+  // Error: Se omite validar req.body.code_verifier contra el code_challenge original del registro
+  const token = generateAccessToken(authCodeRecord.userId);
+  return res.json({ access_token: token });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validar de forma mandatoria la presencia de PKCE para el flujo de autorización de clientes
+import crypto from 'crypto';
+app.post('/oauth/token', async (req, res) => {
+  const { code, code_verifier, client_id } = req.body;
+  const authCodeRecord = await prisma.authCode.findUnique({ where: { code } });
+  if (!authCodeRecord) {
+    return res.status(400).json({ error: 'InvalidAuthorizationCode' });
+  }
+  // Forzar uso obligatorio de PKCE en clientes públicos detectados
+  if (authCodeRecord.codeChallenge) {
+    if (!code_verifier) {
+      return res.status(400).json({ error: 'CodeVerifierRequiredForPKCEValidation' });
+    }
+    // Calcular el hash SHA256 base64url del verificador proporcionado
+    const calculatedChallenge = crypto
+      .createHash('sha256')
+      .update(code_verifier)
+      .digest('base64url');
+    // Comparar de forma estricta contra el reto guardado originalmente
+    if (calculatedChallenge !== authCodeRecord.codeChallenge) {
+      return res.status(400).json({ error: 'PKCEVerificationFailedChallengeMismatch' });
+    }
+  }
+  const token = generateAccessToken(authCodeRecord.userId);
+  return res.json({ access_token: token });
+});
+🛑 PA-07-08-1350 — Bypass de Confirmación de Correo Electrónico en Procesos de Registro Directo
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación crea usuarios nuevos directamente con el estado de cuenta activo, permitiéndoles acceder de inmediato a todas las capacidades funcionales antes de validar que el usuario realmente es propietario del correo proporcionado. Un atacante puede registrar cuentas con correos de terceros para suplantar o generar spam sin verificación previa.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Crear la cuenta con acceso pleno directamente en el registro inicial
+app.post('/api/auth/register', async (req, res) => {
+  const { email, password } = req.body;
+  // Se crea con estado 'ACTIVE' omitiendo el paso de verificación por correo
+  const newUser = await prisma.user.create({
+    data: {
+      email,
+      password: await hashPassword(password),
+      status: 'ACTIVE' 
+    }
+  });
+  return res.status(201).json(newUser);
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Registro con estado inicial bloqueado (PENDING) y flujo estricto de activación por token temporal
+app.post('/api/auth/register', async (req, res) => {
+  const { email, password } = req.body;
+  const emailVerificationToken = crypto.randomBytes(32).toString('hex');
+  // Crear la cuenta en un estado suspendido o pendiente por defecto
+  const newUser = await prisma.user.create({
+    data: {
+      email,
+      password: await hashPassword(password),
+      status: 'PENDING_VERIFICATION' // Acceso restringido inicial
+    }
+  });
+  // Almacenar el token de confirmación temporal
+  await prisma.emailVerification.create({
+    data: {
+      token: emailVerificationToken,
+      userId: newUser.id,
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000) // 24 Horas
+    }
+  });
+  // Enviar el correo de verificación de forma asíncrona
+  await sendVerificationEmail(email, emailVerificationToken);
+  return res.status(201).json({ 
+    message: 'Su cuenta ha sido pre-registrada con éxito. Por favor verifique su buzón de correo para activarla.' 
+  });
+});
+🛑 PA-07-08-1351 — Secuestro de Cuenta por Vinculación Insegura de Autenticación SSO sin Validación Directa
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Cuando un usuario inicia sesión vía Single Sign-On (SSO / OIDC) utilizando servicios externos (ej. Google o GitHub), la aplicación busca cuentas preexistentes con el mismo correo y asocia la sesión de manera directa y automática. Si un atacante registra previamente una cuenta local utilizando el correo de la víctima, obtendrá control total cuando la víctima inicie sesión por SSO.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Vinculación directa y automática de identidad externa basada únicamente en coincidencia de email
+app.get('/auth/sso/callback', async (req: any, res) => {
+  const ssoEmail = req.userProfile.email; // Proveniente del proveedor SSO
+  // Buscar si ya existe una cuenta local creada con ese correo
+  let user = await prisma.user.findUnique({ where: { email: ssoEmail } });
+  if (user) {
+    // Error crítico: Vincula directamente sin verificar que el usuario local haya validado previamente su correo
+    return res.json({ token: generateSessionToken(user.id) });
+  }
+  // Crear nueva cuenta local si no existe
+  user = await prisma.user.create({ data: { email: ssoEmail } });
+  return res.json({ token: generateSessionToken(user.id) });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Forzar la verificación de origen del correo local y obligar al re-ingreso de credenciales locales antes de fusionar
+app.get('/auth/sso/callback', async (req: any, res) => {
+  const ssoEmail = req.userProfile.email;
+  const isSsoEmailVerified = req.userProfile.email_verified; // Verificar que el IdP de SSO lo garantice
+  if (!isSsoEmailVerified) {
+    return res.status(400).json({ error: 'SSOEmailOriginIsNotVerified' });
+  }
+  const existingLocalUser = await prisma.user.findUnique({ where: { email: ssoEmail } });
+  if (existingLocalUser) {
+    // Si la cuenta local ya existe pero no se ha enlazado de forma explícita
+    if (!existingLocalUser.ssoLinked) {
+      // Bloquear la vinculación automática e invitar al usuario a autenticarse primero localmente
+      return res.status(409).json({ 
+        error: 'ManualBindingRequired',
+        message: 'Para vincular su proveedor externo, por favor inicie sesión primero con sus credenciales locales.' 
+      });
+    }
+  }
+  // Permitir el acceso únicamente si está verificado y previamente linkeado de forma transparente
+  const user = existingLocalUser || await prisma.user.create({
+    data: { email: ssoEmail, ssoLinked: true, status: 'ACTIVE' }
+  });
+  return res.json({ token: generateSessionToken(user.id) });
+});
+🛑 PA-07-08-1352 — Bypass de MFA mediante "MFA Push Fatigue" por Ausencia de Rate Limiting en Notificaciones
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación permite solicitar de forma continua e ilimitada notificaciones push de aprobación de segundo factor. Un atacante con las credenciales primarias de un usuario puede inundar su dispositivo móvil de alertas y provocar que el usuario, por fatiga, confusión o descuido, apruebe de forma involuntaria una conexión fraudulenta.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se permite disparar notificaciones push sin ningún intervalo de espera obligatorio
+app.post('/api/auth/mfa/send-push', ensureAuthenticated, async (req: any, res) => {
+  const userId = req.user.id;
+  // Despachar la notificación push directamente de manera ilimitada
+  await pushService.sendVerificationPrompt(userId);
+  return res.json({ status: 'Push dispatched' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Forzar tiempos de espera mínimos (Cooldown period) y un límite estricto de notificaciones enviadas
+app.post('/api/auth/mfa/send-push', ensureAuthenticated, async (req: any, res) => {
+  const userId = req.user.id;
+  const cacheKey = `mfa_push_cooldown:${userId}`;
+  // Verificar si hay una solicitud en curso activa dentro del periodo de bloqueo temporal
+  const hasActiveCooldown = await redisClient.get(cacheKey);
+  if (hasActiveCooldown) {
+    return res.status(429).json({ 
+      error: 'PushNotificationSpamBlockActive', 
+      message: 'Debe esperar al menos 60 segundos antes de solicitar otra notificación.' 
+    });
+  }
+  // Establecer un bloqueo temporal de 60 segundos
+  await redisClient.setEx(cacheKey, 60, 'active');
+  // Despachar la alerta push
+  await pushService.sendVerificationPrompt(userId);
+  return res.json({ status: 'MfaPushDispatchedSuccessfully' });
+});
+🛑 PA-07-08-1353 — Almacenamiento Inseguro de Claves Semilla TOTP en Formato Plano en la Base de Datos
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El backend guarda los secretos semilla de autenticación TOTP (Time-Based One-Time Password) en formato plano dentro de la base de datos. Una filtración de la base de datos o una vulnerabilidad de inyección SQL permitiría a un atacante obtener los secretos de todos los usuarios y eludir permanentemente el segundo factor de autenticación.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Almacenar la semilla en texto claro directamente en la tabla del usuario
+app.post('/api/auth/mfa/setup', ensureAuthenticated, async (req: any, res) => {
+  const { userId } = req.user;
+  const secret = authenticator.generateSecret(); // Genera semilla base32
+  // Vulnerable: Almacenado de forma directa sin cifrar
+  await prisma.mfaSetup.create({
+    data: { userId, totpSecret: secret }
+  });
+  return res.json({ secret });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Cifrado simétrico robusto (AES-256-GCM) de la semilla TOTP antes de guardarla en base de datos
+import crypto from 'crypto';
+const ENCRYPTION_KEY = Buffer.from(process.env.MFA_CRYPTO_KEY_HEX as string, 'hex'); // Clave de 32 bytes
+app.post('/api/auth/mfa/setup', ensureAuthenticated, async (req: any, res) => {
+  const userId = req.user.id;
+  const rawSecret = authenticator.generateSecret();
+  // Inicializar vector de inicialización (IV) criptográfico único
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', ENCRYPTION_KEY, iv);
+  // Procesar cifrado de la semilla TOTP
+  let encrypted = cipher.update(rawSecret, 'utf8', 'hex');
+  encrypted += cipher.final('hex');
+  const authTag = cipher.getAuthTag().toString('hex');
+  // Guardar la información estructurando los metadatos de cifrado
+  await prisma.mfaSetup.create({
+    data: {
+      userId,
+      totpSecret: encrypted,
+      iv: iv.toString('hex'),
+      tag: authTag
+    }
+  });
+  return res.json({ secret: rawSecret });
+});
+🛑 PA-07-08-1354 — Omisión de Invalidación de Sesiones Activas tras la Desactivación o Cambio de MFA
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Cuando un usuario modifica la configuración de seguridad crítica de su cuenta, como desactivar o reconfigurar el segundo factor de autenticación (MFA), el backend procesa la solicitud pero no invalida las sesiones de usuario abiertas simultáneamente en otros dispositivos. Esto permite a un atacante con acceso a una sesión previa mantener el control de la cuenta sin requerir la validación de los nuevos parámetros.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: El endpoint modifica el registro del MFA sin alterar la vigencia de las demás sesiones
+app.post('/api/auth/mfa/disable', ensureAuthenticated, async (req: any, res) => {
+  const userId = req.user.id;
+  // Desactivar el MFA de forma directa
+  await prisma.user.update({
+    where: { id: userId },
+    data: { mfaEnabled: false, totpSecret: null }
+  });
+  return res.json({ message: 'MFA disabled' }); // Las sesiones concurrentes del atacante siguen activas
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Limpiar de forma forzosa todos los registros de sesión y tokens tras modificaciones de seguridad
+app.post('/api/auth/mfa/disable', ensureAuthenticated, async (req: any, res) => {
+  const userId = req.user.id;
+  const currentSessionId = req.session.id;
+  try {
+    await prisma.$transaction(async (tx) => {
+      // 1. Modificar el estado del MFA
+      await tx.user.update({
+        where: { id: userId },
+        data: { mfaEnabled: false, totpSecret: null }
+      });
+      // 2. Destruir todos los Refresh Tokens emitidos para el usuario en la base de datos
+      await tx.refreshToken.deleteMany({
+        where: { userId: userId }
+      });
+    });
+    // 3. Forzar el fin de todas las sesiones de Redis asociadas al ID de usuario
+    await redisClient.del(`user_sessions:${userId}`);
+    return res.json({ message: 'MFADisabledAndAllConcurrentSessionsRevoked' });
+  } catch (error) {
+    return res.status(500).json({ error: 'MFADeactivationFailed' });
+  }
+});
+🛑 PA-07-08-1355 — Preguntas de Seguridad Inseguras por Falta de Hashing y Respuestas Predecibles
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La validación de preguntas de seguridad almacena las respuestas del usuario en formato plano en la base de datos, además de admitir respuestas predecibles, repetitivas o descubribles por ingeniería social. Esto expone las preguntas de seguridad como un mecanismo débil para eludir el sistema de inicio de sesión principal.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Almacenado y comparación en formato plano de respuestas sin validaciones de entropía
+app.post('/api/auth/security-questions/register', ensureAuthenticated, async (req: any, res) => {
+  const { question, answer } = req.body; // Ej: "mother's maiden name", "Smith"
+  // Se almacena en la tabla sin protección criptográfica
+  await prisma.securityAnswer.create({
+    data: { userId: req.user.id, question, answer: answer.toLowerCase().trim() }
+  });
+  return res.json({ success: true });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Tratar las respuestas de preguntas de seguridad como credenciales robustas (hashing asimétrico)
+import bcrypt from 'bcrypt';
+const FORBIDDEN_EASY_ANSWERS = ['123456', 'smith', 'gomez', 'dog', 'cat', 'password'];
+app.post('/api/auth/security-questions/register', ensureAuthenticated, async (req: any, res) => {
+  const { question, answer } = req.body;
+  const cleanAnswer = answer.toLowerCase().replace(/\s+/g, '');
+  // 1. Validar un mínimo de complejidad o entropía en la respuesta
+  if (cleanAnswer.length < 4 || FORBIDDEN_EASY_ANSWERS.includes(cleanAnswer)) {
+    return res.status(400).json({ 
+      error: 'AnswerComplexityFailure', 
+      message: 'La respuesta elegida es demasiado simple o predecible.' 
+    });
+  }
+  // 2. Aplicar un algoritmo de hashing robusto de forma obligatoria (Bcrypt)
+  const hashedAnswer = await bcrypt.hash(cleanAnswer, 12);
+  await prisma.securityAnswer.create({
+    data: { 
+      userId: req.user.id, 
+      question, 
+      answer: hashedAnswer 
+    }
+  });
+  return res.json({ message: 'SecurityQuestionConfiguredSuccessfully' });
+});
+🛑 PA-07-08-1356 — Bypass de Validación de Audiencia y Receptor en Aserciones SAML
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El validador de respuestas SAML verifica la validez del esquema y la firma de la aserción, pero omite comprobar si el elemento Audience y Recipient del documento coincide con el identificador del Proveedor de Servicios de la propia organización (EntityID), permitiendo la reutilización de aserciones válidas destinadas a otras plataformas externas.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se aceptan aserciones sin contrastar la audiencia destinataria del XML
+app.post('/saml/consume', async (req, res) => {
+  const xml = Buffer.from(req.body.SAMLResponse, 'base64').toString();
+  const doc = new DOMParser().parseFromString(xml);
+  // Se verifica la firma general
+  if (verifySignature(xml)) {
+    // Error: No se verifica la coincidencia del elemento Audience
+    const userEmail = doc.getElementsByTagName('saml:NameID')[0].textContent;
+    return res.json({ success: true, email: userEmail });
+  }
+  return res.status(401).send();
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación exhaustiva del elemento Audience y Recipient en el procesamiento SAML
+const EXPECTED_SP_ENTITY_ID = 'https://app.enterprise.com/saml/metadata';
+const EXPECTED_ACS_URL = 'https://app.enterprise.com/saml/consume';
+app.post('/saml/consume', async (req, res) => {
+  const xml = Buffer.from(req.body.SAMLResponse, 'base64').toString();
+  const doc = new DOMParser().parseFromString(xml);
+  if (!verifySignature(xml)) {
+    return res.status(401).json({ error: 'SignatureVerificationFailed' });
+  }
+  // 1. Extraer y contrastar el elemento Audience
+  const audience = doc.getElementsByTagName('saml:Audience')[0]?.textContent;
+  if (audience !== EXPECTED_SP_ENTITY_ID) {
+    return res.status(400).json({ error: 'AudienceMismatch_UnauthorizedProvider' });
+  }
+  // 2. Extraer y contrastar el atributo Recipient del SubjectConfirmationData
+  const subjectConfirmationData = doc.getElementsByTagName('saml:SubjectConfirmationData')[0];
+  const recipient = subjectConfirmationData?.getAttribute('Recipient');
+  if (recipient !== EXPECTED_ACS_URL) {
+    return res.status(400).json({ error: 'RecipientURLMismatch_RequestMitigated' });
+  }
+  const userEmail = doc.getElementsByTagName('saml:NameID')[0]?.textContent;
+  return res.json({ success: true, email: userEmail });
+});
+🛑 PA-07-08-1357 — Divulgación de Datos de Identificación Personal (PII) durante el Registro de Usuarios
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La respuesta de registro de nuevos usuarios devuelve información sensible como nombres completos, direcciones físicas, números de teléfono y números de identificación fiscal directamente en el JSON de respuesta. Esto expone datos de identificación personal innecesarios a posibles interceptaciones u observadores del navegador cliente.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Exponer de forma indiscriminada todos los campos de la base de datos en el JSON devuelto
+app.post('/api/auth/register-user', async (req, res) => {
+  const { email, password, ssn, phone, address } = req.body;
+  const user = await prisma.user.create({
+    data: {
+      email,
+      password: await hashPassword(password),
+      ssn,   // Número de Seguro Social / Identificación Personal
+      phone,
+      address
+    }
+  });
+  return res.status(201).json(user); // Fuga de PII en texto plano
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Aplicar mapeo restrictivo (DTO) para excluir metadatos confidenciales en la respuesta
+app.post('/api/auth/register-user', async (req, res) => {
+  const { email, password, ssn, phone, address } = req.body;
+  // Hashear datos sensibles o guardarlos cifrados si la legislación lo requiere
+  const user = await prisma.user.create({
+    data: {
+      email,
+      password: await hashPassword(password),
+      ssn,
+      phone,
+      address
+    }
+  });
+  // Retornar estrictamente los metadatos de control mínimos necesarios para el flujo frontend
+  const registrationResponse = {
+    userId: user.id,
+    email: user.email,
+    registrationTimestamp: new Date(),
+    status: 'PENDING_VERIFICATION'
+  };
+  return res.status(201).json(registrationResponse);
+});
+🛑 PA-07-08-1358 — Descarga de JWKS sobre Protocolo Inseguro o sin Validación de Dominio (Dynamic Endpoint Resolution)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La resolución de llaves públicas OIDC (JWKS) descarga las claves dinámicas consultando la URL indicada directamente en el emisor (iss) del token JWT recibido, o utiliza el protocolo HTTP sin cifrar para descargarlas. Esto permite a un atacante inyectar un token con un emisor malicioso de su control y falsificar firmas con éxito.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: El servicio confía en la URL indicada dinámicamente en el issuer del JWT para descargar las claves de firma
+import axios from 'axios';
+app.get('/api/oidc/protected', async (req, res) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  const decoded: any = jwt.decode(token as string);
+  // Vulnerabilidad de oráculo: Se descarga la clave pública de cualquier URL dinámica que declare el token
+  const jwksUrl = `${decoded.iss}/.well-known/jwks.json`;
+  const response = await axios.get(jwksUrl); // Un atacante puede pasar 'http://attacker-sso.com'
+  const isValid = jwt.verify(token as string, response.data.key);
+  return res.json({ isValid });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Utilizar un emisor e IDP con URL pre-aprobadas y descarga forzosa sobre HTTPS
+import jwksClient from 'jwks-rsa';
+// Definir de forma inalterable y segura el origen del proveedor OIDC de confianza
+const ALLOWED_OIDC_ISSUER = 'https://trusted-auth.enterprise.com';
+const client = jwksClient({
+  jwksUri: `${ALLOWED_OIDC_ISSUER}/.well-known/jwks.json`, // Destino estático seguro
+  timeout: 5000 // Limitar tiempos de espera para evitar denegación de servicio (DoS)
+});
+app.get('/api/oidc/protected', (req, res) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).send();
+  // Validar de forma estricta contra la llave del Identity Provider oficial
+  jwt.verify(token, (header, callback) => {
+    client.getSigningKey(header.kid, (err, key) => {
+      const signingKey = key?.getPublicKey();
+      callback(null, signingKey);
+    });
+  }, { issuer: ALLOWED_OIDC_ISSUER, algorithms: ['RS256'] }, (err, decoded) => {
+    if (err) {
+      return res.status(401).json({ error: 'OIDC_Issuer_Verification_Failed' });
+    }
+    return res.json({ data: 'ProtectedResourceResolvedSuccessfully', user: decoded });
+  });
+});
+🛑 PA-07-08-1359 — Spoofing de Dominio de Correo Electrónico en Flujos de Invitación de Organización
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La funcionalidad de incorporación automática de usuarios a organizaciones basadas en su dominio de correo electrónico (domain-routing) confía en el parámetro de correo electrónico proporcionado por el frontend en el cuerpo de la petición. Esto permite a un atacante con una sesión activa enviar un correo falsificado que no le pertenece para forzar su inclusión en organizaciones privadas.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se asocia al usuario a la organización basada en un campo del payload del cuerpo
+app.post('/api/org/join-by-domain', ensureAuthenticated, async (req: any, res) => {
+  // El atacante puede estar autenticado con 'pwned@gmail.com' pero enviar 'targetEmail: admin@enterprise.com'
+  const { targetEmail } = req.body; 
+  const domain = targetEmail.split('@')[1];
+  const org = await prisma.organization.findUnique({ where: { allowedDomain: domain } });
+  if (org) {
+    await prisma.user.update({
+      where: { id: req.user.id },
+      data: { organizationId: org.id }
+    });
+    return res.json({ message: 'Welcome to the organization' });
+  }
+  return res.status(400).send();
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Utilizar la identidad de correo verificada y validada proveniente de la sesión de base de datos
+app.post('/api/org/join-by-domain', ensureAuthenticated, async (req: any, res) => {
+  // Obtener el ID del usuario directamente de la sesión de autenticación validada
+  const userId = req.user.id;
+  // Consultar la información legítima directamente en la persistencia confiable
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user || user.status !== 'ACTIVE_AND_VERIFIED') {
+    return res.status(403).json({ error: 'UserAccountMustBeFullyVerifiedToJoinOrg' });
+  }
+  const domain = user.email.split('@')[1];
+  // Buscar la coincidencia de dominio
+  const org = await prisma.organization.findUnique({ 
+    where: { allowedDomain: domain } 
+  });
+  if (!org) {
+    return res.status(404).json({ error: 'NoOrganizationMatchesEmailDomain' });
+  }
+  await prisma.user.update({
+    where: { id: userId },
+    data: { organizationId: org.id }
+  });
+  return res.json({ message: 'Welcome to the organization', orgName: org.name });
+});
+🛑 PA-07-08-1360 — Códigos de Respaldo (Backup Codes) MFA de Baja Entropía o Almacenados Inseguros
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La generación de códigos de respaldo (Backup Codes) para la recuperación del acceso MFA utiliza secuencias numéricas simples de baja longitud y entropía (ej. números aleatorios no criptográficos de 4 dígitos) y los almacena en texto claro en la base de datos, facilitando su adivinación por fuerza bruta.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Códigos de respaldo predecibles almacenados en texto plano en la base de datos
+app.post('/api/auth/mfa/generate-backups', ensureAuthenticated, async (req: any, res) => {
+  const codes = [];
+  for (let i = 0; i < 5; i++) {
+    // Math.random no es criptográficamente seguro y 4 dígitos es vulnerable a fuerza bruta rápida
+    const code = Math.floor(1000 + Math.random() * 9000).toString();
+    codes.push(code);
+  }
+  // Guardar en texto claro en la base de datos
+  await prisma.user.update({
+    where: { id: req.user.id },
+    data: { backupCodes: codes.join(',') }
+  });
+  return res.json({ backupCodes: codes });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Generar códigos con CSPRNG de alta longitud, hasheados de forma irreversible (Bcrypt) en la BD
+import crypto from 'crypto';
+import bcrypt from 'bcrypt';
+app.post('/api/auth/mfa/generate-backups', ensureAuthenticated, async (req: any, res) => {
+  const rawCodes: string[] = [];
+  const hashedCodesPromises: Promise<string>[] = [];
+  for (let i = 0; i < 8; i++) {
+    // Generar un código criptográfico fuerte de 12 caracteres alfanuméricos
+    const code = crypto.randomBytes(6).toString('hex'); // 12 caracteres hexadecimales
+    rawCodes.push(code);
+    // Hashear el código de forma individual para protegerlo en caso de robo de la base de datos
+    hashedCodesPromises.push(bcrypt.hash(code, 10));
+  }
+  const hashedCodes = await Promise.all(hashedCodesPromises);
+  // Almacenar los hashes en una tabla de relación segura uno-a-muchos
+  await prisma.backupCode.deleteMany({ where: { userId: req.user.id } }); // Revocar previos
+  await prisma.backupCode.createMany({
+    data: hashedCodes.map(hash => ({
+      userId: req.user.id,
+      codeHash: hash,
+      used: false
+    }))
+  });
+  // Retornar los códigos en plano al usuario una sola vez para su descarga segura
+  return res.json({ 
+    backupCodes: rawCodes,
+    message: 'Guarde estos códigos en un lugar seguro. No se volverán a mostrar en pantalla.' 
+  });
+});

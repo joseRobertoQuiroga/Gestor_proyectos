@@ -1,0 +1,771 @@
+﻿Subdominio 4.3: Controles de Acceso, Autorización y Gestión de Privilegios (PA-04-03-641 a 660)
+Continuamos con el diseño detallado de las especificaciones técnicas del Subdominio 4.3, bajo el estándar de calidad de producción extrema (RULE-0001). Este bloque aborda fallos de control de acceso a nivel de función (FULA), vulnerabilidades de IDOR (Insecure Direct Object References), escalada de privilegios horizontal/vertical, y la invalidación de controles basados en confianza implícita de red o cliente.
+PA-04-03-641: Referencia Directa Insegura a Objetos (IDOR) en Consultas de Base de Datos relacionales
+Severidad: ALTA (High)
+Mapeo CWE: CWE-639 (Authorization Bypass Through User-Controlled Key)
+Métricas Operacionales: Reducción a 0% del acceso no autorizado a registros de datos transaccionales mediante manipulación de parámetros numéricos secuenciales o identificadores directos.
+1. Contexto y Detalle Técnico
+Las vulnerabilidades IDOR ocurren cuando una aplicación utiliza un identificador proporcionado por el usuario (como un ID numérico de base de datos) para acceder directamente a un recurso sin realizar una comprobación de autorización adecuada. Un atacante puede simplemente alterar el ID (por ejemplo, en un endpoint /api/invoice/1001 a /api/invoice/1002) para acceder a registros de otros usuarios.
+La mitigación de fondo exige desvincular el acceso físico del identificador directo (usando UUIDs criptográficamente seguros versión 4 en su lugar para oscurecer la secuencialidad) y, de forma mandatoria, verificar en la capa de persistencia que el recurso solicitado pertenece inequívocamente al contexto del usuario autenticado en la sesión (current_user.id).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que toda consulta SQL/ORM que filtre por un identificador de recurso incluya siempre un filtro secundario con el identificador del usuario propietario (tenant_id o user_id).
+[ ] No exponer IDs de base de datos secuenciales auto-incrementales en las APIs públicas; utilizar identificadores UUIDv4.
+[ ] Implementar pruebas de control de acceso automatizadas que verifiquen el rechazo de recursos cruzados entre distintos usuarios autenticados con el mismo rol.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar métodos de consulta ORM (como findById, findOne) donde el parámetro de búsqueda provenga de una variable de petición (req.params) sin que se concatene o valide el contexto de sesión del usuario de forma contigua en la cláusula where.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (C# / Entity Framework Core)
+C#
+// MAL: Se busca la factura únicamente con el ID provisto por el cliente.
+// Cualquier usuario autenticado puede adivinar e inyectar el ID de factura de otro cliente.
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+[ApiController]
+[Route("api/[controller]")]
+public class InvoicesControllerInsecure : ControllerBase
+{
+    private readonly AppDbContext _context;
+    public InvoicesControllerInsecure(AppDbContext context) { _context = context; }
+    [HttpGet("{invoiceId}")]
+    public async Task<IActionResult> GetInvoice(int invoiceId)
+    {
+        // Vulnerabilidad IDOR: No se valida si el usuario autenticado es dueño de la factura
+        var invoice = await _context.Invoices.FirstOrDefaultAsync(i => i.Id == invoiceId);
+        if (invoice == null) return NotFound();
+        return Ok(invoice);
+    }
+}
+Código Optimizado (C# / Entity Framework Core)
+C#
+// BIEN: Validación de propiedad multi-inquilino/multi-usuario.
+// La consulta filtra estrictamente por el ID del recurso Y por el ID del usuario autenticado (extraído de los Claims del JWT).
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using System.Security.Claims;
+[ApiController]
+[Route("api/[controller]")]
+public class InvoicesControllerSecure : ControllerBase
+{
+    private readonly AppDbContext _context;
+    public InvoicesControllerSecure(AppDbContext context) { _context = context; }
+    [HttpGet("{invoiceId}")]
+    public async Task<IActionResult> GetInvoiceSecure(Guid invoiceId) // Uso de UUID para evitar secuencialidad
+    {
+        // 1. Extraer de manera segura el identificador del usuario autenticado de los Claims del token
+        var userIdClaim = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+        if (string.IsNullOrEmpty(userIdClaim) || !Guid.TryParse(userIdClaim, out Guid authenticatedUserId))
+        {
+            return Unauthorized("Invalid or missing user context.");
+        }
+        // 2. Realizar la consulta exigiendo la coincidencia del ID del recurso Y la propiedad del usuario
+        var invoice = await _context.Invoices
+            .FirstOrDefaultAsync(i => i.SecureId == invoiceId && i.OwnerUserId == authenticatedUserId);
+        if (invoice == null)
+        {
+            // Se retorna NotFound para prevenir ataques de enumeración activa de recursos existentes
+            return NotFound("Invoice not found or unauthorized access.");
+        }
+        return Ok(invoice);
+    }
+}
+PA-04-03-642: Escalada de Privilegios mediante Manipulación de Parámetros de Rol en Registro/Actualización (Mass Assignment)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-915 (Improperly Controlled Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Reducción a 0% de los casos de auto-promoción de privilegios de cuentas normales a perfiles administradores mediante manipulación de propiedades del JSON.
+1. Contexto y Detalle Técnico
+La vulnerabilidad de asignación masiva (Mass Assignment) ocurre cuando un framework de desarrollo deserializa un payload JSON del cliente y lo asocia automáticamente a un objeto de modelo de datos de la aplicación sin discriminar qué campos deben ser de solo lectura.
+Si un modelo de usuario contiene propiedades críticas como is_admin, role o permissions_mask, un atacante puede inyectar estas propiedades en el cuerpo de una petición de registro o actualización ({"username": "attacker", "is_admin": true}). Si el backend guarda el modelo directamente, el atacante obtendrá privilegios administrativos inmediatos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir el paso de modelos de persistencia o entidades de base de datos directas como parámetros de entrada en los controladores.
+[ ] Utilizar DTOs (Data Transfer Objects) dedicados con validaciones estrictas de propiedades que expongan únicamente los campos editables por el usuario.
+[ ] Configurar propiedades de solo lectura en los esquemas de mapeo o usar configuraciones que prohíban explícitamente atributos no declarados (como extra = 'forbid' en Python o equivalentes).
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Localizar el guardado directo de entidades de base de datos (context.Update(entity), entity.save()) donde la entidad haya sido instanciada o vinculada directamente desde los datos crudos del cuerpo del request del cliente.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / Sequelize)
+TypeScript
+// MAL: Se pasa todo el cuerpo de la petición (req.body) directamente al método de creación de base de datos.
+// Un usuario malicioso puede inyectar "role": "admin" en el payload JSON.
+import { Request, Response } from 'express';
+import { User } from '../models/User';
+export async function createUserInsecure(req: Request, res: Response) {
+    try {
+        // Vulnerabilidad crítica de Mass Assignment
+        const user = await User.create(req.body); 
+        return res.status(201).json(user);
+    } catch (error) {
+        return res.status(500).json({ error: 'Internal error' });
+    }
+}
+Código Optimizado (Node.js / Sequelize + DTO explícito)
+TypeScript
+// BIEN: Definición explícita de campos permitidos a través de un DTO de creación.
+// Los campos sensibles como 'role' se asignan de forma fija por el sistema y no se extraen del cuerpo de la petición.
+import { Request, Response } from 'express';
+import { User } from '../models/User';
+import { z } from 'zod';
+// Esquema de entrada estricto para el registro
+const UserRegisterSchema = z.object({
+    username: z.string().min(3).max(30),
+    email: z.string().email(),
+    password: z.string().min(12)
+});
+export async function createUserSecure(req: Request, res: Response) {
+    try {
+        // 1. Validar sintácticamente el payload descartando campos sobrantes
+        const validatedData = UserRegisterSchema.parse(req.body);
+        // 2. Crear el objeto con asignación explícita (Mapeo estricto del DTO)
+        const user = await User.create({
+            username: validatedData.username,
+            email: validatedData.email,
+            passwordHash: await hashPassword(validatedData.password), // Función utilitaria de hash
+            role: 'customer', // Se asigna por defecto el rol de menor privilegio de forma dura
+            isActive: true
+        });
+        // 3. Devolver una respuesta que no filtre el password_hash
+        return res.status(201).json({
+            id: user.id,
+            username: user.username,
+            email: user.email,
+            role: user.role
+        });
+    } catch (error) {
+        if (error instanceof z.ZodError) {
+            return res.status(400).json({ errors: error.errors });
+        }
+        return res.status(500).json({ error: 'Registration failed' });
+    }
+}
+async function hashPassword(password: string): Promise<string> {
+    // Implementación interna de hash seguro (ej. Argon2id o bcrypt)
+    return "$argon2id$...";
+}
+PA-04-03-643: Omisión de Control de Acceso por Validación Incompleta de Headers HTTP de Confianza (Bypass via X-Original-URL / X-Rewrite-URL)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-288 (Authentication Bypass Using an Alternate Path or Channel)
+Métricas Operacionales: Bloqueo del bypass de políticas de seguridad impuestas por balanceadores de carga o proxies inversos (ej. Nginx, Cloudflare) en rutas restringidas.
+1. Contexto y Detalle Técnico
+Muchos proxies inversos y Gateways de APIs procesan el enrutamiento e imponen controles de acceso de manera perimetral basándose en el path de la URL solicitado. Sin embargo, ciertos servidores de aplicaciones de backend (como frameworks basados en PHP, ASP.NET o Node.js) admiten cabeceras de enrutamiento histórico heredadas como X-Original-URL o X-Rewrite-URL para determinar la ruta interna que debe responder.
+Un atacante puede realizar una petición a una ruta pública autorizada por el WAF/Proxy (ej. /) pero adjuntar la cabecera X-Original-URL: /admin/delete-database. El proxy inverso autoriza la petición al ver la ruta pública /, pero el framework de backend lee la cabecera y enruta internamente la petición a la acción administrativa, evadiendo por completo el control perimetral.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que el proxy inverso o Gateway de API purgue de forma mandatoria las cabeceras X-Original-URL y X-Rewrite-URL de todas las peticiones entrantes del exterior antes de reenviarlas a los servidores de aplicación.
+[ ] Deshabilitar el soporte de enrutamiento dinámico basado en cabeceras HTTP de anulación de URL en los frameworks de backend.
+[ ] Implementar controles de autorización basados en el contexto local de la aplicación (Middleware de sesión) en lugar de depender exclusivamente de la autorización perimetral basada en el string de la URL.
+3. Plantilla de Mitigación y Corrección
+Configuración Vulnerable (Nginx - Permisivo con Headers de Reescritura)
+Nginx
+# MAL: Nginx reenvía todas las cabeceras directamente al backend.
+# El backend de ASP.NET o Node.js procesará X-Original-URL redirigiendo lógicamente la ejecución.
+server {
+    listen 80;
+    server_name myapp.com;
+    location / {
+        proxy_pass http://backend_servers;
+        # No se realiza limpieza de cabeceras de redirección heredadas
+    }
+}
+Configuración Optimizada (Nginx - Purgado de Headers Críticos)
+Nginx
+# BIEN: Se remueven explícitamente las cabeceras que alteran el enrutamiento lógico 
+# antes de entregar la petición a los servidores de aplicación internos.
+server {
+    listen 80;
+    server_name myapp.com;
+    location / {
+        # Purgar cabeceras potencialmente maliciosas utilizadas para eludir controles de ruta
+        proxy_set_header X-Original-URL "";
+        proxy_set_header X-Rewrite-URL "";
+        proxy_set_header X-Forwarded-Server "";
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_pass http://backend_servers;
+    }
+}
+PA-04-03-644: Escalada de Privilegios Vertical mediante Fuga de Control de Acceso a Nivel de Función (BFLA / FULA)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Asegurar que ninguna interfaz o API expuesta sea accesible para usuarios con roles insuficientes, independientemente de la oscuridad o complejidad de la URL.
+1. Contexto y Detalle Técnico
+La vulnerabilidad de control de acceso a nivel de función roto (BFLA / FULA) ocurre cuando una aplicación restringe el acceso a funciones específicas en la interfaz de usuario (ocultando botones de administración o enlaces), pero no valida la autorización de manera equivalente en los endpoints de la API de backend que ejecutan la lógica real de negocio.
+Un atacante con el rol de Usuario común puede interceptar peticiones, descubrir las rutas administrativas (como /api/v1/admin/get-system-logs o /api/v1/users/delete) y llamarlas directamente de forma exitosa si el backend carece de una verificación explícita de roles para ese controlador.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No depender bajo ningún escenario de la "seguridad por oscuridad" u ocultación de elementos visuales en el frontend.
+[ ] Asegurar que cada endpoint e hilo de ejecución de API valide explícitamente el rol o privilegios mínimos necesarios del token de sesión antes de interactuar con el controlador.
+[ ] Utilizar un enfoque de "Denegación por Defecto" (Default Deny), donde todo endpoint requiera autenticación y rol específico a menos que se declare explícitamente como público de forma consciente.
+3. Patrón de Validación Automatizable (AST / Regex)
+Lógica de Detección: Detectar la ausencia de decoradores de autorización (como @Authorize(Roles = "Admin") en .NET/Java o middlewares equivalentes en Express/FastAPI) en los controladores de API que realicen operaciones de escritura o lectura administrativa.
+4. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / FastAPI)
+Python
+# MAL: El endpoint administrativo para borrar usuarios no implementa ninguna verificación de roles.
+# Cualquiera que conozca el endpoint puede borrar cuentas enviando un token JWT válido de usuario común.
+from fastapi import FastAPI, Depends, HTTPException, status
+from security import get_current_user # Solo valida autenticación general, no roles
+app = FastAPI()
+@app.delete("/api/v1/users/{user_id}")
+def delete_user_insecure(user_id: int, current_user: dict = Depends(get_current_user)):
+    # Vulnerabilidad: Se asume que solo el administrador conoce o llama a este endpoint
+    db_delete_user(user_id)
+    return {"status": "user deleted"}
+Código Optimizado (Python / FastAPI)
+Python
+# BIEN: Implementación de un validador de roles estricto en la inyección de dependencias.
+# Se exige de forma mandatoria la pertenencia al rol 'admin' antes de procesar cualquier instrucción.
+from fastapi import FastAPI, Depends, HTTPException, status
+from security import get_current_user
+app = FastAPI()
+# Clase de validación de roles reutilizable (RBAC)
+class RoleChecker:
+    def __init__(self, allowed_roles: list[str]):
+        self.allowed_roles = allowed_roles
+    def __call__(self, current_user: dict = Depends(get_current_user)):
+        # 1. Comprobar que el rol del token se encuentre en la lista de aprobados
+        if current_user.get("role") not in self.allowed_roles:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Operation not permitted. Insufficient privileges."
+            )
+        return current_user
+# Instanciación de restricciones
+require_admin = RoleChecker(["admin"])
+@app.delete("/api/v1/users/{user_id}", dependencies=[Depends(require_admin)])
+def delete_user_secure(user_id: int):
+    # La ejecución solo llega aquí si el validador de dependencias confirma rol de administrador
+    db_delete_user(user_id)
+    return {"status": "user deleted successfully"}
+PA-04-03-645: Omisión de Validación de Estado del Inquilino en Entornos Multi-Tenant (Cross-Tenant Data Leakage)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-639 (Authorization Bypass Through User-Controlled Key)
+Métricas Operacionales: Eliminación absoluta de fugas de datos entre empresas cliente (inquilinos) alojadas en el mismo backend compartido (Software as a Service).
+1. Contexto y Detalle Técnico
+En las arquitecturas de software multi-inquilino (multi-tenant), múltiples empresas o clientes comparten la misma infraestructura lógica de base de datos. Si el sistema asume de forma implícita que el inquilino que solicita un recurso es el correcto solo porque la sesión está iniciada, un atacante puede alterar identificadores o usar tokens válidos obtenidos legítimamente en su propio inquilino (Tenant A) para acceder o modificar la información crítica del inquilino víctima (Tenant B).
+La mitigación definitiva a nivel de código exige que el identificador del inquilino (tenant_id) se resuelva de forma estricta a través de variables de sesión firmadas criptográficamente en el servidor (como Claims no modificables en el token JWT) y nunca a través de parámetros de entrada controlados por el cliente en las peticiones HTTP (GET/POST).
+2. Puntos Clave de Verificación (Checklist)
+[ ] No permitir bajo ninguna circunstancia el envío del identificador del inquilino (tenant_id) en los parámetros de consulta o el cuerpo de la petición HTTP para consultas de lectura o escritura de datos.
+[ ] Configurar filtros globales de consulta en el ORM de persistencia para inyectar automáticamente la restricción tenant_id = current_tenant_id en cada interacción de base de datos.
+[ ] Asegurar que las claves primarias compuestas contengan siempre la clave de partición del inquilino para prevenir colisiones o acceso cruzado.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java / Spring Boot + JPA)
+Java
+// MAL: El ID del inquilino se recibe como un parámetro en la cabecera o query string.
+// Un cliente legítimo del Tenant_1 puede enviar el valor de "Tenant_2" para exfiltrar sus reportes.
+import org.springframework.web.bind.annotation.*;
+import org.springframework.beans.factory.annotation.Autowired;
+import java.util.List;
+@RestController
+@RequestMapping("/api/reports")
+public class ReportControllerInsecure {
+    @Autowired private ReportRepository reportRepository;
+    @GetMapping
+    public List<Report> getReports(@RequestHeader("X-Tenant-ID") String tenantId) {
+        // Vulnerabilidad crítica: Confianza implícita en cabeceras inyectables por el cliente
+        return reportRepository.findByTenantId(tenantId);
+    }
+}
+Código Optimizado (Java / Spring Boot + Spring Security Context)
+Java
+// BIEN: El ID del inquilino se recupera de manera directa y exclusiva desde el contexto de autenticación
+// de Spring Security (reconstruido en base al JWT validado y firmado criptográficamente por la firma del servidor).
+import org.springframework.web.bind.annotation.*;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.core.Authentication;
+import java.util.List;
+@RestController
+@RequestMapping("/api/reports")
+public class ReportControllerSecure {
+    @Autowired private ReportRepository reportRepository;
+    @GetMapping
+    public List<Report> getReportsSecure() {
+        // 1. Obtener la autenticación actual del contexto seguro del servidor
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication == null || !authentication.isAuthenticated()) {
+            throw new SecurityException("Unauthorized context.");
+        }
+        // 2. Extraer el TenantID mapeado de forma segura durante la decodificación del JWT
+        CustomUserPrincipal principal = (CustomUserPrincipal) authentication.getPrincipal();
+        String authenticatedTenantId = principal.getTenantId(); // Inmutable y verificado
+        // 3. Consultar datos exclusivamente bajo el inquilino autenticado
+        return reportRepository.findByTenantId(authenticatedTenantId);
+    }
+}
+Subdominio 4.3: Controles de Acceso, Autorización y Gestión de Privilegios (PA-04-03-646 a 660)
+Continuamos con el diseño detallado de las especificaciones técnicas del Subdominio 4.3, manteniendo el estándar de calidad de producción extrema (RULE-0001). Cubriremos las especificaciones desde la PA-04-03-646 hasta la PA-04-03-660.
+PA-04-03-646: Escalada de Privilegios mediante Manipulación del Contexto de Sesión en Memoria Compartida (Session Race Conditions / State Pollution)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-362 (Concurrent Execution using Shared Resource with Improper Synchronization)
+Métricas Operacionales: Reducción del riesgo de colisiones de privilegios o filtrado de identidades bajo alta concurrencia a un 0% mediante la implementación de hilos con aislamiento de estado.
+1. Contexto y Detalle Técnico
+En aplicaciones web que utilizan servidores con subprocesos concurrentes (multithreading), la manipulación inadecuada de variables de sesión globales, propiedades de clase estáticas o de ámbito Singleton puede provocar condiciones de carrera (Race Conditions).
+Si la información de autorización de un usuario se escribe temporalmente en un objeto de almacenamiento compartido o no protegido contra accesos concurrentes durante el ciclo de vida de la petición HTTP, un segundo hilo que procesa la solicitud de otro usuario puede leer el contexto de sesión contaminado antes de que sea destruido, permitiendo la elusión de privilegios.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir el uso de variables estáticas o propiedades de instancia de controladores (Singletons) para almacenar la sesión del usuario o tokens.
+[ ] Asegurar que el contexto de la sesión y autenticación se almacene en variables de alcance local al hilo de ejecución (como ThreadLocal en Java o AsyncLocal en .NET).
+[ ] Forzar el uso de estados estrictamente inmutables durante el ciclo de vida del procesamiento del Request.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java)
+Java
+// MAL: El controlador es un Singleton por defecto en Spring. 
+// Guardar el contexto del usuario en una variable de instancia causa condiciones de carrera críticas.
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping("/api/admin")
+public class AdminControllerInsecure {
+    // Almacenamiento mutable compartido entre todos los hilos concurrentes
+    private String currentUserId; 
+    @PostMapping("/setup")
+    public void setupContext(@RequestHeader("X-User-ID") String userId) {
+        this.currentUserId = userId; // Fuga de estado entre peticiones concurrentes
+    }
+    @DeleteMapping("/destroy")
+    public String performAction() {
+        if ("admin_root".equals(this.currentUserId)) {
+            return "Database purged.";
+        }
+        return "Unauthorized.";
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Uso de variables de alcance local a nivel del hilo de petición.
+// El estado se extrae de forma síncrona de los atributos de la petición HTTP asignados a este hilo específico.
+import org.springframework.web.bind.annotation.*;
+import jakarta.servlet.http.HttpServletRequest;
+@RestController
+@RequestMapping("/api/admin")
+public class AdminControllerSecure {
+    @DeleteMapping("/destroy")
+    public String performActionSecure(HttpServletRequest request) {
+        // Recuperar el atributo directamente del contexto de la petición actual (Thread-Safe)
+        String currentUserId = (String) request.getAttribute("AUTHENTICATED_USER_ID");
+        if ("admin_root".equals(currentUserId)) {
+            return "Database purged securely.";
+        }
+        return "Unauthorized.";
+    }
+}
+PA-04-03-647: Omisión de Restricciones Geográficas e IP mediante Manipulación de Cabeceras HTTP de Redirección (Bypass via X-Forwarded-For)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-290 (Authentication Bypass by Spoofing)
+Métricas Operacionales: Bloqueo de técnicas de spoofing de IP de red para la evasión de geofencing o listas de control de acceso (ACLs).
+1. Contexto y Detalle Técnico
+Las aplicaciones que imponen políticas de acceso basadas en la dirección IP o la ubicación geográfica del cliente a menudo confían en la cabecera X-Forwarded-For para identificar la IP de origen. Dado que las cabeceras HTTP son totalmente controlables por el remitente, si el backend o proxy inverso no valida de forma estricta la cadena de retransmisión (Hop Chain), un atacante puede inyectar una IP autorizada de confianza o una dirección del rango de loopback local (127.0.0.1) en dicha cabecera.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No confiar nunca en X-Forwarded-For o X-Real-IP si provienen directamente del cliente sin pasar por un proxy inverso de confianza que limpie y sobrescriba el valor.
+[ ] Configurar el proxy inverso (Nginx, HAProxy) para rechazar o sobrescribir de forma destructiva cualquier cabecera de dirección IP de reenvío enviada por clientes externos antes de enrutar al backend.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / FastAPI + Trusted Proxies)
+Python
+# BIEN: Validación y extracción estructurada de la dirección IP de origen
+# limitando de forma exclusiva el análisis de la cabecera a proxies de confianza configurados.
+from fastapi import FastAPI, Request, HTTPException
+app = FastAPI()
+TRUSTED_PROXIES = {"10.0.0.1", "10.0.0.2"} // Direcciones de red internas de los proxies inversos
+def get_client_ip(request: Request) -> str:
+    # 1. Obtener la IP del emisor directo de la petición TCP de red
+    direct_client = request.client.host if request.client else None
+    # 2. Si el emisor directo no es un proxy de confianza, usar únicamente su IP real de socket TCP
+    if direct_client not in TRUSTED_PROXIES:
+        return direct_client
+    # 3. Si el emisor es de confianza, procesar de forma segura la cabecera X-Forwarded-For
+    xff = request.headers.get("X-Forwarded-For")
+    if xff:
+        ips = [ip.strip() for ip in xff.split(",")]
+        # Retorna el primer nodo confiable (origen real del cliente)
+        if ips:
+            return ips[0]
+    return direct_client
+PA-04-03-648: Inyección y Escalada de Privilegios mediante Manipulación de Cookies de Estado de Sesión No Firmadas (State Tampering)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-539 (Use of Insufficiently Sensitive Cookies)
+Métricas Operacionales: Asegurar que la manipulación local de datos por parte del cliente no pueda modificar el estado lógico interno del usuario de forma directa.
+1. Contexto y Detalle Técnico
+Almacenar valores de configuración de seguridad, tales como roles de acceso o el identificador del usuario, directamente en cookies del navegador o variables de almacenamiento local (localStorage) en formato plano sin firma criptográfica expone a la aplicación a una escalada de privilegios simple. El usuario puede modificar los valores en las herramientas de desarrollador y enviar peticiones alteradas.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar la serialización de estado basada exclusivamente en sesiones del lado del servidor referenciadas por un ID de sesión criptográficamente fuerte.
+[ ] Si se utilizan cookies de estado del lado del cliente, firmar y cifrar su contenido de forma simétrica utilizando esquemas criptográficos robustos como AES-256-GCM.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Express con Cookie Firmada)
+TypeScript
+import express from 'express';
+import cookieParser from 'cookie-parser';
+const app = express();
+// Configuración de cookie-parser con clave secreta fuerte para firmar criptográficamente el contenido
+app.use(cookieParser('SUPER_SECRET_SIGNING_KEY_123456789'));
+app.get('/api/dashboard', (req, res) => {
+    // Recuperar la cookie firmada. Si fue modificada en el cliente, la firma fallará y devolverá undefined.
+    const userRole = req.signedCookies.role;
+    if (!userRole) {
+        return res.status(401).json({ error: "Session validation failed or cookie tampered." });
+    }
+    if (userRole === 'admin') {
+        return res.json({ access: "granted" });
+    }
+    return res.json({ access: "restricted" });
+});
+PA-04-03-649: Omisión de Control de Acceso por Validación Incompleta del Método HTTP (Method HTTP Spoofing / Tunneling)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Bloqueo de la evasión de políticas de filtrado web basadas únicamente en verbos estándar (GET, POST).
+1. Contexto y Detalle Técnico
+Ciertas infraestructuras de red o servidores de aplicaciones procesan cabeceras como X-HTTP-Method-Override, _method en parámetros POST o X-HTTP-Method para canalizar peticiones alternativas sobre túneles POST estándar. Si la aplicación restringe el endpoint /admin para el método POST pero el atacante envía un método GET con la cabecera X-HTTP-Method-Override: POST, la lógica de enrutamiento puede procesar la petición como POST saltando filtros perimetrales del cortafuegos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Deshabilitar de forma global middlewares de reescritura de métodos HTTP (method-override en Node, PHP u homólogos) a menos que sea estrictamente indispensable.
+[ ] Aplicar restricciones de seguridad uniformes en todos los verbos HTTP posibles para la misma ruta física.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Ruby on Rails)
+Ruby
+# BIEN: Deshabilitar el soporte global para la cabecera de anulación de métodos HTTP
+# en la configuración del middleware de la aplicación en el archivo config/application.rb.
+module SecureApp
+  class Application < Rails::Application
+    # Desactivar la interceptación y reescritura de verbos HTTP basados en parámetros de formulario o cabeceras
+    config.middleware.delete ActionDispatch::RequestMethodSelector if defined?(ActionDispatch::RequestMethodSelector)
+  end
+end
+PA-04-03-650: Ausencia de Control de Acceso a Archivos Físicos del Servidor en Almacenamiento Adjunto (Unchecked File Access Path)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Garantizar que los adjuntos, archivos PDF o facturas guardadas no puedan ser enumerados y descargados por terceros sin autenticación.
+1. Contexto y Detalle Técnico
+Es común que las aplicaciones guarden facturas, informes médicos u otros archivos confidenciales subidos por los usuarios en carpetas del servidor y expongan estas rutas de manera directa (ej. [https://example.com/uploads/2026/invoice-12345.pdf](https://example.com/uploads/2026/invoice-12345.pdf)). Si el servidor web está mal configurado o expone los archivos de forma directa sin pasar por la capa de autorización de la aplicación, cualquiera que deduzca la ruta podrá descargar los documentos sin restricciones.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No almacenar archivos privados en el directorio público o raíz accesible directamente por el servidor web (como public/, wwwroot/ o htdocs/).
+[ ] Canalizar la descarga de archivos mediante controladores autenticados de la aplicación que lean el recurso del disco y comprueben los privilegios antes de escribir el archivo en el flujo de salida HTTP.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Express)
+TypeScript
+import express, { Request, Response } from 'express';
+import path from 'path';
+import fs from 'fs';
+const app = express();
+const SECURE_STORAGE_PATH = '/opt/app/secure_uploads/'; // Ruta privada, fuera del directorio estático
+app.get('/download/invoice/:filename', (req: Request, res: Response) => {
+    // 1. Validar autenticación de sesión
+    const userId = req.headers['x-authenticated-user-id'];
+    if (!userId) return res.status(401).send("Unauthorized");
+    const filename = req.params.filename;
+    // 2. Prevenir Directory Traversal y ataques de manipulación de rutas
+    const safeFilename = path.basename(filename);
+    const absoluteFilePath = path.join(SECURE_STORAGE_PATH, safeFilename);
+    // 3. Comprobar autorización en base de datos de forma transaccional antes de enviar el archivo
+    const isOwner = checkOwnership(userId, safeFilename);
+    if (!isOwner) {
+        return res.status(403).send("Forbidden: Access denied to this file.");
+    }
+    if (fs.existsSync(absoluteFilePath)) {
+        return res.sendFile(absoluteFilePath);
+    }
+    return res.status(404).send("File not found");
+});
+function checkOwnership(userId: string | string[], filename: string): boolean {
+    // Simulación de lógica de verificación de propiedad en Base de Datos
+    return true; 
+}
+PA-04-03-651: Elevación de Privilegios mediante Manipulación de Reclamaciones de Tokens JWT Modificables (Weak JWT Validation)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-287 (Improper Authentication)
+Métricas Operacionales: Garantizar la inmutabilidad de los datos lógicos de los claims del cliente contenidos en tokens portadores (Bearer).
+1. Contexto y Detalle Técnico
+Las implementaciones que extraen roles del usuario directamente del token de sesión (como un JWT) sin validar previamente la firma criptográfica mediante el algoritmo acordado (alg) permiten al atacante alterar el payload JSON del token y autodeclarar permisos de superusuario, burlando el control de acceso en el backend.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Validar siempre la integridad de la firma de manera síncrona en cada petición web utilizando un algoritmo de cifrado asimétrico robusto como RS256 o ES256.
+[ ] No admitir de forma absoluta el algoritmo none en la cabecera del JWT ("alg": "none").
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / PyJWT)
+Python
+# BIEN: Validación rigurosa de firma JWT limitando explícitamente los algoritmos permitidos.
+import jwt
+SECRET_KEY = "SUPER_SECURE_HARDENED_KEY_SIGNING"
+def verify_and_get_role(token: str) -> str:
+    try:
+        # Forzar la verificación explícita del algoritmo y de la firma del emisor
+        payload = jwt.decode(
+            token, 
+            SECRET_KEY, 
+            algorithms=["HS256"], # No admite "none" ni otros algoritmos débiles
+            options={"require": ["exp", "iss"]}
+        )
+        return payload.get("role", "guest")
+    except jwt.ExpiredSignatureError:
+        raise PermissionError("Token expired.")
+    except jwt.InvalidTokenError:
+        raise PermissionError("Invalid security token signature.")
+PA-04-03-652: Falta de Autorización en Arquitecturas Orientadas a Servicios y Microservicios (Internal gRPC / REST Lack of Auth)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-306 (Missing Authentication for Critical Function)
+Métricas Operacionales: Eliminación de la premisa de "Red Interna Segura", garantizando validaciones de privilegios de extremo a extremo.
+1. Contexto y Detalle Técnico
+En arquitecturas distribuidas de microservicios, es un error recurrente omitir el control de acceso en los microservicios internos que no están directamente expuestos al exterior, asumiendo que solo la Gateway pública realiza las comprobaciones. Si un atacante compromete un microservicio perimetral, puede realizar llamadas internas sin autenticar a servicios críticos de datos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar autenticación y autorización en cada servicio y microservicio mediante el uso de tokens mutuamente acordados (ej. JWT entre servicios) o Service Meshes seguros con mTLS (Mutual TLS) obligatorio.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go / interceptor gRPC con validación mTLS / Token)
+Go
+package main
+import (
+"context"
+"google.golang.org/grpc"
+"google.golang.org/grpc/codes"
+"google.golang.org/grpc/metadata"
+"google.golang.org/grpc/status"
+)
+// Interceptor gRPC de servidor para forzar validación de token de autorización de microservicios
+def UnaryAuthInterceptor(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+md, ok := metadata.FromIncomingContext(ctx)
+if !ok {
+return nil, status.Errorf(codes.Unauthenticated, "missing metadata context")
+}
+authHeader := md.Get("authorization")
+if len(authHeader) == 0 || authHeader[0] != "ServiceSecretTokenVerify123!" {
+return nil, status.Errorf(codes.PermissionDenied, "unauthorized internal microservice caller")
+}
+return handler(ctx, req)
+}
+PA-04-03-653: Exposición Insegura de Atributos de Modelo mediante Serializadores (Over-sharing / Information Disclosure)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-213 (Exposure of Sensitive Information Due to Incompatible Schemas)
+Métricas Operacionales: Evitar la fuga pasiva de credenciales y campos de metadatos de depuración internos de la base de datos hacia usuarios externos.
+1. Contexto y Detalle Técnico
+Ocurre cuando las APIs serializan objetos del modelo de base de datos directamente hacia JSON en la respuesta de red. Atributos internos del sistema, como hashes de contraseñas, tokens de recuperación, logs de depuración o campos lógicos internos, se envían al cliente porque el serializador de la base de datos no tiene exclusiones preventivas.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar propiedades de exclusión en los serializadores del ORM de manera preventiva.
+[ ] Implementar de forma estricta DTOs (Data Transfer Objects) que limiten el alcance de salida de los datos a nivel de controlador.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go)
+Go
+package main
+import "encoding/json"
+// Estructura interna de base de datos
+type DBUser struct {
+ID           int    `json:"id"`
+Username     string `json:"username"`
+PasswordHash string `json:"-"` // El tag '-' previene de forma absoluta la serialización
+SecretReset  string `json:"-"`
+}
+// DTO de respuesta segura para el cliente externo
+type UserResponseDTO struct {
+ID       int    `json:"id"`
+Username string `json:"username"`
+}
+func GetSafeUserResponse(dbUser DBUser) ([]byte, error) {
+// Se asocian explícitamente los campos limitados al DTO de salida
+dto := UserResponseDTO{
+ID:       dbUser.ID,
+Username: dbUser.Username,
+}
+return json.Marshal(dto)
+}
+PA-04-03-654: Configuración Insegura de Control de Acceso basado en Roles mediante Inyección de Expresiones (SpEL Injection en Spring Security)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-94 (Improper Control of Generation of Code)
+Métricas Operacionales: Reducción a 0% de ejecución de código mediante inyecciones en el motor de expresiones de seguridad de backend.
+1. Contexto y Detalle Técnico
+En sistemas Java que utilizan Spring Security, los decoradores @PreAuthorize y @PostAuthorize evalúan condiciones basadas en el motor de lenguaje de expresiones Spring Expression Language (SpEL). Si el desarrollador concatena de forma dinámica inputs controlados por el usuario dentro de estas anotaciones, el atacante puede inyectar código Java arbitrario que se ejecutará con el contexto privilegios del servidor de aplicaciones.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir la concatenación de variables y strings dinámicos dentro de las directivas @PreAuthorize o @PostAuthorize.
+[ ] Utilizar exclusivamente parámetros posicionales o mapeados de Spring Expression Language (ej. #id).
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java)
+Java
+// MAL: El input del cliente se concatena en el string del motor de expresiones SpEL.
+// Un atacante puede enviar un payload en 'userId' para ejecutar comandos del sistema operativo.
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class UserControllerInsecure {
+    @GetMapping("/user/{userId}")
+    @PreAuthorize("hasRole('ADMIN') or #userId == " + "authenticatedUser") // Concatenación vulnerable
+    public String getUserData(@PathVariable String userId) {
+        return "User data details";
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Uso de variables parametrizadas con el símbolo '#' nativo de SpEL.
+// Previene de forma absoluta la interpretación sintáctica maliciosa de inputs dinámicos de usuario.
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.bind.annotation.*;
+@RestController
+public class UserControllerSecure {
+    @GetMapping("/user/{userId}")
+    @PreAuthorize("hasRole('ADMIN') or #userId == authentication.principal.username") // Referencia segura de variables
+    public String getUserDataSecure(@PathVariable String userId) {
+        return "User data details secure";
+    }
+}
+PA-04-03-655: Omisión de Control de Acceso mediante Evasión de la Cadena de Middleware (Middleware Short-Circuiting)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Garantizar la correcta ejecución del flujo de autenticación para todas las rutas internas, eliminando retornos asíncronos prematuros descontrolados.
+1. Contexto y Detalle Técnico
+Ocurre en frameworks como Express o FastAPI donde el desarrollador diseña middlewares de validación de autenticación con llamadas asíncronas asíncronas no asimiladas (next()). Si el middleware de validación devuelve prematuramente un flujo de control sin esperar a la verificación remota de base de datos o llamada externa, la petición continúa hacia la lógica protegida de forma no autenticada.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Verificar que todos los middlewares asíncronos en Node.js utilicen async/await de forma estricta y controlen de manera uniforme el flujo mediante estructuras try/catch.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Express)
+TypeScript
+import { Request, Response, NextFunction } from 'express';
+// BIEN: Control estricto del middleware asíncrono controlando todos los caminos de ejecución
+export async function asyncAuthMiddleware(req: Request, res: Response, next: NextFunction) {
+    try {
+        const token = req.headers.authorization;
+        if (!token) {
+            return res.status(401).json({ error: "Missing token" });
+        }
+        // Se espera de forma asíncrona síncrona la resolución del servicio remoto de sesión
+        const isValid = await verifyRemoteSession(token);
+        if (!isValid) {
+            return res.status(401).json({ error: "Invalid token" });
+        }
+        next(); // Continúa de forma segura una vez verificado exitosamente
+    } catch (err) {
+        // En caso de fallo crítico de infraestructura se detiene el flujo de ejecución (Fail Closed)
+        return res.status(500).json({ error: "Authentication system failure" });
+    }
+}
+async function verifyRemoteSession(token: string): Promise<boolean> {
+    return true; // Simulación
+}
+PA-04-03-656: Inyección y Escalada de Privilegios por Desbordamiento y Confusión de Propiedades LDAP (LDAP Entry Poisoning)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-90 (Improper Neutralization of Special Elements used in an LDAP Query)
+Métricas Operacionales: Mitigación de accesos no autorizados a cuentas corporativas en backends integrados con directorios activos (LDAP / Active Directory).
+1. Contexto y Detalle Técnico
+Las aplicaciones corporativas que validan permisos de acceso contra un almacén LDAP de manera dinámica e inyectan filtros lógicos de strings crudos (como (memberOf=${group_name})) sin saneamiento de caracteres de control de LDAP (como *, (, ), &, |) facilitan la elusión de la consulta lógica de pertenencia a grupos corporativos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Sanitizar todos los inputs del usuario antes de incorporarlos a consultas LDAP mediante codificación robusta de caracteres especiales o utilizando APIs de mapeo LDAP estructurado y seguro.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Java / JNDI LDAP Secure)
+Java
+// BIEN: Saneamiento y escapado de caracteres especiales LDAP para consultas seguras de filtros.
+import javax.naming.directory.SearchControls;
+public class LdapSearchSecure {
+    public static String escapeLDAPSearchFilter(String filter) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < filter.length(); i++) {
+            char curChar = filter.charAt(i);
+            switch (curChar) {
+                case '\\': sb.append("\\5c"); break;
+                case '*':  sb.append("\\2a"); break;
+                case '(':  sb.append("\\28"); break;
+                case ')':  sb.append("\\29"); break;
+                case '\0': sb.append("\\00"); break;
+                default:   sb.append(curChar);
+            }
+        }
+        return sb.toString();
+    }
+}
+PA-04-03-657: Omisión de Control de Acceso por Validación Incompleta de CORS en Entornos de API (CORS Origin Bypass)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-942 (Permissive Share of Resources with Receiver)
+Métricas Operacionales: Bloqueo absoluto de robo de datos en el cliente web inducidos por la validación defectuosa del origen HTTP.
+1. Contexto y Detalle Técnico
+Las implementaciones que devuelven de manera dinámica la cabecera Access-Control-Allow-Origin reflejando de forma idéntica el origen indicado por el cliente en la cabecera Origin sin aplicar validaciones sobre un conjunto cerrado y estricto de URLs autorizadas, permiten a sitios de terceros realizar peticiones en nombre del usuario autenticado de forma cruzada.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No utilizar jamás la directiva Access-Control-Allow-Origin: * de forma simultánea con Access-Control-Allow-Credentials: true.
+[ ] Validar los orígenes dinámicos contra una lista blanca fija utilizando expresiones regulares ultra-específicas que no toleren subdominios maliciosos (ej. [attacker.com/myapp.com](https://attacker.com/myapp.com)).
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Express CORS)
+TypeScript
+import express from 'express';
+import cors from 'cors';
+const app = express();
+const ALLOWED_ORIGINS = ["https://app.mycorp.com", "https://admin.mycorp.com"];
+const corsOptions: cors.CorsOptions = {
+    origin: (origin, callback) => {
+        // Permitir peticiones sin origen (como llamadas de herramientas backend internas o móviles)
+        if (!origin) return callback(null, true);
+        // Comprobar pertenencia a la lista estricta
+        if (ALLOWED_ORIGINS.indexOf(origin) !== -1) {
+            callback(null, true);
+        } else {
+            callback(new Error("CORS Policy Violation: Origin unauthorized."));
+        }
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE'],
+    allowedHeaders: ['Content-Type', 'Authorization']
+};
+app.use(cors(corsOptions));
+PA-04-03-658: Escalada de Privilegios mediante Manipulación de Rutas de Archivo en Sistemas de Almacenamiento S3 (S3 Signed URL Bypass)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-639 (Authorization Bypass Through User-Controlled Key)
+Métricas Operacionales: Garantizar la confidencialidad absoluta de objetos binarios almacenados en infraestructuras Cloud Object Storage.
+1. Contexto y Detalle Técnico
+Las aplicaciones que generan URLs firmadas por tiempo limitado (Presigned URLs) de AWS S3 u otros proveedores de nube para facilitar la carga o descarga directa de archivos privados por parte del cliente son vulnerables a la escalada de privilegios si permiten al cliente definir arbitrariamente el parámetro de la ruta física (S3 Key) en la solicitud de generación de la URL de firma. Un atacante puede solicitar una URL de escritura para rutas clave de archivos compartidos (ej. system/config.json) modificando el archivo del servidor.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No confiar en la ruta de guardado enviada por el cliente. El backend debe generar e imponer de forma forzosa un prefijo o UUID de ruta estático y no alterable por el usuario para construir la clave del objeto S3.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / Boto3 Secure Sign)
+Python
+import boto3
+from botocore.exceptions import ClientError
+import uuid
+s3_client = boto3.client('s3')
+def generate_secure_upload_url(user_id: str, original_filename: str) -> str:
+    # 1. Neutralizar el nombre de archivo del cliente utilizando UUIDs
+    unique_key = f"user_data/{user_id}/{uuid.uuid4()}_{original_filename}"
+    try:
+        response = s3_client.generate_presigned_url(
+            'put_object',
+            Params={
+                'Bucket': 'my-corporate-private-bucket',
+                'Key': unique_key, # Clave controlada y asignada estrictamente por el servidor
+                'ContentType': 'application/pdf'
+            },
+            ExpiresIn=300 # Expiración en 5 minutos
+        )
+        return response
+    except ClientError as e:
+        raise RuntimeError("Failed to build storage URL.")
+PA-04-03-659: Vulnerabilidad de Suplantación de Roles de Seguridad mediante Fallos de Conversión Numérica (ID Spoofing via Type Coercion)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-843 (Access of Resource Using Incompatible Type)
+Métricas Operacionales: Evitar la elución de controles lógicos por la manipulación de tipos entre números de coma flotante y enteros.
+1. Contexto y Detalle Técnico
+En entornos JavaScript/TypeScript y lenguajes débilmente tipados, la validación lógica puede verse comprometida por fallos de coerción de tipos. Si un usuario tiene un ID 9007199254740992 (el número entero máximo representable en JavaScript sin pérdida de precisión, Number.MAX_SAFE_INTEGER), y se realizan comparaciones directas de tipo no estricto, IDs numéricamente cercanos pero con distintos privilegios pueden evaluarse como idénticos por fallos de truncamiento en la conversión de coma flotante, habilitando la usurpación de contexto.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Usar tipos BigInt o preferiblemente representaciones de tipo de texto string plano para el procesamiento, validación y comparación de claves de usuario de gran magnitud.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js)
+TypeScript
+// BIEN: Uso de strings o BigInt de forma exclusiva para la comparación lógica de identidad.
+export function compareUserIdsSecure(userIdA: string, userIdB: string): boolean {
+    if (typeof userIdA !== 'string' || typeof userIdB !== 'string') {
+        throw new TypeError("Identity parameters must be processed as strict strings.");
+    }
+    // Comparación segura sin pérdida de precisión de enteros de JavaScript
+    return userIdA === userIdB;
+}
+PA-04-03-660: Omisión de Autorización mediante Ataques de Encubrimiento de Peticiones HTTP (HTTP Request Smuggling)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Messages)
+Métricas Operacionales: Mitigación de la elusión de validaciones perimetrales de seguridad mediante el alineamiento de parsers de red de balanceadores y backends.
+1. Contexto y Detalle Técnico
+Ocurre cuando el servidor proxy inverso y el servidor de aplicaciones backend interpretan los límites de una petición HTTP de forma diferente debido al procesamiento inconsistente de las cabeceras Content-Length (CL) y Transfer-Encoding (TE).
+Un atacante puede enviar una petición especialmente diseñada para "adelantar" o encubrir una petición secundaria dentro del cuerpo de la primera. El proxy inverso ve solo una petición, pero el backend procesa dos, permitiendo que la petición secundaria eluda controles de acceso e interceptores de seguridad del proxy inverso.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Forzar el uso del protocolo HTTP/2 o HTTP/3 de extremo a extremo para eludir de forma nativa los conflictos de delimitación de cabeceras de texto plano de HTTP/1.1.
+[ ] Asegurar que el proxy inverso configure la normalización estricta de peticiones HTTP, descartando mensajes que contengan discrepancias lógicas de longitud.
+3. Plantilla de Mitigación y Corrección
+Configuración de Mitigación (Nginx)
+Nginx
+# BIEN: Fortalecimiento del servidor web Nginx para prevenir de raíz discrepancias de parsing HTTP/1.1
+server {
+    listen 443 ssl http2; # Forzar HTTP/2 para mitigar ataques basados en retransmisiones de texto plano
+    server_name myapp.com;
+    # Bloquear de forma explícita peticiones que contengan anomalías en los delimitadores de cabeceras
+    ignore_invalid_headers on;
+    client_max_body_size 10M;
+    location / {
+        # Desactivar la transformación descontrolada de cabeceras de transporte
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass http://backend_servers;
+    }
+}

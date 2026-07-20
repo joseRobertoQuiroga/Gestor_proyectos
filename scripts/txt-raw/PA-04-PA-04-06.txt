@@ -1,0 +1,533 @@
+﻿Subdominio 4.6: Gestión de Sesiones, Autenticación y Control de Accesos (PA-04-06-701 a 720)
+Este subdominio define los requisitos mandatorios de diseño de arquitectura y codificación segura para garantizar que la identidad de los usuarios sea validada con la máxima rigurosidad, el estado de sesión se mantenga protegido contra secuestros y los mecanismos de autorización impidan de forma absoluta la escalada de privilegios o el acceso no autorizado a recursos lógicos (RULE-0001).
+PA-04-06-701: Fijación de Sesión (Session Fixation)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-384 (Session Fixation)
+Métricas Operacionales: Garantizar que el 100% de los tokens de sesión se regeneren y cambien su identificador inmediatamente después de una transición exitosa de estado de autenticación.
+1. Contexto y Detalle Técnico
+Ocurre cuando la aplicación no invalida un identificador de sesión existente antes de autenticar al usuario. Un atacante puede preestablecer un ID de sesión válido en el navegador de la víctima (por ejemplo, mediante manipulación física, inyección de cookies o enlaces preparados) y posteriormente acceder a la sesión autenticada una vez que la víctima inicia sesión con dicha cookie fija.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Invalidar completamente el identificador de sesión temporal del usuario anónimo al realizar el login.
+[ ] Generar un nuevo identificador de sesión criptográficamente seguro asociado a la cuenta tras la validación de credenciales.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java / Servlet API)
+Java
+// MAL: El servlet mantiene el mismo objeto HttpSession para el usuario tras el inicio de sesión
+protected void doPost(HttpServletRequest request, HttpServletResponse response) {
+    if (authenticateUser(request)) {
+        // La sesión previa (que pudo haber sido fijada por un tercero) sigue activa y asociada
+        HttpSession session = request.getSession(false);
+        session.setAttribute("user", username);
+    }
+}
+Código Optimizado (Java / Servlet API)
+Java
+// BIEN: Regenerar la sesión forzando un nuevo identificador único tras el login exitoso
+protected void doPost(HttpServletRequest request, HttpServletResponse response) {
+    if (authenticateUser(request)) {
+        // 1. Obtener la sesión actual y extraer sus atributos si es necesario transferirlos
+        HttpSession oldSession = request.getSession(false);
+        if (oldSession != null) {
+            oldSession.invalidate(); // Destruye la sesión fijada anterior
+        }
+        // 2. Crear una sesión completamente nueva y limpia con un ID de sesión fresco
+        HttpSession newSession = request.getSession(true);
+        newSession.setAttribute("user", username);
+    }
+}
+PA-04-06-702: Ausencia de Atributos de Seguridad en Cookies de Sesión (Secure, HttpOnly, SameSite)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-614 (Sensitive Cookie in HTTPS Session Without 'Secure' Attribute)
+Métricas Operacionales: El 100% de las cookies de sesión emitidas hacia el cliente deben tener activados los flags de protección nativa del navegador.
+1. Contexto y Detalle Técnico
+Las cookies sin atributos específicos de seguridad son susceptibles de ser accedidas por scripts maliciosos de terceros (XSS) o transmitidas en canales HTTP planos. Se exige de forma obligatoria configurar los atributos HttpOnly (previene la lectura vía JavaScript), Secure (fuerza la transmisión exclusiva bajo TLS) y SameSite (mitiga ataques de CSRF limitando el envío cruzado).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que toda cookie de sesión defina HttpOnly = true.
+[ ] Asegurar que toda cookie de sesión defina Secure = true.
+[ ] Configurar SameSite = Strict o SameSite = Lax según el flujo de redirecciones externo esperado.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / Express-Session)
+JavaScript
+// MAL: Configuración de cookies por defecto sin restricciones explícitas de seguridad
+app.use(session({
+  secret: 'my-secret',
+  cookie: {}
+}));
+Código Optimizado (Node.js / Express-Session)
+JavaScript
+// BIEN: Cookies endurecidas con protección total a nivel de navegador web
+app.use(session({
+  secret: process.env.SESSION_SECRET,
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,     // Impide accesos mediante document.cookie
+    secure: true,       // Obliga al navegador a enviarla solo vía HTTPS
+    sameSite: 'strict', // Mitiga los ataques CSRF en peticiones de origen cruzado
+    maxAge: 3600000     // Límite temporal de vida (1 hora)
+  }
+}));
+PA-04-06-703: Control de Acceso Roto a Nivel de Función (Missing Function Level Access Control)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Reducción a 0% de endpoints administrativos expuestos que carecen de verificación explícita de rol.
+1. Contexto y Detalle Técnico
+Se genera cuando la seguridad de la aplicación descansa únicamente en la ocultación de la interfaz de usuario en el frontend. Un usuario de bajas credenciales que adivine o capture las rutas administrativas del backend (por ejemplo, /api/admin/delete-user) podrá ejecutar acciones restringidas si el backend no revalida el rol y permisos asociados al token de la petición.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar un control de acceso centralizado (como un middleware o interceptor) basado en el principio de mínimo privilegio.
+[ ] Validar explícitamente los permisos o roles de la sesión activa por cada endpoint expuesto.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / FastAPI)
+Python
+# MAL: No valida los privilegios del usuario para un endpoint crítico de administración
+@app.delete("/api/admin/users/{user_id}")
+def delete_user(user_id: int, current_user: User = Depends(get_current_user)):
+    # Únicamente valida que el usuario esté autenticado, pero no que sea Administrador
+    db.delete_user(user_id)
+    return {"status": "deleted"}
+Código Optimizado (Python / FastAPI)
+Python
+# BIEN: Validación explícita del rol administrativo mediante dependencias estructuradas
+from fastapi import HTTPException, status
+def require_admin_role(current_user: User = Depends(get_current_user)):
+    if current_user.role != "ADMIN":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permisos insuficientes para realizar esta operación."
+        )
+    return current_user
+@app.delete("/api/admin/users/{user_id}")
+def delete_user(user_id: int, admin: User = Depends(require_admin_role)):
+    db.delete_user(user_id)
+    return {"status": "deleted"}
+PA-04-06-704: Referencia Directa Insegura a Objetos (IDOR)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-639 (Access Control Bypass Through User-Controlled Key)
+Métricas Operacionales: Cierre total de accesos cruzados a recursos de base de datos entre inquilinos o cuentas distintas.
+1. Contexto y Detalle Técnico
+Un IDOR ocurre cuando una aplicación utiliza identificadores de objetos (como claves primarias de base de datos o nombres de archivos) para acceder de forma directa a registros, y no valida que el usuario autenticado posea la propiedad legítima sobre dicho recurso específico.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Integrar el identificador del usuario autenticado de forma implícita en la cláusula de selección de datos (WHERE o similar) o validar la relación de pertenencia antes de procesar el retorno del objeto.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (C# / ASP.NET Core API)
+C#
+// MAL: El controlador obtiene la factura basándose en el ID directo provisto por la URL
+[HttpGet("api/invoices/{invoiceId}")]
+public async Task<IActionResult> GetInvoice(int invoiceId)
+{
+    // Cualquier usuario logueado puede cambiar el invoiceId en la URL y ver facturas ajenas
+    var invoice = await _context.Invoices.FindAsync(invoiceId);
+    return Ok(invoice);
+}
+Código Optimizado (C# / ASP.NET Core API)
+C#
+// BIEN: Validación de pertenencia del recurso contra el identificador de sesión del solicitante
+[HttpGet("api/invoices/{invoiceId}")]
+public async Task<IActionResult> GetInvoice(int invoiceId)
+{
+    // 1. Obtener la identidad del usuario autenticado desde el contexto de seguridad Claims
+    var userId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value;
+    // 2. Filtrar el registro forzando tanto el identificador del recurso como el propietario
+    var invoice = await _context.Invoices
+        .FirstOrDefaultAsync(i => i.Id == invoiceId && i.OwnerUserId == userId);
+    if (invoice == null)
+    {
+        // Retornar NotFound en lugar de Forbidden para evitar la enumeración activa de IDs
+        return NotFound();
+    }
+    return Ok(invoice);
+}
+PA-04-06-705: Expiración Inadecuada de Sesión o Sesiones Infinitas (Inadequate Session Timeout)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-613 (Insufficient Session Expiration)
+Métricas Operacionales: Reducción del tiempo de vida (TTL) máximo de sesiones inactivas en la plataforma.
+1. Contexto y Detalle Técnico
+Si las sesiones permanecen abiertas de forma indefinida sin exigir reautenticación tras periodos prolongados de inactividad, incrementan drásticamente el riesgo de acceso ilegítimo a cuentas a través de equipos compartidos, abandonados o mediante tokens comprometidos del navegador.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar un tiempo máximo de inactividad de la sesión (ej. 15-30 minutos).
+[ ] Configurar un tiempo absoluto de expiración total de la sesión (ej. 24 horas), obligando al usuario a iniciar sesión de nuevo aunque continúe activo.
+3. Plantilla de Mitigación y Corrección
+Configuración de Mitigación (Spring Security Config)
+Java
+// BIEN: Control estricto del ciclo de vida y expiración de sesiones en Spring Security
+@Bean
+public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+    http
+        .sessionManagement(session -> session
+            .invalidSessionUrl("/login?expired")
+            .maximumSessions(1) // Máximo una sesión activa por usuario de forma simultánea
+            .maxSessionsPreventsLogin(true)
+        );
+    return http.build();
+}
+PA-04-06-706: Almacenamiento Inseguro de Tokens JWT en LocalStorage (Insecure JWT Storage)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-922 (Insecure Storage of Sensitive Information)
+Métricas Operacionales: Reducción a 0% de credenciales de autenticación vulnerables a lectura por vulnerabilidades XSS en el cliente.
+1. Contexto y Detalle Técnico
+Almacenar JSON Web Tokens (JWT) de acceso o de refresco en el localStorage o sessionStorage del navegador expone las llaves criptográficas de autenticación de forma inmediata a robos masivos en caso de que ocurra una vulnerabilidad de Cross-Site Scripting (XSS). Los tokens de sesión deben guardarse exclusivamente en Cookies con atributos de seguridad estrictos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Almacenar tokens JWT de autenticación en Cookies de solo lectura de red (HttpOnly, Secure).
+[ ] Evitar almacenar tokens de portador crudos en variables JavaScript de accesibilidad global.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (React / Frontend)
+JavaScript
+// MAL: El cliente guarda el token de autorización en el almacenamiento local expuesto
+localStorage.setItem('auth_token', response.data.token);
+Código Optimizado (Node.js / Envío de Cookie desde Backend)
+TypeScript
+// BIEN: El servidor escribe el token directamente en el almacenamiento de cookies seguro
+res.cookie('access_token', token, {
+    httpOnly: true,  // El cliente JS no puede acceder al token mitigando robo vía XSS
+    secure: true,    // Tránsito exclusivamente cifrado
+    sameSite: 'lax', 
+    path: '/',
+    maxAge: 900000   // Límite de vida de 15 minutos (Tokens de acceso de vida corta)
+});
+PA-04-06-707: Fallo de Invalidación de Tokens JWT durante el Cierre de Sesión (JWT Revocation Failure)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Inhabilitación efectiva y total de tokens revocados o de sesiones cerradas en la infraestructura del backend.
+1. Contexto y Detalle Técnico
+Los tokens JWT son apátridas (stateless) por naturaleza. Si la aplicación borra únicamente la cookie o token en el frontend al presionar "Cerrar Sesión", pero el backend no cuenta con un sistema de listas de invalidación (blocklist/revocation list), un atacante que intercepte el token antes del logout podrá seguir usándolo para autenticarse hasta que el token expire de manera natural.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar un almacenamiento rápido en memoria (como Redis) para gestionar un listado de IDs únicos de tokens revocados (JTI) cuya vigencia no haya expirado.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Express Middleware)
+TypeScript
+import { Request, Response, NextFunction } from 'express';
+import redisClient from './redis';
+// BIEN: Middleware que verifica si el ID único del token (jti) fue enviado a la lista de bloqueos
+export async function checkJwtBlocklist(req: Request, res: Response, next: NextFunction) {
+    const jti = req.auth?.jti; // Identificador único del JWT cargado tras el parseo
+    if (jti) {
+        const isRevoked = await redisClient.get(`revoked_token:${jti}`);
+        if (isRevoked) {
+            return res.status(401).json({ error: "Token inválido por cierre de sesión." });
+        }
+    }
+    next();
+}
+PA-04-06-708: Autenticación Multifactor (MFA) Eludible / Canales de Confirmación Débiles (MFA Bypass)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-287 (Improper Authentication)
+Métricas Operacionales: Asegurar la ineludibilidad y correcto acoplamiento de la verificación de segundo factor en los flujos transaccionales.
+1. Contexto y Detalle Técnico
+Ocurre cuando el backend expone APIs REST donde los pasos lógicos de autenticación primaria de usuario y de segundo factor (MFA) se encuentran desconectados, permitiendo a un atacante que conozca la contraseña realizar llamadas directas a funciones del backend saltándose por completo los flujos de redirección del MFA.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No habilitar sesiones completas en el backend tras el paso inicial de credenciales (contraseña); otorgar en su lugar un token intermedio de alcance exclusivo y restringido únicamente para resolver el desafío MFA.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js)
+TypeScript
+// MAL: El backend genera el token de sesión definitivo de inmediato al verificar la contraseña
+app.post('/api/login', async (req, res) => {
+    const user = await verifyPassword(req.body.username, req.body.password);
+    if (user) {
+        // ERROR: Aunque tenga MFA activo, el token ya es retornado, permitiendo eludir el MFA
+        const fullToken = generateJwtToken(user); 
+        res.json({ fullToken, requiresMfa: user.mfaEnabled });
+    }
+});
+Código Optimizado (Node.js)
+TypeScript
+// BIEN: Emisión de un token temporal restringido con permisos exclusivos para resolución de desafío MFA
+app.post('/api/login', async (req, res) => {
+    const user = await verifyPassword(req.body.username, req.body.password);
+    if (!user) return res.status(401).send("Credenciales incorrectas");
+    if (user.mfaEnabled) {
+        // Emitir un token de acceso parcial que solo autoriza el endpoint de validación MFA
+        const mfaStepToken = generatePartialMfaToken(user.id);
+        return res.json({ mfaStepToken, step: "MFA_REQUIRED" });
+    }
+    const fullToken = generateJwtToken(user);
+    res.json({ fullToken });
+});
+PA-04-06-709: Falta de Limitación de Tasa en Autenticación y Restablecimientos (Missing Rate Limiting)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-307 (Improper Restriction of Excessive Authentication Attempts)
+Métricas Operacionales: Bloqueo automatizado de ataques de diccionario o fuerza bruta dirigidos a portales de acceso.
+1. Contexto y Detalle Técnico
+La ausencia de restricciones de frecuencia de solicitudes en los endpoints de login, registro de cuentas o recuperación de contraseñas facilita que un atacante automatice ataques masivos de fuerza bruta con miles de combinaciones por segundo sin levantar bloqueos lógicos en la infraestructura.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Limitar el número de intentos fallidos por dirección IP de origen y por cuenta de usuario de forma simultánea.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Rate Limiter Flexible)
+TypeScript
+import rateLimit from 'express-rate-limit';
+// BIEN: Configuración estricta de rate-limiting para proteger endpoints críticos de autenticación
+export const loginRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // Ventana de control de 15 minutos
+    max: 5,                   // Permitir únicamente 5 intentos fallidos o solicitudes de login
+    message: { error: "Demasiados intentos de acceso. Intente nuevamente en 15 minutos." },
+    standardHeaders: true,
+    legacyHeaders: false
+});
+PA-04-06-710: Aceptación del Algoritmo "None" en Verificación de Firma de Tokens JWT (JWT None Algorithm)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-347 (Improper Verification of Cryptographic Signature)
+Métricas Operacionales: Bloqueo total de payloads firmados con algoritmos nulos en los middlewares de autenticación de tokens.
+1. Contexto y Detalle Técnico
+El estándar JWT contempla el algoritmo none para su uso en entornos controlados de depuración. Si la librería de descifrado del backend procesa un token modificando su cabecera a {"alg": "none"} e interpreta la firma como omitida pero válida, un atacante podrá modificar el contenido del payload (ej. para cambiar su ID de usuario a administrador) omitiendo la firma, obteniendo acceso total.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Forzar de manera explícita los algoritmos de firma autorizados (ej. HS256, RS256) en las funciones de decodificación y verificación de tokens.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / PyJWT)
+Python
+# MAL: No se especifican algoritmos de firma autorizados en el decodificador, aceptando "none" por defecto
+import jwt
+decoded = jwt.decode(token, secret_key, options={"verify_signature": False})
+Código Optimizado (Python / PyJWT)
+Python
+# BIEN: Verificación forzada de la firma limitando de forma explícita los algoritmos admisibles
+import jwt
+def verify_session_token(token: str, secret_key: str) -> dict:
+    try:
+        # Se obliga a que el token posea la firma y pertenezca estrictamente al set de algoritmos seguros
+        return jwt.decode(token, secret_key, algorithms=["HS256"])
+    except jwt.InvalidSignatureError:
+        raise ValueError("Intento de manipulación de firma detectado.")
+PA-04-06-711: Envenenamiento de Enlaces de Restablecimiento por Inyección de Cabecera Host (Host Header Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-601 (URL Redirection to Untrusted Site)
+Métricas Operacionales: Reducción a 0% de la construcción dinámica de URLs absolutas basadas en cabeceras HTTP del cliente.
+1. Contexto y Detalle Técnico
+Ocurre cuando la aplicación genera el enlace absoluto de restablecimiento de contraseña utilizando de forma directa la cabecera HTTP Host enviada en la solicitud de restablecimiento. Un atacante puede cambiar el Host a un servidor bajo su control, lo que provocará que el correo enviado a la víctima tenga un enlace que exfiltre el token confidencial de recuperación hacia la IP del atacante al hacer clic.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No construir URLs dinámicas basadas en cabeceras Host u X-Forwarded-Host de origen externo para comunicaciones de confianza.
+[ ] Utilizar valores de dominio absoluto estáticos y pre-configurados en las variables del sistema del backend.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (JavaScript / Express)
+JavaScript
+// MAL: El enlace se genera dinámicamente con req.headers.host expuesto a manipulaciones
+const resetUrl = `https://${req.headers.host}/reset-password?token=${resetToken}`;
+Código Optimizado (JavaScript / Express)
+TypeScript
+// BIEN: El enlace utiliza de forma obligatoria el dominio absoluto establecido en la configuración estática
+const BASE_DOMAIN = process.env.APP_BASE_URL; // ej. https://secure.mycorp.com de variables de entorno
+if (!BASE_DOMAIN) {
+    throw new Error("Error de configuración de infraestructura de dominio.");
+}
+const resetUrl = `${BASE_DOMAIN}/reset-password?token=${resetToken}`;
+PA-04-06-712: Uso de Preguntas de Seguridad Predecibles o Recuperación Débil (Weak Recovery Methods)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-640 (Weak Registration and Reset Principles)
+Métricas Operacionales: Deshabilitar mecanismos de validación basados en preguntas de información pública o estática de los usuarios.
+1. Contexto y Detalle Técnico
+Las preguntas de recuperación (ej. "¿Cuál es el nombre de tu primera mascota?") son de fácil deducción mediante técnicas de ingeniería social o búsqueda de datos públicos de los usuarios. La recuperación debe recaer estrictamente sobre un canal seguro verificado de comunicación directa (como correos encriptados con tokens efímeros de alta entropía o códigos OTP a dispositivos pre-inscritos).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Prohibir el restablecimiento de contraseñas mediante la validación de preguntas de seguridad personales.
+[ ] Validar la identidad en la recuperación utilizando tokens criptográficos con tiempo de vida restringido (TTL inferior a 15 minutos) de un solo uso.
+3. Plantilla de Mitigación y Corrección
+Esquema de Proceso Seguro
+Solicitud de Reset -> Generación Token Único (CSPRNG) -> Registro en base de datos con hash -> Envío vía canal de correo/SMS -> Validación de un solo uso -> Expiración en 10 min
+PA-04-06-713: Divulgación de Nombre de Usuario / Enumeración de Cuentas (Account Enumeration)
+Severidad: BAJA (Low) / MEDIA (Medium)
+Mapeo CWE: CWE-200 (Exposure of Sensitive Information to an Unauthorized Actor)
+Métricas Operacionales: Garantizar que las interfaces de autenticación y restablecimiento de contraseñas retornen mensajes y tiempos homogéneos ante usuarios existentes e inexistentes.
+1. Contexto y Detalle Técnico
+Si los portales de login o restablecimiento retornan errores específicos como "El usuario no existe" o "Contraseña incorrecta para este correo", facilitan que un atacante automatice el raspado de datos para mapear qué correos electrónicos pertenecen a usuarios legítimos de la plataforma.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar mensajes de retroalimentación genéricos y unificados en los formularios de autenticación.
+[ ] Mantener tiempos de respuesta de API estables para evitar que variaciones en las operaciones criptográficas (que se ejecutan más rápido si el usuario no existe) permitan identificar la existencia de una cuenta.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / Flask)
+Python
+# MAL: Los mensajes informan de forma explícita qué parte de la credencial falló
+if not user_exists:
+    return jsonify({"error": "El nombre de usuario no existe en la base de datos"}), 404
+if not check_password:
+    return jsonify({"error": "La contraseña es inválida"}), 401
+Código Optimizado (Python / Flask)
+Python
+# BIEN: Mensaje genérico e indistinguible independientemente de la causa del fallo lúdico
+@app.post("/api/auth/login")
+def login_secure():
+    # ... validación interna ...
+    if not user_exists or not check_password:
+        # Se utiliza exactamente el mismo código de estado y el mismo mensaje neutral
+        return jsonify({"error": "Credenciales de acceso no válidas."}), 401
+PA-04-06-714: Falta de Protección contra Cross-Site Request Forgery (Missing CSRF Protection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-352 (Cross-Site Request Forgery)
+Métricas Operacionales: Garantizar que el 100% de los endpoints mutantes (POST, PUT, DELETE, PATCH) autenticados por cookies cuenten con protección activa contra solicitudes cruzadas.
+1. Contexto y Detalle Técnico
+El ataque CSRF aprovecha que los navegadores adjuntan de manera automática las cookies asociadas al dominio de destino en solicitudes web de terceros. Un atacante puede alojar un formulario invisible en un sitio de destino malicioso y, al ser visitado por la víctima con sesión activa, ejecutar solicitudes de alteración de estado no deseadas en el backend legítimo de la víctima.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar tokens anti-CSRF únicos generados por el servidor por sesión, que deban enviarse en cabeceras de respuesta personalizadas (ej. X-CSRF-Token).
+[ ] Apoyarse en cookies de sesión configuradas bajo el parámetro SameSite=Strict o SameSite=Lax.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Express / csurf Middleware)
+TypeScript
+import csrf from 'csurf';
+import express from 'express';
+import cookieParser from 'cookie-parser';
+const app = express();
+app.use(cookieParser());
+// BIEN: Forzar protección anti-CSRF en toda transacción HTTP mutante
+const csrfProtection = csrf({ cookie: { httpOnly: true, secure: true } });
+app.post('/api/user/update-profile', csrfProtection, (req, res) => {
+    res.json({ status: "Perfil actualizado correctamente." });
+});
+PA-04-06-715: Reutilización de Tokens de Un solo Uso para Restablecimientos (Reset Token Reuse)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-300 (Channel-Accessible Unencrypted Shared Limits)
+Métricas Operacionales: Asegurar la invalidación de llaves de recuperación inmediatamente después de su primer uso.
+1. Contexto y Detalle Técnico
+Si los tokens o códigos numéricos enviados para restablecer contraseñas no se marcan de inmediato como consumidos en el almacén de datos del backend tras el primer uso, un atacante que intercepte el token podrá reutilizarlo indefinidamente para restablecer la contraseña a discreción durante el tiempo de vigencia del token.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Eliminar o marcar como consumido el token en la base de datos antes de proceder a la actualización de la contraseña del usuario.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go)
+Go
+package main
+import (
+"database/sql"
+"errors"
+)
+// BIEN: Marcado de token consumido bajo transacciones atómicas antes de ejecutar cambios de contraseña
+func ResetPasswordSecure(db *sql.DB, token string, newPasswordHash string) error {
+tx, err := db.Begin()
+if err != nil {
+return err
+}
+defer tx.Rollback()
+var userID int
+var isUsed bool
+// Validar vigencia e integridad de uso inicial
+err = tx.QueryRow("SELECT user_id, is_used FROM password_tokens WHERE token = $1 FOR UPDATE", token).Scan(&userID, &isUsed)
+if err != nil {
+return errors.New("token no válido")
+}
+if isUsed {
+return errors.New("este token de recuperación ya fue consumido anteriormente")
+}
+// 1. Invalidar inmediatamente el token de un solo uso
+_, err = tx.Exec("UPDATE password_tokens SET is_used = TRUE WHERE token = $1", token)
+if err != nil {
+return err
+}
+// 2. Modificar la contraseña del usuario
+_, err = tx.Exec("UPDATE users SET password_hash = $1 WHERE id = $2", newPasswordHash, userID)
+if err != nil {
+return err
+}
+return tx.Commit()
+}
+PA-04-06-716: Omisión de Validación de Firmas en Proveedores Externos (OAuth ID Token Verification Failure)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-347 (Improper Verification of Cryptographic Signature)
+Métricas Operacionales: Garantizar la verificación criptográfica total de firmas e claims de tokens generados por Identity Providers (IdP) externos.
+1. Contexto y Detalle Técnico
+Al implementar flujos de OAuth 2.0 o OpenID Connect (OIDC), el backend recibe un id_token (JWT) provisto por el cliente. Si el backend simplemente decodifica el token sin validar criptográficamente su firma utilizando las claves públicas provistas por la URL de configuración del IdP (JWKS), cualquier atacante puede generar un token falso simulando haber sido autenticado por un tercero de confianza.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Descargar e importar periódicamente de forma asíncrona las llaves de firma del proveedor mediante su endpoint JWKS y validar la firma criptográfica antes de iniciar sesión.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / google-auth-library)
+TypeScript
+import { OAuth2Client } from 'google-auth-library';
+const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
+// BIEN: Validación nativa de firma, emisor y tiempo de vida del token mediante la librería oficial de confianza
+async function verifyGoogleTokenSecure(idToken: string): Promise<string> {
+    const ticket = await client.verifyIdToken({
+        idToken: idToken,
+        audience: process.env.GOOGLE_CLIENT_ID, // Garantiza que fue emitido para nuestra aplicación
+    });
+    const payload = ticket.getPayload();
+    if (!payload || !payload.sub) {
+        throw new Error("Token OAuth no válido o corrupto.");
+    }
+    return payload.email; // Retorna el identificador verificado
+}
+PA-04-06-717: Redirección Abierta (Open Redirect) en Autenticación OAuth/OIDC
+Severidad: ALTA (High)
+Mapeo CWE: CWE-601 (URL Redirection to Untrusted Site)
+Métricas Operacionales: Restricción de destinos de redirección a listas blancas explícitas pre-configuradas.
+1. Contexto y Detalle Técnico
+Las implementaciones de autenticación de terceros suelen aceptar un parámetro de URL redirect_uri o next para enviar al usuario de regreso tras iniciar sesión de forma exitosa. Si no se valida este parámetro contra un listado estricto de destinos, un atacante puede redirigir a los usuarios hacia páginas de phishing maliciosas que simulen la estética del portal legítimo.
+2. Puntos Clave de Verificación (Checklist)
+[ ] No permitir la redirección dinámica a URLs de otros dominios externos no declarados en configuraciones estáticas.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (TypeScript)
+TypeScript
+const APPROVED_REDIRECTS = [
+    'https://mycorp.com/dashboard',
+    'https://mycorp.com/settings'
+];
+// BIEN: Validación de URLs de retorno contra un listado de confianza inalterable
+export function getSafeRedirectUrl(targetUrl: string): string {
+    if (APPROVED_REDIRECTS.includes(targetUrl)) {
+        return targetUrl;
+    }
+    // Retorno de fallback por defecto para mitigar redirecciones de phishing
+    return 'https://mycorp.com/dashboard';
+}
+PA-04-06-718: Gestión Insegura de Roles por Atributos Mutables (Mass Assignment / Profile Parameter Tampering)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-915 (Improperly Controlled Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Evitar la redefinición indirecta de roles o niveles de privilegio por auto-asignación en formularios de edición de perfiles.
+1. Contexto y Detalle Técnico
+Se genera cuando las APIs de actualización del perfil del usuario deserializan payloads directamente sobre la base de datos sin limitar los campos mutables. Un atacante puede anexar el parámetro role: "admin" en el cuerpo JSON de edición de su perfil para escalar sus propios privilegios si el endpoint procesa todos los campos recibidos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar Data Transfer Objects (DTO) estrictos para restringir las propiedades de entrada autorizadas en las actualizaciones del perfil del usuario.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / Sequelize)
+TypeScript
+// MAL: El modelo de base de datos se actualiza directamente con todo el cuerpo del JSON recibido
+app.put('/api/user/profile', async (req, res) => {
+    // Si req.body incluye {"role": "ADMIN"}, el usuario escalará privilegios de forma descontrolada
+    await User.update(req.body, { where: { id: req.user.id } });
+    res.send("Perfil actualizado");
+});
+Código Optimizado (Node.js / Sequelize)
+TypeScript
+// BIEN: Filtrar exclusivamente las propiedades del modelo que el usuario está autorizado a modificar
+app.put('/api/user/profile', async (req, res) => {
+    const mutableProfileData = {
+        displayName: req.body.displayName,
+        phoneNumber: req.body.phoneNumber
+    };
+    // Al aislar y declarar explícitamente los campos, cualquier parámetro adicional (ej. role) es ignorado
+    await User.update(mutableProfileData, { where: { id: req.user.id } });
+    res.send("Perfil actualizado con éxito.");
+});
+PA-04-06-719: Falta de Rotación de ID de Sesión tras Autenticación (Session ID Rotation Failure)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-384 (Session Fixation)
+Métricas Operacionales: Garantizar la invalidación absoluta de tokens heredados pre-autenticación.
+1. Contexto y Detalle Técnico
+A diferencia de la fijación de sesión estándar, la falta de rotación del identificador de sesión al realizar la elevación de privilegios dentro de una misma sesión (por ejemplo, al confirmar una contraseña antes de realizar una transferencia bancaria o ingresar a un panel crítico) permite que una sesión ya comprometida sea explotada en cascada hacia las funciones más restrictivas del sistema.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Exigir la destrucción y regeneración del ID de sesión ante cualquier escalamiento interno de estado de seguridad crítico.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python / Flask-Session)
+Python
+from flask import session
+# BIEN: Regeneración del ID de sesión al elevar privilegios o acceder a áreas críticas de administración
+def elevate_session_privileges(user):
+    # 1. Copiar datos no críticos
+    temp_data = {k: v for k, v in session.items() if k != 'session_id'}
+    # 2. Forzar la destrucción física y recreación del identificador de sesión
+    session.clear()
+    session.update(temp_data)
+    # 3. Establecer el nuevo nivel de privilegio
+    session['admin_verified'] = True
+PA-04-06-720: Fuga de Identificadores de Sesión en URLs / Query Strings (Session ID in URL)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-598 (Use of GET Request Method with Sensitive Query Strings)
+Métricas Operacionales: Reducción a 0% de solicitudes HTTP GET autenticadas mediante tokens en cadenas de consulta.
+1. Contexto y Detalle Técnico
+Transmitir identificadores de sesión o tokens de autenticación dentro de los parámetros de la URL (?sid=1234) provoca que el token sea almacenado en texto plano en múltiples repositorios no seguros del sistema (tales como el historial de navegación del cliente, archivos de logs del proxy corporativo, cabeceras Referer enviadas a sitios de terceros o trazas del servidor web local).
+2. Puntos Clave de Verificación (Checklist)
+[ ] No permitir que la aplicación procese identificadores de sesión enviados en los parámetros Query String de la URL.
+[ ] Utilizar exclusivamente las cabeceras estándar de autenticación HTTP Authorization: Bearer <token> o cookies HttpOnly seguras.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Configuración de Servidor de Aplicación - Java Spring)
+Java
+// BIEN: Forzar a nivel de contenedor de Spring Boot que las sesiones se manejen de forma exclusiva mediante cookies.
+// Deshabilita la reescritura de URLs de forma automática para tokens jsessionid.
+@Bean
+public ServletContextInitializer servletContextInitializer() {
+    return servletContext -> {
+        servletContext.setSessionTrackingModes(Set.of(SessionTrackingMode.COOKIE));
+    };
+}

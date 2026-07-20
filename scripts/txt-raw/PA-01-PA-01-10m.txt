@@ -1,0 +1,648 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 1: COMPLEJIDAD ALGORÍTMICA Y ANÁLISIS DE FLUJO DE CONTROL
+Subdominio 1.10: Control de Estancamiento Lógico, Invariantes de Bucle Ineficientes y Degradación por Pooling en Runtime (Puntos 181 a 200)
+Contexto y Detalle Técnico General del Subdominio
+Este subdominio aborda las ineficiencias de flujo de control en estructuras iterativas complejas, el estancamiento lógico (livelocks / estados zombi) y el overhead de pooling activo de baja fidelidad en el runtime. El foco de auditoría se sitúa en garantizar que las condiciones de permanencia e invariantes de bucle se evalúen con un costo computacional mínimo (O(1)) mediante técnicas de hoisting y movimiento de código invariante de bucle (Loop-Invariant Code Motion - LICM). Asimismo, se penalizan severamente los mecanismos de pooling síncronos o asíncronos que no implementen estrategias de retroceso exponencial (Exponential Backoff) con aleatorización de fluctuación (Jitter), ya que saturan los núcleos de CPU o los canales I/O remotos con comprobaciones redundantes repetitivas. La correcta estabilización de estos puntos previene la degradación silente del rendimiento en entornos de alta concurrencia transaccional.
+PA-01-03-181: Evaluación Repetitiva de Invariantes de Bucle Densos (Falta de LICM)
+Severidad: Media
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Reducción de latencia iterativa de O(N×M) a O(N+M) al evitar el cálculo redundante de métodos estáticos o lecturas de propiedades en el Heap dentro del cuerpo del bucle.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: En cada iteración del bucle se vuelve a evaluar 'Object.keys(config).length' 
+// y a instanciar la fecha actual, forzando trabajo inútil al recolector de basura (GC).
+function filterPayloadsVulnerable(payloads, config) {
+    const validPayloads = [];
+    for (let i = 0; i < payloads.length; i++) {
+        if (config && Object.keys(config).length > 5 && payloads[i].timestamp < Date.now()) {
+            validPayloads.push(payloads[i]);
+        }
+    }
+    return validPayloads;
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Aplicación manual de Loop-Invariant Code Motion (LICM). Las variables estáticas 
+// y cómputos invariantes se extraen fuera del ámbito iterativo, reduciendo el costo por ciclo.
+function filterPayloadsOptimized(payloads, config) {
+    if (!Array.isArray(payloads) || payloads.length === 0) return [];
+    const validPayloads = [];
+    const payloadCount = payloads.length;
+    // Evaluación del invariante una única vez
+    const isConfigDense = config ? Object.keys(config).length > 5 : false;
+    const currentTimestamp = Date.now();
+    if (!isConfigDense) return [];
+    for (let i = 0; i < payloadCount; i++) {
+        if (payloads[i].timestamp < currentTimestamp) {
+            validPayloads.push(payloads[i]);
+        }
+    }
+    return validPayloads;
+}
+PA-01-03-182: Pooling Activo Asíncrono sin Mecanismos de Retroceso (Exponential Backoff)
+Severidad: Alta
+Mapeo CWE: CWE-835 (Loop with Unreachable Exit Condition)
+Métricas Operacionales: Saturación de ancho de banda y picos del 100% de CPU en un solo hilo al bombardear APIs remotas con peticiones de estado a intervalos milimétricos rígidos.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El bucle de pooling realiza consultas repetitivas continuas con un delay estático de 100ms.
+// Si el servidor remoto tarda en responder o se cae, el cliente amplifica el problema (Thundering Herd).
+async function pollJobStatusVulnerable(jobId: string): Promise<string> {
+    while (true) {
+        const response = await fetch(`/api/jobs/${jobId}`);
+        const data = await response.json();
+        if (data.status === "COMPLETED") return data.result;
+        await new Promise(resolve => setTimeout(resolve, 100)); // Delay estático ineficiente
+    }
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Implementación de retroceso exponencial (Exponential Backoff) combinado con 
+// aleatorización (Full Jitter) para descongestionar el canal de red y mitigar la denegación de servicio.
+async function pollJobStatusOptimized(
+    jobId: string, 
+    maxAttempts = 10, 
+    baseDelay = 200, 
+    maxDelay = 5000
+): Promise<string> {
+    let attempt = 0;
+    while (attempt < maxAttempts) {
+        const response = await fetch(`/api/jobs/${jobId}`);
+        const data = await response.json();
+        if (data.status === "COMPLETED") return data.result;
+        if (data.status === "FAILED") throw new Error("El trabajo falló en el servidor remoto.");
+        attempt++;
+        // Fórmula de backoff con agregación de Jitter aleatorio
+        const exponentialDelay = Math.min(maxDelay, baseDelay * Math.pow(2, attempt));
+        const jitteredDelay = Math.random() * exponentialDelay;
+        await new Promise(resolve => setTimeout(resolve, jitteredDelay));
+    }
+    throw new Error("Se excedió el número máximo de intentos de pooling permitidos.");
+}
+PA-01-03-183: Condición de Bloqueo de Progreso por Estancamiento Lógico (Livelock) en Algoritmos de Reintento
+Severidad: Alta
+Mapeo CWE: CWE-362 (Concurrent Execution using Shared Resource with Improper Synchronization)
+Métricas Operacionales: Hilos consumiendo CPU de manera constante sin progresar en sus tareas de negocio, debido a un rebote simétrico exacto de condiciones en estados compartidos concurrentes.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+public class ResourceOrchestratorVulnerable {
+    private boolean resourceA_Locked = false;
+    private boolean resourceB_Locked = false;
+    // MAL: Si dos hilos invocan cooperativamente estos métodos al mismo tiempo, cambiarán continuamente
+    // los estados booleanos para esquivarse mútuamente de forma indeterminada, cayendo en un Livelock.
+    public void processWorker1() {
+        while (!resourceA_Locked) {
+            resourceB_Locked = false; // Intenta ceder paso
+            try { Thread.sleep(10); } catch (InterruptedException e) {}
+            resourceA_Locked = true;
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.TimeUnit;
+public class ResourceOrchestratorOptimized {
+    private final ReentrantLock lockA = new ReentrantLock();
+    private final ReentrantLock lockB = new ReentrantLock();
+    // BIEN: Reemplazo de marcas de estado manuales primitivas por bloqueos estructurados con timeouts
+    // y políticas de adquisición deterministas, rompiendo la simetría cíclica del Livelock.
+    public void processWorker1Optimized() throws InterruptedException {
+        boolean acquiredA = false;
+        boolean acquiredB = false;
+        try {
+            // Intentar adquirir de forma segura ambos candados con tiempos de espera diferenciados
+            acquiredA = lockA.tryLock(50, TimeUnit.MILLISECONDS);
+            acquiredB = lockB.tryLock(50, TimeUnit.MILLISECONDS);
+            if (acquiredA && acquiredB) {
+                // Ejecución crítica de lógica transaccional segura...
+            }
+        } finally {
+            if (acquiredA) lockA.unlock();
+            if (acquiredB) lockB.unlock();
+        }
+    }
+}
+PA-01-03-184: Ineficiencia en Filtros de Bucle por Concatenación de Condiciones Dinámicas Redundantes
+Severidad: Baja
+Mapeo CWE: CWE-1122 (Excessive Complexity)
+Métricas Operacionales: Complejidad cognitiva y desperdicio de ciclos lógicos del pipeline del procesador al re-verificar aserciones estáticas idénticas en colecciones de gran escala (N>100,000).
+Código Vulnerable (Python)
+Python
+# MAL: La comprobación 'isinstance(processing_mode, str)' se evalúa por cada elemento
+# del arreglo, ralentizando el ciclo principal con validaciones de tipo redundantes.
+def clean_dataset_vulnerable(records, processing_mode):
+    cleansed = []
+    for r in records:
+        if isinstance(processing_mode, str) and processing_mode == "STRICT":
+            if r.get('score', 0) > 80 and r.get('verified') is True:
+                cleansed.append(r)
+        else:
+            if r.get('score', 0) > 40:
+                cleansed.append(r)
+    return cleansed
+Código Optimizado (Python)
+Python
+# BIEN: Dividir la estructura lógica mediante bifurcaciones externas superiores (Bucle Dividido).
+# El chequeo del modo se ejecuta exactamente UNA vez, optimizando la ruta de ejecución iterativa interna.
+def clean_dataset_optimized(records, processing_mode):
+    if not records:
+        return []
+    cleansed = []
+    # Bifurcación en frío previa al procesamiento de la colección masiva
+    if isinstance(processing_mode, str) and processing_mode == "STRICT":
+        for r in records:
+            if r.get('score', 0) > 80 and r.get('verified') is True:
+                cleansed.append(r)
+    else:
+        for r in records:
+            if r.get('score', 0) > 40:
+                cleansed.append(r)
+    return cleansed
+PA-01-03-185: Fuga de Memoria en Estructuras Cíclicas de Monitoreo por Crecimiento Infinito de Banderas de Estado
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Degradación progresiva de la memoria del Heap y caída por OutOfMemoryError en procesos demonio de larga duración debido a la falta de políticas de purga o TTL en las tablas de rastreo internas.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El mapa 'processedJobsTracker' acumula cadenas de identificadores indefinidamente 
+// en un bucle continuo de telemetría de tareas, provocando fugas de memoria severas en el Heap.
+const processedJobsTracker = new Map<string, boolean>();
+function runTelemetryDaemonVulnerable(jobStream: any[]) {
+    jobStream.forEach(job => {
+        if (!processedJobsTracker.has(job.id)) {
+            processedJobsTracker.set(job.id, true);
+            console.log(`Analizando métricas del Job: ${job.id}`);
+        }
+    });
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Reemplazar el mapa global rígido por una colección de tipo WeakMap/WeakSet (si la vida del objeto está ligada
+// a su referencia) o utilizar un caché con límite físico acotado de elementos (LRU Cache / Eviction Policy).
+import { LRUCache } from 'lru-cache';
+// BIEN: Límite estricto superior de 5,000 registros para evitar el crecimiento ilimitado de la memoria
+const processedJobsCache = new LRUCache<string, boolean>({ max: 5000 });
+function runTelemetryDaemonOptimized(jobStream: any[]) {
+    if (!Array.isArray(jobStream)) return;
+    for (const job of jobStream) {
+        if (job && job.id && !processedJobsCache.has(job.id)) {
+            processedJobsCache.set(job.id, true);
+            // Ejecutar telemetría estructurada segura...
+        }
+    }
+}
+PA-01-03-186: Mutación Indirecta del Indice del Bucle con Riesgo de Salto Indeterminado
+Severidad: Alta
+Mapeo CWE: CWE-835 (Loop with Unreachable Exit Condition)
+Métricas Operacionales: Corrupción del orden lineal de procesamiento de datos o bucles infinitos destructivos si factores condicionales del input del usuario alteran manualmente la variable de control del iterador.
+Código Vulnerable (C++)
+C++
+#include <vector>
+#include <iostream>
+// MAL: Modificar directamente el índice 'i' del bucle for basado en el contenido dinámico del buffer
+// puede provocar desbordamientos del array o bucles infinitos si 'value' es negativo o manipula los límites.
+void filterBufferVulnerable(std::vector<int>& data) {
+    for (size_t i = 0; i < data.size(); i++) {
+        if (data[i] == -1) {
+            i = i - 2; // Mutación descontrolada e impredecible del flujo de control
+        }
+    }
+}
+Código Optimizado (C++)
+C++
+#include <vector>
+#include <algorithm>
+void filterBufferOptimized(std::vector<int>& data) {
+    // BIEN: Uso del patrón Erase-Remove de la librería estándar, abstrayendo la manipulación 
+    // física de índices de forma lineal, segura y determinista con complejidad temporal O(N).
+    data.erase(std::remove(data.begin(), data.end(), -1), data.end());
+}
+PA-01-03-187: Desbordamiento del Búfer Interno por Lectura en Bucle de Sockets sin Control de Ventana (Backpressure)
+Severidad: Crítica
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Consumo desmedido de memoria RAM en el servidor de streaming al acumular en búfer intermedio fragmentos binarios de entrada más rápido de lo que la capa de persistencia puede procesar.
+Código Vulnerable (JavaScript/Node.js)
+JavaScript
+const fs = require('fs');
+// MAL: Leer datos a máxima velocidad desde un stream de lectura de red y meterlos en un destino lento 
+// mediante eventos planos 'data' rompe el equilibrio de consumo, alocando memoria en memoria RAM sin límite.
+function streamLogIngestionVulnerable(networkSocket, localFilePath) {
+    const writer = fs.createWriteStream(localFilePath);
+    networkSocket.on('data', (chunk) => {
+        writer.write(chunk); // Error: Ignora si el buffer interno de escritura está lleno
+    });
+}
+Código Optimizado (JavaScript/Node.js)
+JavaScript
+const fs = require('fs');
+const { pipeline } = require('stream/promises');
+// BIEN: Uso de la utilidad estructurada 'pipeline' que gestiona nativamente la contrapresión (Backpressure).
+// Si el disco se congestiona, detiene temporalmente la lectura del socket de red de forma segura.
+async function streamLogIngestionOptimized(networkSocket, localFilePath) {
+    const writer = fs.createWriteStream(localFilePath);
+    try {
+        await pipeline(networkSocket, writer);
+    } catch (err) {
+        throw new Error(`Fallo crítico en el pipeline de transporte I/O: ${err.message}`);
+    }
+}
+PA-01-03-188: Bloqueo de Interrupción del Runtime por Falta de Puntos de Rendición (Thread Yielding)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Congelación completa de la capacidad de respuesta del Event Loop de Node.js o el despachador de procesos paralelos, impidiendo el procesamiento de peticiones simultáneas de red.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El cálculo intensivo síncrono monopoliza el Event Loop de JavaScript por completo.
+// Durante el procesamiento de los 10,000,000 de ciclos, el servidor no responderá ningún ping HTTP.
+function processHeavyCryptoMatrixVulnerable() {
+    let hash = 0;
+    for (let i = 0; i < 10000000; i++) {
+        hash = (hash + i) % 999999;
+    }
+    return hash;
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Fragmentar la tarea pesada utilizando técnicas de paginación o micro-tareas asíncronas (setImmediate/setTimeout).
+// Permite al Event Loop "respirar" e intercalar el procesamiento de peticiones concurrentes de clientes.
+async function processHeavyCryptoMatrixOptimized(): Promise<number> {
+    let hash = 0;
+    const batchSize = 100000;
+    for (let i = 0; i < 10000000; i++) {
+        hash = (hash + i) % 999999;
+        // Rendición de control programada de forma regular (Yielding)
+        if (i % batchSize === 0) {
+            await new Promise(resolve => setImmediate(resolve));
+        }
+    }
+    return hash;
+}
+PA-01-03-189: Uso Excesivo de Operaciones de Reflexión en la Condición de Salida de Bloques Iterativos
+Severidad: Media
+Mapeo CWE: CWE-1122 (Excessive Complexity)
+Métricas Operacionales: Incremento masivo del tiempo de ejecución global debido a que el runtime deshabilita los cauces optimizados de precompilación para analizar metadatos de tipos en cada vuelta del bucle.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+import java.lang.reflect.Method;
+public class StrategyInspectorVulnerable {
+    public void executeBatchVulnerable(Object handler, int iterations) throws Exception {
+        // MAL: Invocar getMethod dentro del bucle obliga a la JVM a realizar búsquedas textuales de metadatos
+        // en la clase en cada iteración, mermando el rendimiento a niveles críticos.
+        for (int i = 0; i < iterations; i++) {
+            Method m = handler.getClass().getMethod("executeAction", int.class);
+            m.invoke(handler, i);
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+import java.lang.reflect.Method;
+public class StrategyInspectorOptimized {
+    public void executeBatchOptimized(Object handler, int iterations) throws Exception {
+        if (handler == null || iterations <= 0) return;
+        // BIEN: Cachear y resolver la referencia del método reflectivo ANTES de iniciar la iteración.
+        // El bucle interno ejecuta directamente la invocación limpia de firma de puntero pre-calculada.
+        Method m = handler.getClass().getMethod("executeAction", int.class);
+        for (int i = 0; i < iterations; i++) {
+            m.invoke(handler, i);
+        }
+    }
+}
+PA-01-03-190: Invariantes Ocultos por Falta de Restricción de Tamaño Máximo en Cláusulas String.split
+Severidad: Media
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Consumo imprevisto de memoria RAM en el Heap al trocear cadenas binarias masivas procedentes de inputs corruptos en millones de sub-objetos string independientes.
+Código Vulnerable (Python)
+Python
+# MAL: Invocar split() sin el parámetro maxsplit sobre un stream de datos libre del usuario
+# puede alocar de forma descontrolada millones de arrays pequeños si el payload está mal formado.
+def parse_csv_line_vulnerable(raw_user_input):
+    # Procesa y segmenta la totalidad de la línea sin importar el límite físico esperado por el negocio
+    return raw_user_input.split(",")
+Código Optimizado (Python)
+Python
+# BIEN: Definir de forma explícita el límite máximo de particiones toleradas por la lógica de negocio.
+# El intérprete detiene el escaneo e ignorará la segmentación destructiva del resto de la línea.
+def parse_csv_line_optimized(raw_user_input):
+    if not isinstance(raw_user_input, str):
+        return []
+    # BIEN: Acotar estrictamente a un máximo de 5 columnas requeridas de forma segura
+    return raw_user_input.split(",", maxsplit=5)
+PA-01-03-191: Degradación Operativa por Búsqueda Lineal (O(N)) como Condición de Continuidad
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Disparo exponencial del coste temporal del bucle a una escala global cúbica o cuadrática (O(N2)) debido a la resolución secuencial interna de existencias.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El método 'includes' ejecuta internamente una búsqueda lineal O(N). Al estar posicionado 
+// en la guarda de control de un bucle de filtrado, eleva la complejidad total de forma destructiva.
+function matchExclusionsVulnerable(items: string[], blacklist: string[]): string[] {
+    return items.filter(item => !blacklist.includes(item));
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Indexar previamente la colección de descarte en una estructura de acceso directo por Hash de tiempo
+// constante O(1) (un Set nativo). La complejidad de filtrado de la colección se reduce a un comportamiento lineal O(N).
+function matchExclusionsOptimized(items: string[], blacklist: string[]): string[] {
+    if (!Array.isArray(items)) return [];
+    if (!Array.isArray(blacklist) || blacklist.length === 0) return [...items];
+    // BIEN: Conversión a Set con coste analítico O(M) inicial única
+    const blacklistSet = new Set(blacklist);
+    return items.filter(item => !blacklistSet.has(item));
+}
+PA-01-03-192: Bloqueo Síncrono Indefinido por Lectura Cíclica de Stream de Procesos del S.O.
+Severidad: Alta
+Mapeo CWE: CWE-835 (Loop with Unreachable Exit Condition)
+Métricas Operacionales: Hilos del servidor colgados indefinidamente en estado de espera síncrono si el proceso hijo lanzado en el sistema operativo no cierra de forma efectiva sus descriptores estándar.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+import java.io.InputStream;
+public class ProcessRunnerVulnerable {
+    public void captureOutputVulnerable(Process process) throws Exception {
+        InputStream is = process.getInputStream();
+        int val;
+        // MAL: Si el subproceso se queda colgado en un estado zombi o en un bucle interno,
+        // la lectura síncrona bloqueará indefinidamente el hilo actual de la aplicación web.
+        while ((val = is.read()) != -1) {
+            System.out.print((char) val);
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+import java.io.InputStream;
+import java.util.concurrent.TimeUnit;
+public class ProcessRunnerOptimized {
+    public void captureOutputOptimized(Process process) throws Exception {
+        if (process == null) return;
+        InputStream is = process.getInputStream();
+        // BIEN: Implementar un guardián de tiempo de espera explícito (Timeout) utilizando
+        // las utilidades de control asíncronas de la API de procesos para evitar el cuelgue indefinido.
+        boolean finished = process.waitFor(5, TimeUnit.SECONDS);
+        if (!finished) {
+            process.destroyForcibly(); // Forzar la terminación segura del proceso descontrolado
+            throw new RuntimeException("Límite de ejecución del subproceso excedido: Operación abortada.");
+        }
+        // Leer de forma segura los bytes disponibles remanentes
+        byte[] buffer = new byte[is.available()];
+        is.read(buffer);
+    }
+}
+PA-01-03-193: Desestabilización de Pilas de Tareas por Inserciones Ilimitadas (Unbounded Task Queues)
+Severidad: Crítica
+Mapeo CWE: CWE-770 (Allocation of Resources Without Limits or Throttling)
+Métricas Operacionales: Caída súbita del clúster de microservicios debido al desbordamiento de memoria provocado por consumidores lentos y colas de orquestación que aceptan ítems de forma ilimitada.
+Código Vulnerable (Go)
+Go
+package main
+// MAL: El canal 'TaskQueue' se define sin un búfer explícito acotado. Bajo picos altos de tráfico,
+// la acumulación de goroutines de envío consumirá la totalidad de la memoria física disponible.
+var TaskQueueVulnerable = make(chan []byte)
+func SubmitTaskVulnerable(task []byte) {
+TaskQueueVulnerable <- task
+}
+Código Optimizado (Go)
+Go
+package main
+import "errors"
+// BIEN: Definir un canal con capacidad máxima fija (Bounded Channel) para actuar como dique 
+// de seguridad e implementar una política explícita de descarte o rechazo en caso de saturación.
+const MAX_QUEUE_CAPACITY = 10000
+var TaskQueueOptimized = make(chan []byte, MAX_QUEUE_CAPACITY)
+func SubmitTaskOptimized(task []byte) error {
+select {
+case TaskQueueOptimized <- task:
+// Tarea encolada con éxito bajo los límites de la arquitectura
+return nil
+default:
+// BIEN: Si el canal está lleno, rechaza la operación inmediatamente en lugar de colapsar la RAM
+return errors.New("error de gobernanza: capacidad máxima de procesamiento excedida (Backpressure)")
+}
+}
+PA-01-03-194: Re-evaluación Ineficiente de Dimensiones Gráficas / Estilos en Bucles de Renderizado Front-End
+Severidad: Baja
+Mapeo CWE: CWE-1122 (Excessive Complexity)
+Métricas Operacionales: Degradación de la fluidez de la interfaz de usuario (Layout Thrashing) provocando saltos visuales al forzar al motor del navegador a re-calcular repetidamente la geometría de la página.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: Leer 'element.offsetHeight' seguido de una modificación de estilo en cada iteración 
+// rompe el flujo del pipeline del navegador, obligándolo a reflows sincrónicos sucesivos destructivos.
+function resizeElementsVulnerable(elements) {
+    for (let i = 0; i < elements.length; i++) {
+        const currentHeight = elements[i].offsetHeight;
+        elements[i].style.width = (currentHeight * 2) + 'px';
+    }
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Separar por completo la fase de lectura de datos geométricos de la fase de escritura.
+// El navegador optimiza los cambios de diseño agrupándolos de forma atómica en un único frame.
+function resizeElementsOptimized(elements) {
+    if (!elements || elements.length === 0) return;
+    // Fase 1: Lectura masiva limpia sin mutaciones intermedias
+    const heights = elements.map(el => el.offsetHeight);
+    // Fase 2: Escritura agrupada en lote aprovechando la cola de animación nativa
+    requestAnimationFrame(() => {
+        for (let i = 0; i < elements.length; i++) {
+            elements[i].style.width = (heights[i] * 2) + 'px';
+        }
+    });
+}
+PA-01-03-195: Overhead Computacional por Instanciación de Expresiones Lambda en Bucles de Alta Frecuencia
+Severidad: Media
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Alocación masiva de objetos de tipo clausura funcional efímeros en el Heap, forzando pausas recurrentes en los recolectores de basura de runtimes administrados.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+import java.util.List;
+public class CalculationPipelineVulnerable {
+    // MAL: Definir la expresión lambda de filtrado de forma inline dentro del bucle provoca 
+    // la instanciación innecesaria de nuevos objetos de función anónima en cada iteración del ciclo padre.
+    public void processDataVulnerable(List<Integer> values, int threshold) {
+        for (int i = 0; i < 100000; i++) {
+            values.stream().filter(v -> v > threshold).forEach(System.out::println);
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+import java.util.List;
+import java.util.function.Predicate;
+public class CalculationPipelineOptimized {
+    // BIEN: Extraer y cachear la lógica del predicado funcional como una variable estable fuera 
+    // de la estructura de iteración principal, mitigando por completo la alocación redundante de objetos.
+    public void processDataOptimized(List<Integer> values, int threshold) {
+        if (values == null || values.isEmpty()) return;
+        final Predicate<Integer> strictFilter = v -> v > threshold;
+        for (int i = 0; i < 100000; i++) {
+            values.stream().filter(strictFilter).forEach(System.out::println);
+        }
+    }
+}
+PA-01-03-196: Re-compilación Recursiva de Consultas Dinámicas SQL en Bloques Iterativos (Falta de Prepared Statements)
+Severidad: Alta
+Mapeo CWE: CWE-943 (Improper Neutralization of Special Elements in a Command Used in a Query)
+Métricas Operacionales: Saturación de la memoria del pool de planes de ejecución del motor de base de datos debido a la recompilación sintáctica recurrente de cadenas de texto de consultas variables.
+Código Vulnerable (Python)
+Python
+# MAL: Construir el String SQL crudo concatenado e invocar execute() en un bucle 
+# impide el reuso de planes de ejecución y degrada drásticamente la base de datos distribuida.
+def insert_audit_records_vulnerable(cursor, data_list):
+    for item in data_list:
+        query = f"INSERT INTO logs (event, level) VALUES ('{item['event']}', '{item['level']}')"
+        cursor.execute(query) 
+Código Optimizado (Python)
+Python
+# BIEN: Definir el esqueleto de la consulta parametrizada una sola vez fuera del bucle.
+# El motor de base de datos compila la sintaxis una única vez y optimiza la inserción en masa (Bulk Insert).
+def insert_audit_records_optimized(cursor, data_list):
+    if not data_list:
+        return
+    # BIEN: Consulta estática parametrizada reutilizable
+    query = "INSERT INTO logs (event, level) VALUES (%s, %s)"
+    # Agrupar los datos en una lista de tuplas planos para inyección atómica
+    payload_batch = [(item['event'], item['level']) for item in data_list]
+    # Ejecución optimizada en bloque nativo de alto rendimiento
+    cursor.executemany(query, payload_batch)
+PA-01-03-197: Criterios de Parada Inseguros basados en Precisión de Coma Flotante (float/double)
+Severidad: Alta
+Mapeo CWE: CWE-682 (Incorrect Calculation)
+Métricas Operacionales: Bucles infinitos silentes o desvíos transaccionales financieros graves causados por la imposibilidad de alcanzar una igualdad exacta debido a errores de redondeo de bits.
+Código Vulnerable (C#)
+C#
+using System;
+public class BalanceCalculatorVulnerable {
+    public void DeductFeesVulnerable() {
+        double currentBalance = 1.0;
+        // MAL: Utilizar una comparación de igualdad exacta '==' sobre tipos de coma flotante 
+        // en la condición de permanencia de un bucle condena al hilo a un bucle infinito por imprecisión.
+        while (currentBalance != 0.0) {
+            currentBalance -= 0.1;
+        }
+    }
+}
+Código Optimizado (C#)
+Fragmento de código
+using System;
+public class BalanceCalculatorOptimized {
+    public void DeductFeesOptimized() {
+        // BIEN: Uso de un umbral de tolerancia infinitesimal (Epsilon) o reemplazo directo
+        // por el tipo numérico inmutable de alta precisión fija para cálculos financieros (decimal).
+        decimal securedBalance = 1.0m;
+        while (securedBalance > 0.0m) {
+            securedBalance -= 0.1m;
+        }
+    }
+}
+PA-01-03-198: Sobrecarga por Deserialización de Esquemas Complejos en Bucles de Enrutamiento de Mensajes
+Severidad: Alta
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Cuellos de botella masivos de CPU en arquitecturas de mensajería (RabbitMQ / Kafka) al parsear la totalidad del payload binario solo para extraer datos mínimos de cabecera.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: Deserializar por completo el payload JSON masivo en cada iteración del worker 
+// de enrutamiento destruye el rendimiento cuando solo se requiere inspeccionar el campo 'type'.
+function routeIncomingMessagesVulnerable(rawMessages: string[]) {
+    rawMessages.forEach(msg => {
+        const fullObject = JSON.parse(msg); // Operación pesada de parsing de árbol completo
+        if (fullObject.metadata.type === "CRITICAL") {
+            dispatchToPriorityQueue(fullObject);
+        }
+    });
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Aplicar técnicas de análisis parcial (Shallow Parsing) o expresiones regulares acotadas 
+// para extraer variables de control clave, postergando el parsing completo solo para las rutas válidas.
+const METADATA_TYPE_PATTERN = /"type"\s*:\s*"CRITICAL"/;
+function routeIncomingMessagesOptimized(rawMessages: string[]) {
+    if (!Array.isArray(rawMessages)) return;
+    for (const msg of rawMessages) {
+        // BIEN: Validación preliminar ultrarrápida mediante escaneo de texto plano de baja latencia
+        if (METADATA_TYPE_PATTERN.test(msg)) {
+            const fullObject = JSON.parse(msg);
+            dispatchToPriorityQueue(fullObject);
+        }
+    }
+}
+PA-01-03-199: Consumo de CPU por Bloqueos Activos (Spinlocks) sin Primitivas de Pausa de Procesador
+Severidad: Crítica
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Degradación térmica severa de los núcleos de procesamiento de hardware al ejecutar bucles de espera vacíos acelerados sin ceder ventanas de ejecución al planificador de tareas.
+Código Vulnerable (C++)
+C++
+#include <atomic>
+std::atomic<bool> globalLock(false);
+// MAL: El bucle while vacío ejecuta instrucciones consecutivas en el core a máxima velocidad,
+// impidiendo que otros subprocesos cooperativos compartan los recursos lógicos del procesador.
+void acquireSpinlockVulnerable() {
+    while (globalLock.exchange(true)) {
+        // Error: Espera vacía síncrona destructiva para la CPU
+    }
+}
+Código Optimizado (C++)
+C++
+#include <atomic>
+#include <thread>
+std::atomic<bool> globalLock(false);
+void acquireSpinlockOptimized() {
+    int spinCount = 0;
+    while (globalLock.exchange(true)) {
+        spinCount++;
+        if (spinCount > 1000) {
+            // BIEN: Ceder el hilo de control al planificador del sistema operativo tras un umbral de fatiga
+            std::this_thread::yield();
+        } else {
+            // BIEN: Instrucción ensambladora nativa de bajo nivel (Pause/Hint) para alertar al núcleo
+            #if defined(__x86_64__) || defined(_M_X64)
+            __builtin_ia32_pause();
+            #endif
+        }
+    }
+}
+PA-01-03-200: Cierre Prematuro de Recursos por Gestión de Ámbito Incorrecta en Bucles Transaccionales
+Severidad: Alta
+Mapeo CWE: CWE-772 (Missing Release of Resource after Effective Lifetime)
+Métricas Operacionales: Fallas en cadena imprevistas por canal roto de base de datos (Connection closed) al reutilizar la misma instancia de conexión compartida dentro de un bucle destructivo.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: Colocar la sentencia 'db.close()' dentro del bucle asíncrono provoca el cierre
+// definitivo de la conexión en la primera iteración, abortando de forma violenta el resto de las tareas.
+async function processBatchUpdatesVulnerable(records, dbConnection) {
+    for (const record of records) {
+        try {
+            await dbConnection.query("UPDATE users SET status = $1 WHERE id = $2", [record.status, record.id]);
+        } finally {
+            dbConnection.close(); // Error de ámbito: Cancela el socket para las iteraciones posteriores
+        }
+    }
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Elevar la gestión del ciclo de vida del recurso técnico al nivel jerárquico adecuado.
+// El bucle interno procesa estrictamente las operaciones y la desconexión se realiza de forma atómica al finalizar el lote.
+async function processBatchUpdatesOptimized(records, dbConnection) {
+    if (!Array.isArray(records) || records.length === 0 || !dbConnection) return;
+    try {
+        for (const record of records) {
+            if (record && record.id) {
+                await dbConnection.query("UPDATE users SET status = $1 WHERE id = $2", [record.status, record.id]);
+            }
+        }
+    } finally {
+        // BIEN: El recurso se libera de forma única garantizada una vez finalizada la totalidad de la iteración
+        if (typeof dbConnection.close === 'function') {
+            await dbConnection.close();
+        }
+    }
+}
+Quedo completamente a disposición para iniciar de inmediato el desarrollo detallado del Dominio 2 (Arquitectura del Sistema y Coherencia de Lógica Estructural), manteniendo con absoluta rigurosidad el formato de auditoría avanzada y la correlatividad consecutiva de los identificadores regulatorios.

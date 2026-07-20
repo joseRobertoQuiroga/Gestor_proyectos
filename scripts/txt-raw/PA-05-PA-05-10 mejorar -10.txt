@@ -1,0 +1,258 @@
+﻿DOMINIO 5: ARQUITECTURA DE RED, COMUNICACIONES Y SERVICIOS DISTRIBUIDOS
+Subdominio 5.10: Seguridad en el Plano de Control de Microservicios (Service Mesh Control Plane) y Orquestación (Puntos 981 a 1000)
+Contexto y Detalle Técnico General del Subdominio Este subdominio se centra en la seguridad del "cerebro" de los microservicios: el plano de control (Control Plane), como Istiod o el agente de Linkerd. A diferencia del plano de datos (donde fluye el tráfico), el plano de control es el responsable de distribuir certificados, políticas de seguridad y configuraciones de enrutamiento a todos los proxies (sidecars). Una intrusión en este nivel permite a un atacante reconfigurar toda la red, realizar ataques de intercepción de tráfico (MITM) a gran escala, exfiltrar secretos de certificados o inyectar políticas de acceso permissivas. La seguridad en este ámbito requiere el endurecimiento de la API del plano de control, la segregación de RBAC (Role-Based Access Control) dentro de Kubernetes, la rotación de claves raíz gestionadas por HSM o Vault, y una auditoría inmutable de los cambios de configuración.
+PA-05-10-981: Acceso no Autorizado a la API del Plano de Control (Istiod/Control Plane)
+Severidad: Crítica
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Implementar políticas de NetworkPolicy estrictas que limiten quién puede comunicarse con el puerto de control (ej. 15010/15012 en Istio) únicamente a los componentes autorizados del sistema.
+Código Vulnerable (NetworkPolicy de Kubernetes Permisiva)
+YAML
+# MAL: NetworkPolicy que permite tráfico de entrada de cualquier pod en el namespace 
+# hacia el puerto de control del Service Mesh.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-all-to-control-plane
+spec:
+  podSelector:
+    matchLabels:
+      istio: pilot # El pod del plano de control
+  ingress:
+  - from:
+    - podSelector: {} # Vulnerabilidad: Acepta tráfico de CUALQUIER pod del namespace
+Código Optimizado (NetworkPolicy Restrictiva)
+YAML
+# BIEN: NetworkPolicy que restringe el acceso al plano de control exclusivamente a los 
+# servicios del sistema que necesitan gestionar la configuración de la malla.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restrict-to-control-plane
+spec:
+  podSelector:
+    matchLabels:
+      istio: pilot
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: istio-ingressgateway # Solo los gateways pueden interactuar con el plano
+    ports:
+    - port: 15012 # Puerto mTLS seguro
+PA-05-10-982: Inyección de Políticas de Enrutamiento mediante Manipulación de CRDs
+Severidad: Alta
+Mapeo CWE: CWE-20 (Improper Input Validation)
+Métricas Operacionales: Aplicar Admission Webhooks (ej. OPA Gatekeeper o Kyverno) para validar que ninguna VirtualService o DestinationRule creada por usuarios tenga acceso a servicios internos sensibles o namespaces fuera de su alcance.
+Código Vulnerable (CRD VirtualService mal configurado)
+YAML
+# MAL: Un usuario puede definir un VirtualService que enruta tráfico interno 
+# hacia un servicio externo o un namespace privilegiado sin validación.
+apiVersion: networking.istio.io/v1alpha3
+kind: VirtualService
+metadata:
+  name: malicious-route
+spec:
+  hosts:
+  - "*"
+  http:
+  - route:
+    - destination:
+        host: internal-database.kube-system.svc.cluster.local # Vulnerabilidad: Acceso no autorizado
+Código Optimizado (Admission Policy con OPA Gatekeeper)
+Fragmento de código
+# BIEN: Política de Rego para OPA que prohíbe el enrutamiento hacia namespaces protegidos.
+package k8sistio
+violation[{"msg": msg}] {
+    input.review.object.kind == "VirtualService"
+    host := input.review.object.spec.http[_].route[_].destination.host
+    contains(host, "kube-system")
+    msg := sprintf("Enrutamiento no permitido hacia namespace protegido: %v", [host])
+}
+PA-05-10-983: Fuga de Certificados Raíz mediante Acceso a Secretos de Istio
+Severidad: Crítica
+Mapeo CWE: CWE-276 (Incorrect Default File Permissions)
+Métricas Operacionales: Cifrar los secretos de la CA de Istio en reposo y limitar el acceso mediante RBAC a los usuarios de Kubernetes para prevenir la lectura de la clave privada de la CA.
+Código Vulnerable (RBAC para Secretos de Istio)
+YAML
+# MAL: Un usuario con rol "editor" o "cluster-admin" (o un pod comprometido con serviceAccount 
+# con muchos privilegios) puede leer el secreto 'istio-ca-secret'.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: developer-access
+subjects:
+- kind: ServiceAccount
+  name: default
+roleRef:
+  kind: ClusterRole
+  name: edit # Vulnerabilidad: Demasiados privilegios sobre recursos de tipo "secrets"
+Código Optimizado (RBAC Restrictivo y Desacoplamiento)
+YAML
+# BIEN: Implementar "SecretRef" hacia HashiCorp Vault, evitando que el secreto de la 
+# CA resida directamente en etcd de forma legible, delegando la gestión a un HSM/Vault.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: istio-ca-secret
+type: Opaque
+# En lugar de datos planos, el controlador de Istio se integra con una solución 
+# de gestión de secretos que inyecta la clave en memoria (ephemeral).
+PA-05-10-984: Modificación del "Trust Domain" en la Configuración de Istiod
+Severidad: Alta
+Mapeo CWE: CWE-287 (Improper Authentication)
+Métricas Operacionales: Mantener un trustDomain inmutable y único en todo el clúster. Cambiarlo en tiempo de ejecución puede invalidar toda la cadena de confianza mTLS existente, causando una denegación de servicio o un fallo en la validación de identidades.
+Recomendación Técnica
+Configuración: Definir el meshConfig.trustDomain en el momento del despliegue mediante un archivo de configuración inmutable (ConfigMap).
+Monitoreo: Alertar sobre cualquier cambio en la configuración ConfigMap asociada al plano de control.
+Política: Impedir que los desarrolladores sobrescriban el trustDomain mediante anotaciones o etiquetas de pod.
+PA-05-10-985: Desbordamiento de la API de Configuración mediante XDS (Envoy Discovery Service)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Implementar límites de tamaño en las configuraciones xDS (EDS, LDS, RDS) distribuidas por Istiod para evitar que un proxy malicioso o una configuración masiva agoten la memoria de todos los sidecars del clúster (efecto dominó).
+Estrategia de Mitigación
+Envoy Filter: Añadir typed_config para imponer límites en el procesamiento de configuraciones dinámicas.
+Resource Quotas: Configurar Sidecar resources en Istio para limitar el alcance de las configuraciones enviadas a cada pod (evitar el modelo de configuración global "push all").
+PA-05-10-986: Falta de Validación de la Integridad de Imágenes del Plano de Control
+Severidad: Alta
+Mapeo CWE: CWE-347 (Improper Verification of Cryptographic Signature)
+Métricas Operacionales: Usar firmas digitales (ej. Sigstore/Cosign) para verificar que las imágenes de contenedor de istiod y los sidecars no han sido alteradas en el registro de contenedores.
+Comando de Verificación (Cosign)
+Bash
+# BIEN: Verificar la firma antes de permitir la ejecución del pod en el nodo
+cosign verify --key cosign.pub registry.mycorp.com/istio/pilot:1.20.0
+# Solo permitir el despliegue si la firma es válida y coincide con la clave pública de la empresa.
+PA-05-10-987: Exposición de la Interfaz de Telemetría/Prometheus del Plano de Control
+Severidad: Media
+Mapeo CWE: CWE-200 (Exposure of Sensitive Information)
+Métricas Operacionales: Proteger los endpoints /metrics y /debug/pprof de istiod con autenticación TLS mutua o tokens de autorización, ya que revelan la topología completa del clúster.
+Código Optimizado (Ingress con Auth)
+YAML
+# BIEN: Añadir autenticación básica o mTLS a los endpoints de telemetría del plano de control
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    nginx.ingress.kubernetes.io/auth-type: basic
+    nginx.ingress.kubernetes.io/auth-secret: telemetry-auth
+spec:
+  rules:
+  - host: telemetry.istio.local
+    http:
+      paths:
+      - path: /metrics
+        backend: ...
+PA-05-10-988: Ejecución de Códigos Arbitrarios vía EnvoyFilter (Lua Insecure)
+Severidad: Crítica
+Mapeo CWE: CWE-94 (Code Injection)
+Métricas Operacionales: Prohibir el uso de scripts Lua en los EnvoyFilter de Istio, o restringirlos mediante un entorno de ejecución sandbox (WebAssembly/Wasm) altamente limitado.
+Código Vulnerable (EnvoyFilter con Lua)
+YAML
+# MAL: Ejecutar código Lua arbitrario que puede acceder a cabeceras y contextos de red.
+type: type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua
+inline_code: |
+  function envoy_on_request(request_handle)
+    -- Vulnerabilidad: Manipulación insegura sin sanitización
+  end
+Código Optimizado (Recomendación)
+Uso: Migrar cualquier lógica personalizada de Lua hacia Wasm (WebAssembly), donde las capacidades de red y memoria están estrictamente aisladas del proceso principal del proxy.
+PA-05-10-989: Falta de Auditoría en la API del Plano de Control
+Severidad: Media
+Mapeo CWE: CWE-778 (Insufficient Logging)
+Métricas Operacionales: Habilitar el logueo de auditoría (Kubernetes Audit Logs) para todas las operaciones sobre los CRDs de la malla (VirtualServices, DestinationRules, etc.).
+Estrategia
+Backend: Configurar un colector de logs (Fluentd/Splunk) para monitorizar el servidor API de Kubernetes específicamente para eventos create, update, patch en los recursos del grupo security.istio.io y networking.istio.io.
+PA-05-10-990: Expiración de Certificados de Larga Duración en el Control Plane
+Severidad: Alta
+Mapeo CWE: CWE-613 (Insufficient Session Expiration)
+Métricas Operacionales: Configurar la rotación automática de certificados (cert-manager) con una duración máxima de 24 horas para todos los sidecars.
+Configuración (cert-manager)
+YAML
+# BIEN: Certificados efímeros con corta vida para minimizar el radio de impacto
+apiVersion: cert-manager.io/v1
+kind: Certificate
+spec:
+  duration: 24h # 24 horas de validez
+  renewBefore: 12h
+PA-05-10-991: Inyección de Variables de Entorno Peligrosas en Istiod
+Severidad: Alta
+Mapeo CWE: CWE-15 (External Control of Configuration)
+Métricas Operacionales: Implementar ValidatingAdmissionWebhooks que bloqueen pods si detectan variables de entorno que alteran la seguridad de istiod (ej. ISTIO_META_...).
+Código Optimizado (Política OPA Gatekeeper)
+Fragmento de código
+violation[{"msg": msg}] {
+    input.review.object.kind == "Pod"
+    env := input.review.object.spec.containers[_].env[_].name
+    startswith(env, "ISTIO_")
+    msg := "Variables de entorno peligrosas inyectadas en componentes del plano de control."
+}
+PA-05-10-992: Desactivación accidental de "PeerAuthentication"
+Severidad: Alta
+Mapeo CWE: CWE-319 (Cleartext Transmission)
+Métricas Operacionales: Aplicar una política PeerAuthentication global en modo STRICT en el namespace raíz para impedir el downgrade a texto plano.
+Código Optimizado (PeerAuthentication)
+YAML
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system
+spec:
+  mtls:
+    mode: STRICT # Garantiza que todo tráfico sea mTLS
+PA-05-10-993: Escalada de Privilegios vía "Sidecar Inception"
+Severidad: Alta
+Mapeo CWE: CWE-269 (Improper Privilege Management)
+Métricas Operacionales: Auditoría de SecurityContext para asegurar que el plano de control no tenga privilegios NET_ADMIN ni privileged: true.
+Código Optimizado (Pod Security Context)
+YAML
+securityContext:
+  allowPrivilegeEscalation: false
+  runAsNonRoot: true
+  capabilities:
+    drop: ["ALL"] # Denegar todas las capacidades por defecto
+PA-05-10-994: Exposición de claves de CA mediante el volumen istio-token
+Severidad: Alta
+Mapeo CWE: CWE-200 (Exposure of Information)
+Métricas Operacionales: Configurar automountServiceAccountToken: false en pods que no lo requieran y usar ServiceAccount con tokens de corta duración.
+PA-05-10-995: Falta de cifrado de la configuración en etcd
+Severidad: Media
+Mapeo CWE: CWE-311 (Missing Encryption of Sensitive Data)
+Métricas Operacionales: Asegurar que el EncryptionConfiguration de Kubernetes esté activo para el grupo networking.istio.io.
+Ejemplo de Configuración en EncryptionConfiguration
+YAML
+resources:
+  - resources:
+    - virtualservices.networking.istio.io
+    providers:
+      - aescbc: # Cifrado en reposo para evitar exposición en volcados de etcd
+          keys:
+          - name: key1
+            secret: <base64-key>
+PA-05-10-996: Ataque de "Denegación de Servicio por Configuración Infinita"
+Severidad: Alta
+Mapeo CWE: CWE-400 (Resource Consumption)
+Métricas Operacionales: Definir ResourceQuota en el namespace istio-system para limitar el número de objetos VirtualService y DestinationRule.
+PA-05-10-997: Uso de etiquetas de imagen mutables
+Severidad: Alta
+Mapeo CWE: CWE-1395 (Use of Non-pinned Image Tag)
+Métricas Operacionales: Implementar una política de ImagePolicyWebhook que rechace imágenes que no contengan el digest (@sha256:...).
+Código Optimizado (Deployment)
+YAML
+# BIEN: Uso de digest inmutable
+image: docker.io/istio/pilot@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934
+PA-05-10-998: Configuración de depuración habilitada en producción
+Severidad: Media
+Mapeo CWE: CWE-489 (Active Debug Code)
+Métricas Operacionales: Pipeline de validación (Kube-linter) que escanee los argumentos del contenedor buscando niveles de log verbosos en producción.
+PA-05-10-999: Falta de Aislamiento de Red (Control Plane)
+Severidad: Alta
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Aplicar Default Deny en el namespace del plano de control y permitir solo el tráfico necesario desde los IngressGateways hacia los puertos de control.
+PA-1000: Debilidad en el Proceso de Upgrading de Istiod
+Severidad: Alta
+Mapeo CWE: CWE-1393 (Use of Unmaintained Component)
+Métricas Operacionales: Uso obligatorio de istioctl analyze --validate-insecure antes de cualquier despliegue de actualización.
+Flujo del Pipeline CI/CD
+Analizar: Ejecutar istioctl analyze para detectar configuraciones obsoletas.
+Simular: Aplicar cambios a un cluster shadow (test).
+Validar: Comprobar que los certificados mTLS siguen vigentes tras el upgrade.

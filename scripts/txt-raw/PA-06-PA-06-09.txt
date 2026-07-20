@@ -1,0 +1,241 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 6: VALIDACIÓN DE DATOS, SANITIZACIÓN Y MANEJO DE ENTRADAS DE USUARIO
+Subdominio 6.9: Deserialización Insegura, Inyección en APIs y Vulnerabilidades Lógicas de Contexto (Puntos 1161 a 1180)
+Contexto y Detalle Técnico General del Subdominio
+La deserialización insegura ocurre cuando los datos no confiables son utilizados para abusar de la lógica de una aplicación, infligir un ataque de denegación de servicio (DoS) o ejecutar código arbitrario. Paralelamente, las vulnerabilidades de inyección en APIs modernas no se limitan a SQL, sino que abarcan la manipulación de objetos (Mass Assignment), la inyección de comandos en el sistema operativo y fallos en la autorización a nivel de objeto (BOLA). La gobernanza técnica exige la validación estricta de esquemas (JSON Schema/Protobuf) y el rechazo de entrada de datos que contengan tipos de objetos no autorizados o invocaciones de métodos.
+PA-06-09-1161: Deserialización de objetos con node-serialize
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Prohibición total de deserializar objetos desde inputs de usuario sin validación de esquema rígida.
+Código Vulnerable (Node.js)
+JavaScript
+// MAL: Deserializar contenido de cookies o inputs directamente permite RCE
+const serialize = require('node-serialize');
+const session = serialize.unserialize(req.cookies.session);
+Código Optimizado (Node.js)
+JavaScript
+// BIEN: Usar JSON.parse y validar con un esquema estricto (ej: Joi o Zod)
+const data = JSON.parse(req.cookies.session);
+schema.validateOrThrow(data);
+PA-06-09-1162: Mass Assignment (Over-posting) en modelos ORM
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improperly Controlled Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Bloqueo de asignación masiva; los atributos permitidos deben ser explícitamente declarados.
+Código Vulnerable (Node.js/Sequelize)
+JavaScript
+// MAL: El atacante puede inyectar "isAdmin: true" en el cuerpo de la petición
+const user = await User.create(req.body); 
+Código Optimizado (Node.js)
+JavaScript
+// BIEN: Seleccionar explícitamente solo los campos permitidos
+const { username, email } = req.body;
+const user = await User.create({ username, email });
+PA-06-09-1163: Inyección de comandos mediante child_process
+Severidad: Crítica
+Mapeo CWE: CWE-78 (OS Command Injection)
+Métricas Operacionales: Prohibición estricta de concatenar inputs en exec o spawn.
+Código Vulnerable (Node.js)
+JavaScript
+// MAL: El input del usuario se concatena directamente
+exec("ping " + req.query.host);
+Código Optimizado (Node.js)
+JavaScript
+// BIEN: Usar spawn con parámetros separados o validar estrictamente el input
+const host = req.query.host;
+if (!/^[a-zA-Z0-9.-]+$/.test(host)) throw new Error("Input inválido");
+spawn("ping", [host]);
+PA-06-09-1164: Server-Side Request Forgery (SSRF)
+Severidad: Crítica
+Mapeo CWE: CWE-918 (SSRF)
+Métricas Operacionales: Validación de URLs mediante listas blancas (Allow-list) de dominios.
+Código Vulnerable (Node.js)
+JavaScript
+// MAL: Permite escanear la red interna (ej: http://169.254.169.254)
+const response = await axios.get(req.query.url);
+Código Optimizado (Node.js)
+JavaScript
+// BIEN: Validar contra una lista de dominios permitidos
+const allowedHosts = ['api.trusted.com', 'images.trusted.com'];
+const url = new URL(req.query.url);
+if (!allowedHosts.includes(url.hostname)) throw new Error("Acceso prohibido");
+PA-06-09-1165: Prototype Pollution en librerías de fusión
+Severidad: Alta
+Mapeo CWE: CWE-1321 (Improperly Controlled Modification of Object Prototype)
+Métricas Operacionales: Uso de objetos con Object.create(null) y bloqueo de key __proto__.
+Código Vulnerable (Node.js)
+JavaScript
+// MAL: Fusión insegura que permite inyectar propiedades en Object.prototype
+merge(target, JSON.parse(req.body));
+PA-06-09-1166: BOLA (Broken Object Level Authorization)
+Severidad: Crítica
+Mapeo CWE: CWE-285 (Improper Authorization)
+Métricas Operacionales: Verificación de propiedad (ownership) en cada consulta de base de datos.
+Código Optimizado (Node.js)
+JavaScript
+// BIEN: Asegurar que el ID solicitado pertenece al usuario autenticado
+const order = await db.orders.findOne({ 
+  where: { id: req.params.id, userId: req.user.id } 
+});
+PA-06-09-1167: Uso de algoritmos débiles en JWT (alg: none)
+Severidad: Crítica
+Mapeo CWE: CWE-347 (Improper Verification of Cryptographic Signature)
+Métricas Operacionales: Forzar la validación de algoritmo esperado (HS256, RS256).
+Código Optimizado
+JavaScript
+jwt.verify(token, secret, { algorithms: ['HS256'] });
+PA-06-09-1168: Open Redirect
+Severidad: Media
+Mapeo CWE: CWE-601 (Open Redirect)
+Métricas Operacionales: Solo permitir redirecciones a URLs relativas o dominios validados mediante lista blanca (allow-list).
+Código Vulnerable (Node.js)
+JavaScript
+// MAL: Redirección directa basada en input sin validación
+app.get('/login', (req, res) => {
+  res.redirect(req.query.next); // El atacante puede redirigir a un sitio malicioso
+});
+Código Optimizado
+JavaScript
+// BIEN: Validación de dominio y uso de rutas relativas
+const allowedDomains = ['myapp.com', 'api.myapp.com'];
+const nextUrl = req.query.next;
+if (nextUrl.startsWith('/') && !nextUrl.startsWith('//')) {
+    res.redirect(nextUrl); // Seguro: Redirección relativa
+} else {
+    try {
+        const url = new URL(nextUrl);
+        if (allowedDomains.includes(url.hostname)) {
+            res.redirect(nextUrl);
+        } else {
+            res.redirect('/');
+        }
+    } catch { res.redirect('/'); }
+}
+PA-06-09-1169: HTTP Response Splitting / CRLF Injection
+Severidad: Alta
+Mapeo CWE: CWE-113 (Improper Neutralization of CRLF Sequences)
+Métricas Operacionales: Impedir la inclusión de caracteres de retorno de carro (\r) o salto de línea (\n) en encabezados HTTP.
+Código Optimizado (Node.js)
+JavaScript
+// BIEN: Sanitización de encabezados antes de ser enviados
+const unsafeHeader = req.query.location;
+const safeHeader = unsafeHeader.replace(/[\r\n]/g, '');
+res.setHeader('Location', safeHeader);
+PA-06-09-1170: Exposición de Stack Trace en producción
+Severidad: Baja
+Mapeo CWE: CWE-209 (Information Exposure Through an Error Message)
+Métricas Operacionales: Middleware de error genérico que oculta detalles del stack trace en entornos NODE_ENV=production.
+Código Optimizado (Express.js)
+JavaScript
+app.use((err, req, res, next) => {
+  console.error(err.stack); // Log interno detallado
+  res.status(500).json({ 
+    error: 'Internal Server Error',
+    message: process.env.NODE_ENV === 'development' ? err.message : 'Error inesperado.' 
+  });
+});
+PA-06-09-1171: Manipulación de precio en carrito de compras
+Severidad: Crítica
+Mapeo CWE: CWE-602 (Client-Side Enforcement of Server-Side Security)
+Métricas Operacionales: El servidor debe ignorar el precio enviado por el cliente y consultar la fuente de verdad (Base de Datos).
+Código Optimizado (Node.js/ORM)
+JavaScript
+// BIEN: El precio se obtiene del servidor, nunca del cuerpo de la petición
+const { productId, quantity } = req.body;
+const product = await db.products.findById(productId); // Fuente de verdad
+const total = product.price * quantity;
+PA-06-09-1172: Inyección LDAP
+Severidad: Alta
+Mapeo CWE: CWE-90 (LDAP Injection)
+Métricas Operacionales: Uso de bibliotecas de escape específicas para LDAP (ej: ldap-escape).
+Código Optimizado
+JavaScript
+const ldap = require('ldap-escape');
+// BIEN: Escapar caracteres especiales que modifican la lógica de la query
+const filter = `(&(uid=${ldap.filter(userInput)}))`;
+client.search('ou=users,dc=org', { filter }, ...);
+PA-06-09-1173: CORS configurado con Access-Control-Allow-Origin: *
+Severidad: Media
+Mapeo CWE: CWE-942 (Permissive Cross-domain Policy)
+Métricas Operacionales: Implementar middleware de CORS que valide contra una lista blanca dinámica.
+Código Optimizado
+JavaScript
+const whitelist = ['https://myapp.com', 'https://admin.myapp.com'];
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (whitelist.indexOf(origin) !== -1 || !origin) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS'));
+    }
+  }
+};
+PA-06-09-1174: Falta de invalidación de sesión tras logout
+Severidad: Alta
+Mapeo CWE: CWE-613 (Insufficient Session Expiration)
+Métricas Operacionales: Implementación de lista de revocación (Denylist) en almacén persistente (Redis).
+Código Optimizado
+JavaScript
+// BIEN: Almacenar token en Redis con tiempo de expiración (TTL) hasta su fin natural
+await redis.set(`blacklist:${token}`, 'true', 'EX', remainingTime);
+PA-06-09-1175: JWT sin validación de exp
+Severidad: Alta
+Mapeo CWE: CWE-613
+Métricas Operacionales: Configuración estricta en la librería de verificación para rechazar tokens sin exp.
+Código Optimizado
+JavaScript
+// BIEN: Forzar la validación de la fecha de expiración
+jwt.verify(token, secret, { ignoreExpiration: false });
+PA-06-09-1176: XML Bomb (XXE) vía entidad expansiva
+Severidad: Crítica
+Mapeo CWE: CWE-776
+Métricas Operacionales: Deshabilitar DTDs (Document Type Definitions) en el parser.
+Código Optimizado (libxmljs)
+JavaScript
+// BIEN: Deshabilitar el procesamiento de entidades externas
+const doc = libxmljs.parseXml(xmlString, { 
+    noent: false, 
+    dtdload: false, 
+    nonet: true 
+});
+PA-06-09-1177: Desbordamiento de búfer en librerías nativas
+Severidad: Alta
+Mapeo CWE: CWE-120
+Métricas Operacionales: Auditoría de dependencias (SCA) mensual y uso de flags de compilación (ASLR, DEP).
+Mitigación Procedimental
+Acción: Ejecutar npm audit o herramientas de SCA (Snyk/Dependabot) en el pipeline de CI.
+Acción: Actualizar paquetes nativos (node-gyp) a las versiones que utilicen métodos de memoria segura.
+PA-06-09-1178: Path Traversal en lectura de archivos de configuración
+Severidad: Crítica
+Mapeo CWE: CWE-22
+Métricas Operacionales: Resolución de path y validación de prefijo de directorio raíz.
+Código Optimizado (Node.js)
+JavaScript
+const baseDir = path.resolve('./configs');
+const requestedPath = path.resolve(baseDir, req.query.file);
+if (!requestedPath.startsWith(baseDir)) {
+    throw new Error("Acceso no autorizado");
+}
+PA-06-09-1179: Ejecución de funciones peligrosas (eval/setTimeout)
+Severidad: Crítica
+Mapeo CWE: CWE-94
+Métricas Operacionales: Uso de lookup tables (tablas de despacho) para evitar ejecución de strings.
+Código Optimizado
+JavaScript
+// BIEN: Mapeo estricto de funciones permitidas
+const actions = {
+  'add': addFunction,
+  'remove': removeFunction
+};
+const op = req.body.operation;
+if (actions[op]) {
+    actions[op]();
+}
+PA-06-09-1180: Cache Poisoning mediante Headers
+Severidad: Alta
+Mapeo CWE: CWE-444 (Inconsistent Interpretation of HTTP Requests)
+Métricas Operacionales: Ignorar o limpiar headers de enrutamiento que afecten la clave de caché.
+Mitigación (Nginx)
+Nginx
+# BIEN: Limpiar el header X-Forwarded-Host para evitar envenenamiento de caché
+proxy_set_header Host $host; # Usar el host definido en el servidor, no el del cliente
+proxy_set_header X-Forwarded-Host "";

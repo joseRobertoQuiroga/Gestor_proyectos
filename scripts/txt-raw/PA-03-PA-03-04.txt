@@ -1,0 +1,103 @@
+﻿Subdominio 3.4: Debilidades en la Capa de Transporte (TLS/SSL) y Configuración de Suites de Cifrado (Insecure TLS/SSL & Cipher Suites) (PA-03-04-461 a PA-03-04-480)
+Este subdominio evalúa la seguridad de los datos en tránsito, auditando las configuraciones de los protocolos de comunicación criptográfica, la solidez de las suites de cifrado (cipher suites) negociadas, y la correcta validación de la autenticidad de los canales TLS para evitar ataques de interceptación (MitM - Man-in-the-Middle) y fugas de datos.
+PA-03-04-461: Uso de Protocolos TLS Obsoletos (TLS 1.0 y TLS 1.1)
+Descripción: Aceptación de conexiones entrantes o establecimiento de conexiones salientes utilizando las versiones de protocolo TLS 1.0 o TLS 1.1.
+Mecanismo de Fallo: TLS 1.0 y 1.1 son obsoletos y carecen de soporte para algoritmos criptográficos modernos, lo que expone la comunicación a ataques criptoanalíticos históricos conocidos (como BEAST o POODLE) y viola de forma directa estándares normativos internacionales (como PCI-DSS v4.0).
+Patrón de Detección: Configuración del servidor web o del cliente HTTP de la aplicación donde se habilitan explícitamente cadenas de protocolo antiguas como SSLContext.getInstance("TLSv1") o TLSv1.1.
+Mitigación: Forzar el uso exclusivo de TLS 1.2 y TLS 1.3 en todas las interfaces de comunicación del sistema.
+PA-03-04-462: Configuración de SSLv2 y SSLv3 Activos
+Descripción: Permitir la negociación regresiva de protocolos heredados SSL versión 2.0 o SSL versión 3.0 en los endpoints de la API.
+Mecanismo de Fallo: Estos protocolos de los años 90 están completamente rotos a nivel de diseño matemático. Su habilitación permite a un atacante en red interceptar el tráfico mediante ataques de degradación activa (Downgrade) y descifrar la información confidencial en tránsito de manera casi instantánea.
+Patrón de Detección: Escaneos de puertos que identifican soporte activo para SSLv2/SSLv3 o inicialización de sockets seguros usando la especificación "SSL".
+Mitigación: Deshabilitar por completo y de forma explícita el soporte de SSLv2 y SSLv3 en los balanceadores de carga, servidores web o configuraciones de sockets de la JVM.
+PA-03-04-463: Aceptación de Suites de Cifrado Débiles (Null Ciphers, EXPORT o RC4)
+Descripción: Negociación y aceptación de suites de cifrado débiles, cifrados nulos (que no encriptan el canal) o cifrados de nivel "EXPORT" (restringidos históricamente a longitudes de clave débiles de 40 o 56 bits).
+Mecanismo de Fallo: El uso de suites sin cifrado (NULL) envía la información en texto plano por la red segura ficticia. Por otra parte, suites EXPORT o basadas en RC4 se rompen de forma trivial, facilitando la descodificación pasiva y activa de las credenciales y payloads de la aplicación.
+Patrón de Detección: Listas de Cipher Suites permitidas en el servidor que contienen subcadenas como _NULL_, _EXPORT_, _RC4_ o _DES_.
+Mitigación: Restringir la lista de cipher suites permitidas únicamente a algoritmos robustos con cifrado autenticado (p. ej., suites TLS 1.3 como TLS_AES_256_GCM_SHA384 y suites TLS 1.2 basadas en ECDHE-ECDSA/RSA).
+PA-03-04-464: Vulnerabilidad a Ataques de Renegociación Insegura de TLS (Insecure TLS Renegotiation)
+Descripción: Configuración del servicio TLS que permite al cliente iniciar solicitudes de renegociación del canal criptográfico de forma ilimitada y no segura.
+Mecanismo de Fallo: La renegociación insegura iniciada por el cliente permite a un atacante inyectar tráfico arbitrario al inicio de una sesión TLS antes de que el usuario legítimo se autentique (ataque de inyección de renegociación). Adicionalmente, puede ser explotada para provocar denegación de servicio (DoS) agotando los recursos de CPU del servidor.
+Patrón de Detección: Informes de escaneo de vulnerabilidades externas que detectan soporte para "Client-Initiated Renegotiation" activo.
+Mitigación: Configurar el motor de TLS para deshabilitar por completo la renegociación de conexiones iniciada por el cliente, o exigir el uso del protocolo seguro de renegociación RFC 5746.
+PA-03-04-465: Ausencia de la Cabecera de Seguridad HTTP Strict Transport Security (HSTS)
+Descripción: Omisión de la cabecera HTTP Strict-Transport-Security en las respuestas enviadas por la aplicación web.
+Mecanismo de Fallo: Sin esta cabecera, un navegador web del usuario intentará establecer el contacto inicial a través de HTTP sin cifrar antes de ser redirigido a HTTPS. Un atacante activo local puede interceptar esta primera conexión HTTP (ataque de SSL Striping) y secuestrar la sesión del usuario antes de que se inicie el canal seguro.
+Patrón de Detección: Ausencia de la cabecera Strict-Transport-Security en el análisis de cabeceras HTTP de las respuestas transaccionales de la aplicación.
+Mitigación: Configurar el servidor o la aplicación para inyectar de forma sistemática la cabecera: Strict-Transport-Security: max-age=31536000; includeSubDomains.
+PA-03-04-466: Omisión de Validación de Certificados SSL/TLS (TrustManager Permisivo)
+Descripción: Implementación de un gestor de confianza criptográfica (TrustManager) personalizado que acepta de manera indiscriminada cualquier certificado digital, omitiendo la validación de firmas de la entidad de certificación (CA) o fechas de caducidad.
+Mecanismo de Fallo: Común en fases de prueba para evadir errores de certificados autofirmados. Si este código llega a producción, la aplicación aceptará cualquier certificado presentado en la red, permitiendo que un atacante con un proxy interceptor (como mitmproxy) capture, lea y modifique todo el tráfico sin levantar alertas.
+Patrón de Detección: Clases que implementan X509TrustManager y cuyos métodos checkClientTrusted y checkServerTrusted se encuentran vacíos (sin lanzar excepciones) o devuelven valores verdaderos por defecto.
+Mitigación: Eliminar los TrustManagers permisivos y utilizar la validación nativa y estricta de la cadena de confianza del sistema operativo o de la máquina virtual de ejecución.
+PA-03-04-467: Omisión de Verificación del Nombre de Host (HostnameVerifier Deshabilitado)
+Descripción: Deshabilitación de la validación del nombre de host (Hostname) en los clientes HTTP o sockets SSL, permitiendo que el nombre del servidor no coincida con el nombre de dominio especificado en el certificado TLS.
+Mecanismo de Fallo: Incluso si el certificado digital es válido y proviene de una CA de confianza, si se deshabilita la comprobación del hostname, un atacante con un certificado legítimo para un dominio de su propiedad (p. ej., dominio-malicioso.com) puede hacerse pasar por el servidor real (api.empresa.com) en un ataque de suplantación de DNS.
+Patrón de Detección: Uso de expresiones de retorno permisivas del tipo HostnameVerifier hv = (hostname, session) -> true; o configuración de NoopHostnameVerifier.INSTANCE en clientes HTTP de producción.
+Mitigación: Asegurar el uso de validadores de nombre de host por defecto del framework (DefaultHostnameVerifier o equivalente) que realicen la comprobación estricta del CN (Common Name) y SAN (Subject Alternative Name).
+PA-03-04-468: Uso de Cifrados CBC con TLS 1.2 Vulnerables a BEAST/LUCKY13
+Descripción: Habilitación preferente de suites de cifrado basadas en el modo Cipher Block Chaining (CBC) en conexiones TLS 1.2.
+Mecanismo de Fallo: Los modos CBC bajo TLS 1.2 y versiones anteriores sufren de sutiles fallas de sincronización en el descifrado y validación del padding, exponiéndose a ataques de oráculo de tiempo (como Lucky 13) que permiten a un adversario pasivo recuperar partes del texto plano del tráfico criptográfico.
+Patrón de Detección: Configuración de suites de cifrado del tipo TLS_RSA_WITH_AES_256_CBC_SHA256 priorizadas por encima de los cifrados autenticados de flujo GCM.
+Mitigación: Priorizar y forzar de forma preferencial el uso de suites basadas en AEAD (Authenticated Encryption with Associated Data), específicamente AES-GCM o ChaCha20-Poly1305.
+PA-03-04-469: Falta de Soporte para Forward Secrecy en la Selección de Cipher Suites
+Descripción: Uso de suites de cifrado que emplean RSA directo para el intercambio de claves en lugar de algoritmos efímeros Diffie-Hellman.
+Mecanismo de Fallo: Al utilizar RSA estático para el intercambio de la clave de sesión, si la clave privada del servidor web llega a verse comprometida en el futuro, un atacante que haya grabado y almacenado pasivamente el tráfico cifrado histórico de la aplicación podrá descifrar de golpe la totalidad de las sesiones del pasado.
+Patrón de Detección: Habilitación de suites de cifrado que no contienen los términos DHE o ECDHE (p. ej., TLS_RSA_WITH_AES_256_GCM_SHA384).
+Mitigación: Configurar el servidor para admitir de forma obligatoria suites de cifrado que garanticen la confidencialidad directa perfecta (Perfect Forward Secrecy - PFS) mediante el uso exclusivo de ECDHE o DHE.
+PA-03-04-470: Despliegue de Certificados con Algoritmos de Firma Débiles (SHA-1 / MD5)
+Descripción: Uso en producción de certificados SSL/TLS cuyas firmas digitales intermedias o raíz utilizan algoritmos de digestión débiles como SHA-1 o MD5.
+Mecanismo de Fallo: Los navegadores y clientes modernos rechazan de plano las conexiones que utilicen certificados firmados con estos algoritmos debido al riesgo de colisiones, lo que genera fallos de disponibilidad e incentiva a los usuarios a eludir advertencias de seguridad críticas.
+Patrón de Detección: Certificado del servidor web que expone un algoritmo de firma de tipo sha1WithRSAEncryption o similar.
+Mitigación: Solicitar y desplegar certificados digitales modernos firmados exclusivamente con algoritmos robustos de la familia SHA-2 (como SHA-256 o superior) o ECDSA.
+PA-03-04-471: Exposición a Ataques de Degradación de Protocolo (Downgrade Attacks / POODLE / Fallback)
+Descripción: Ausencia de soporte para el mecanismo de señalización de fallback criptográfico seguro en negociaciones de red que admiten compatibilidad heredada.
+Mecanismo de Fallo: Si el servidor admite múltiples versiones de TLS por motivos de compatibilidad pero carece de la suite de contingencia TLS_FALLBACK_SCSV, un atacante de tipo Man-in-the-Middle puede forzar activamente fallos de conexión en el apretón de manos TLS para obligar al cliente a degradar la conexión a protocolos vulnerables (como SSLv3) para poder explotar fallas de diseño.
+Patrón de Detección: Pruebas de apretón de manos simuladas que confirman la degradación exitosa de conexiones forzadas sin bloqueo o alerta del servidor.
+Mitigación: Actualizar las librerías criptográficas del servidor y configurar el parámetro TLS_FALLBACK_SCSV si se admite compatibilidad con versiones anteriores a TLS 1.2.
+PA-03-04-472: Ausencia de Implementación de Certificate Pinning (Anclaje de Certificados) en Clientes Móviles
+Descripción: Dependencia exclusiva del almacén de certificados raíz predeterminado del sistema operativo en el desarrollo de aplicaciones móviles que consumen APIs críticas de la aplicación.
+Mecanismo de Fallo: Si un usuario móvil instala un certificado de CA malicioso o de depuración en su dispositivo, o si una CA global de confianza es comprometida, se pueden generar certificados falsificados válidos para la API. Sin certificate pinning, la aplicación móvil aceptará estas conexiones fraudulentas, permitiendo la interceptación completa del tráfico.
+Patrón de Detección: Tráfico de la aplicación móvil que es interceptado con éxito en entornos de prueba simplemente instalando un certificado raíz de confianza local en el dispositivo de prueba.
+Mitigación: Implementar el anclaje de certificados (Certificate Pinning o Public Key Pinning) en el código de red del cliente móvil, validando que la clave pública del servidor coincida de forma exacta con los hashes hardcodeados e incrustados de forma segura en la aplicación.
+PA-03-04-473: Configuración Incompleta de HSTS (Ausencia de includeSubDomains o preload)
+Descripción: Configuración básica de la cabecera HSTS sin especificar las directivas complementarias para subdominios o el registro en la lista de precarga global.
+Mecanismo de Fallo: Si se omite la directiva includeSubDomains, los endpoints expuestos en subdominios (p. ej., api.empresa.com o admin.empresa.com) no se verán protegidos de forma obligatoria por HTTPS, permitiendo ataques locales de interceptación sobre estas rutas críticas de datos.
+Patrón de Detección: Cabecera de respuesta configurada únicamente como Strict-Transport-Security: max-age=31536000 sin directivas adicionales.
+Mitigación: Asegurar que la cabecera incluya siempre los parámetros requeridos de máxima cobertura: Strict-Transport-Security: max-age=63072000; includeSubDomains; preload.
+PA-03-04-474: Uso de TLS Compresión Activa (Vulnerabilidad CRIME / BREACH)
+Descripción: Configuración del protocolo TLS que mantiene habilitado el soporte para compresión de datos a nivel de transporte (DEFLATE).
+Mecanismo de Fallo: La compresión de datos de transporte combinada con el cifrado permite a un atacante con capacidad de inyectar peticiones y medir de forma precisa las variaciones de tamaño de los payloads cifrados (ataques CRIME/BREACH) deducir paulatinamente secretos de sesión, contraseñas o tokens CSRF contenidos en las cabeceras HTTP.
+Patrón de Detección: Verificación de capacidades TLS que muestra el campo "TLS Compression: Enabled" activo en el puerto HTTPS.
+Mitigación: Deshabilitar por completo la compresión a nivel de protocolo TLS en la configuración global del servidor web o balanceador de carga.
+PA-03-04-475: Envío de Tráfico Sensible sobre HTTP Claro (Sin Redirección Automática a HTTPS)
+Descripción: Exposición de endpoints transaccionales, de autenticación o de transferencia de datos en puertos HTTP estándar (puerto 80) sin aplicar redirecciones obligatorias e inmediatas a HTTPS.
+Mecanismo de Fallo: Permite que clientes mal configurados, scripts de automatización antiguos o usuarios despistados transmitan credenciales y datos confidenciales en texto plano a través de la red sin percatarse de la falta de cifrado de seguridad.
+Patrón de Detección: Acceso exitoso a llamadas HTTP devolviendo un código de estado de éxito 200 OK en lugar de una redirección de tipo 301 Moved Permanently hacia HTTPS.
+Mitigación: Implementar reglas de redirección global estrictas en el proxy inverso o servidor web para forzar que cualquier petición HTTP entrante sea redirigida síncronamente a su equivalente HTTPS antes de procesar cualquier lógica.
+PA-03-04-476: Falta de Validación de la Lista de Revocación de Certificados (CRL / OCSP Stapling)
+Descripción: Omisión por parte de la aplicación o del servidor intermedio de verificar si un certificado digital presentado por un cliente o servicio externo ha sido revocado antes de su fecha de caducidad formal.
+Mecanismo de Fallo: Si el certificado privado de un servicio autorizado es robado y revocado por el emisor, la aplicación continuará aceptándolo como legítimo si no consulta activamente las listas de revocación, abriendo la puerta a suplantaciones de identidad con credenciales comprometidas.
+Patrón de Detección: El servidor web acepta conexiones de clientes con certificados de prueba que han sido marcados explícitamente como revocados en la autoridad de certificación interna.
+Mitigación: Configurar y habilitar la validación activa de certificados mediante protocolos en línea (OCSP) o CRLs, optimizando el rendimiento del servidor mediante la habilitación de OCSP Stapling.
+PA-03-04-477: Uso de Servidores Intermedios (Proxies/Load Balancers) con Terminación TLS Incompleta (Back-to-Back Cleartext)
+Descripción: Despliegue donde los balanceadores de carga realizan la terminación TLS y transmiten posteriormente el tráfico de red interno hacia los servidores de aplicación de backend en texto plano (HTTP claro) sin medidas de aislamiento de red interna rígidas.
+Mecanismo de Fallo: Aunque simplifica el consumo de recursos de CPU en el backend, permite que cualquier intrusión lateral, atacante interno o contenedor comprometido dentro del mismo segmento de red interna del centro de datos o de la nube (como redes de Kubernetes sin cifrar) capture el tráfico confidencial de todos los usuarios en texto plano.
+Patrón de Detección: Arquitecturas donde los logs de red interna muestran el flujo de payloads sensibles en texto plano sin cifrado SSL/TLS activo entre servidores internos.
+Mitigación: Implementar TLS de extremo a extremo (End-to-End TLS / mTLS) o, en su defecto, aislar y cifrar estrictamente el tráfico de la red interna mediante redes superpuestas con cifrado IPsec o mTLS nativo de Service Meshes.
+PA-03-04-478: Uso de Claves Diffie-Hellman Estáticas no Efímeras en la Negociación de Canal
+Descripción: Configuración de suites de cifrado basadas en Diffie-Hellman estático (DH) en lugar de Diffie-Hellman efímero (DHE/ECDHE).
+Mecanismo de Fallo: Al igual que el intercambio de claves RSA puro, el DH estático reutiliza los mismos parámetros matemáticos de clave en el servidor durante un tiempo prolongado, eliminando la propiedad de Perfect Forward Secrecy y facilitando el descifrado retrospectivo si se compromete la clave del servidor en el futuro.
+Patrón de Detección: Selección de suites que exponen identificadores de tipo TLS_DH_RSA_... o TLS_DH_DSS_... en las firmas de conexión permitidas.
+Mitigación: Configurar y forzar el uso exclusivo de las variantes efímeras DHE y ECDHE para garantizar que cada sesión web genere claves efímeras únicas destruidas inmediatamente tras su uso.
+PA-03-04-479: Aceptación de Certificados de Entidades de Certificación (CA) Internas o Autofirmadas sin Restricción en Clientes de Producción
+Descripción: Configuración en el cliente de la aplicación que añade CAs de prueba o de desarrollo de manera permanente y permisiva en la lista de confianza del entorno productivo.
+Mecanismo de Fallo: Permite que certificados emitidos de forma interna o con fines de depuración local sean válidos en producción. Si un atacante compromete la clave de la CA de pruebas interna, podrá emitir certificados válidos aceptados automáticamente por el backend de producción.
+Patrón de Detección: Ficheros de almacenes de claves (cacerts / truststore.jks) empaquetados en la aplicación que contienen certificados raíz de entornos no productivos u organizaciones ficticias.
+Mitigación: Asegurar que los entornos productivos utilicen almacenes de confianza estrictos y dedicados que contengan únicamente los certificados de CAs comerciales públicas reconocidas y validadas formalmente.
+PA-03-04-480: Falta de ALPN (Application-Layer Protocol Negotiation) o mala negociación HTTP/2 sobre TLS Inseguro
+Descripción: Omisión de la extensión ALPN durante el apretón de manos TLS o mala negociación que fuerza el uso de HTTP/2 sobre suites de cifrado prohibidas o inseguras.
+Mecanismo de Fallo: La especificación HTTP/2 impone restricciones de seguridad de transporte muy estrictas y prohíbe explícitamente cientos de suites de cifrado TLS 1.2 obsoletas. Una mala implementación o falta de soporte ALPN puede forzar el uso de combinaciones de protocolos inseguras que degradan la confidencialidad de la conexión.
+Patrón de Detección: Clientes y servidores que establecen canales HTTP/2 empleando cifrados basados en CBC o algoritmos de firma no aprobados.
+Mitigación: Configurar el servidor web para que maneje de forma rigurosa la negociación ALPN y asegurar que los perfiles HTTP/2 se utilicen exclusivamente sobre TLS 1.3 o sobre suites TLS 1.2 seguras con cifrados AEAD aprobados.
+¿Continuamos de la misma manera con el desarrollo detallado de los 20 puntos de control para el Subdominio 3.5: Fallos de Privacidad y Exposición de Datos Personales o Sensibles en Texto Plano (Sensitive Data Exposure & Leakage) (PA-03-05-481 a PA-03-05-500)?

@@ -1,0 +1,702 @@
+﻿DOMINIO 7: CONTROL DE ACCESO, AUTENTICACIÓN Y GESTIÓN DE AUTORIZACIÓN
+Subdominio 7.7: Gestión de Sesiones, Ciclo de Vida de Tokens (JWT/OAuth), Fijación y Secuestro de Sesión, y Almacenamiento Inseguro de Credenciales (PA-07-07-1321 a PA-07-07-1340)
+🛑 PA-07-07-1321 — Fijación de Sesión (Session Fixation) por No Regenerar el Identificador tras el Login
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación hereda el identificador de sesión establecido antes del proceso de autenticación (fase de usuario anónimo) una vez que el usuario se ha autenticado con éxito. Esto permite que un atacante pre-establezca un identificador de sesión válido en el navegador de la víctima (por ejemplo, mediante manipulación física, phishing o XSS menor) y secuestre la sesión activa tras el inicio de sesión legítimo.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se mantiene el mismo ID de sesión anónima después de validar las credenciales
+app.post('/api/auth/login', async (req: any, res) => {
+  const { username, password } = req.body;
+  const user = await verifyCredentials(username, password);
+  if (user) {
+    // Se asocian los datos del usuario a la sesión actual sin regenerar el Session ID
+    req.session.userId = user.id; 
+    req.session.isAuthenticated = true;
+    return res.json({ success: true });
+  }
+  return res.status(401).json({ error: 'InvalidCredentials' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Forzar la regeneración del identificador de sesión inmediatamente después del login exitoso
+app.post('/api/auth/login', async (req: any, res) => {
+  const { username, password } = req.body;
+  const user = await verifyCredentials(username, password);
+  if (!user) {
+    return res.status(401).json({ error: 'InvalidCredentials' });
+  }
+  // Almacenar temporalmente los datos antes de destruir la sesión antigua
+  const userId = user.id;
+  // Regenerar el identificador de sesión de manera atómica para evitar fijación de sesión
+  req.session.regenerate((err) => {
+    if (err) {
+      return res.status(500).json({ error: 'SessionRegenerationFailed' });
+    }
+    // Guardar los datos de autenticación en el nuevo contenedor de sesión limpio
+    req.session.userId = userId;
+    req.session.isAuthenticated = true;
+    return res.json({ success: true });
+  });
+});
+🛑 PA-07-07-1322 — Omisión de Verificación de Firma JWT mediante Algoritmo "none"
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La configuración del middleware de autenticación decodifica y acepta tokens JSON Web Token (JWT) que declaran el algoritmo none en su cabecera ("alg": "none"). Un atacante puede alterar los payloads de sus tokens de forma arbitraria (por ejemplo, cambiar su ID de usuario a administrador) y firmarlos con la cadena vacía para eludir por completo el proceso de verificación.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Decodificación manual o uso de librerías que aceptan el algoritmo 'none' implícitamente
+import jwt from 'jsonwebtoken';
+app.get('/api/dashboard', (req, res) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'Unauthorized' });
+  // jwt.decode() solo decodifica el token sin verificar la firma criptográfica
+  const payload: any = jwt.decode(token);
+  if (payload && payload.role === 'ADMIN') {
+    return res.json({ secretData: 'Sensitive Admin Info' });
+  }
+  return res.status(403).json({ error: 'Forbidden' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Validación rigurosa de firmas con algoritmos estrictos definidos en la llamada de verificación
+import jwt from 'jsonwebtoken';
+const JWT_SECRET = process.env.JWT_SECRET as string;
+app.get('/api/dashboard', (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'MissingOrInvalidAuthorizationHeader' });
+  }
+  const token = authHeader.split(' ')[1];
+  try {
+    // Forzar la validación de firma limitando explícitamente los algoritmos permitidos (evita "none")
+    const verifiedPayload = jwt.verify(token, JWT_SECRET, {
+      algorithms: ['HS256'] // Solo aceptar firmas HMAC-SHA256
+    }) as jwt.JwtPayload;
+    if (verifiedPayload.role === 'ADMIN') {
+      return res.json({ secretData: 'Sensitive Admin Info' });
+    }
+    return res.status(403).json({ error: 'InsufficientPrivileges' });
+  } catch (error) {
+    return res.status(401).json({ error: 'InvalidOrTamperedToken' });
+  }
+});
+🛑 PA-07-07-1323 — Expiración Excesiva o Inexistente en Tokens de Acceso (Access Tokens)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La generación de tokens de acceso con tiempos de vida indefinidos o excesivamente largos (por ejemplo, semanas o meses) incrementa sustancialmente la ventana de oportunidad para que un atacante explote un token comprometido, ya que el sistema no posee un mecanismo ágil para revocar la validez temporal del mismo.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Generación de JWT con un tiempo de expiración de 1 año o sin definir
+const token = jwt.sign(
+  { userId: user.id }, 
+  process.env.JWT_SECRET as string, 
+  { expiresIn: '365d' } // Ventana de riesgo excesivamente grande
+);
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Utilizar Access Tokens de corta duración en conjunto con un flujo de Refresh Token robusto
+const generateTokens = (user: any) => {
+  // Access Token válido por solo 15 minutos
+  const accessToken = jwt.sign(
+    { userId: user.id, role: user.role },
+    process.env.JWT_SECRET as string,
+    { expiresIn: '15m', algorithm: 'HS256' }
+  );
+  // Refresh Token con almacenamiento en base de datos para revocation en el backend
+  const refreshToken = jwt.sign(
+    { userId: user.id },
+    process.env.JWT_REFRESH_SECRET as string,
+    { expiresIn: '7d', algorithm: 'HS256' }
+  );
+  return { accessToken, refreshToken };
+};
+🛑 PA-07-07-1324 — Almacenamiento Inseguro de Tokens de Sesión en el Navegador (LocalStorage / SessionStorage)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Almacenar JSON Web Tokens (JWT) u otros identificadores de sesión en el localStorage o sessionStorage del navegador web los expone directamente al robo automatizado a través de scripts inyectados mediante vulnerabilidades de Cross-Site Scripting (XSS), ya que estas APIs de almacenamiento son accesibles por cualquier código JavaScript que se ejecute en el mismo origen.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: El cliente almacena el token en localStorage y lo expone a cualquier script XSS
+// Lado del Cliente (Frontend JavaScript)
+localStorage.setItem('auth_token', response.accessToken);
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Enviar el token mediante cookies de solo lectura por parte de JavaScript (HttpOnly, Secure y SameSite)
+// Lado del Servidor (Backend Express)
+app.post('/api/auth/login', async (req, res) => {
+  const user = await verifyCredentials(req.body.username, req.body.password);
+  if (!user) return res.status(401).json({ error: 'Unauthorized' });
+  const { accessToken } = generateTokens(user);
+  // Almacenar el token en una cookie segura invisible para scripts en el frontend
+  res.cookie('access_token', accessToken, {
+    httpOnly: true,     // Impide el acceso a través de document.cookie (Mitiga XSS)
+    secure: true,       // Obliga al transporte exclusivo sobre HTTPS
+    sameSite: 'strict', // Previene el envío involuntario en ataques CSRF
+    maxAge: 15 * 60 * 1000 // 15 minutos de ciclo de vida
+  });
+  return res.json({ success: true });
+});
+🛑 PA-07-07-1325 — Reuso Ilícito de Refresh Tokens (Replay Attacks) por Falta de Rotación (RTR)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La omisión del principio de Rotación de Refresh Tokens (RTR) permite que un atacante que intercepte un Refresh Token de larga duración solicite nuevos Access Tokens de manera ilimitada. El backend debe invalidar de manera reactiva toda la cadena de sesión si detecta que un Refresh Token ya utilizado vuelve a presentarse.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Permite usar el mismo refresh token repetidamente para generar nuevos access tokens
+app.post('/api/auth/refresh', async (req, res) => {
+  const { refreshToken } = req.body;
+  // No hay validación de si este refresh token específico ya fue canjeado con anterioridad
+  const payload = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET as string) as any;
+  const newAccessToken = jwt.sign({ userId: payload.userId }, process.env.JWT_SECRET as string, { expiresIn: '15m' });
+  return res.json({ accessToken: newAccessToken });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Rotación de Refresh Tokens (RTR) con invalidación inmediata del linaje de sesión
+app.post('/api/auth/refresh', async (req: any, res) => {
+  const { refreshToken } = req.body;
+  try {
+    const payload = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET as string) as any;
+    // Buscar el token en la base de datos
+    const tokenRecord = await prisma.refreshToken.findUnique({
+      where: { token: refreshToken }
+    });
+    if (!tokenRecord) {
+      return res.status(401).json({ error: 'TokenNotFound' });
+    }
+    // Detección de reuso de token: Si el token ya ha sido usado, revocar toda la sesión del usuario
+    if (tokenRecord.used) {
+      await prisma.refreshToken.deleteMany({
+        where: { userId: payload.userId } // Castigar el reuso destruyendo todos los tokens activos
+      });
+      return res.status(401).json({ error: 'ReuseDetectedAllSessionsRevoked' });
+    }
+    // Marcar el token actual como usado
+    await prisma.refreshToken.update({
+      where: { id: tokenRecord.id },
+      data: { used: true }
+    });
+    // Generar nuevo par de tokens
+    const newAccessToken = jwt.sign({ userId: payload.userId }, process.env.JWT_SECRET as string, { expiresIn: '15m' });
+    const newRefreshToken = jwt.sign({ userId: payload.userId }, process.env.JWT_REFRESH_SECRET as string, { expiresIn: '7d' });
+    // Almacenar el nuevo Refresh Token sin usar
+    await prisma.refreshToken.create({
+      data: {
+        token: newRefreshToken,
+        userId: payload.userId,
+        used: false
+      }
+    });
+    return res.json({ accessToken: newAccessToken, refreshToken: newRefreshToken });
+  } catch (err) {
+    return res.status(401).json({ error: 'InvalidToken' });
+  }
+});
+🛑 PA-07-07-1326 — Cierre de Sesión Pasivo Inadecuado (Falta de Revocación de Sesión en el Backend)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Implementar la función de cierre de sesión eliminando únicamente la referencia de autenticación (cookies o variables de sesión) en el cliente frontend, sin comunicar e invalidar activamente el estado de la sesión o del JWT en el backend, permite que un atacante que posea una copia del token continúe utilizándolo hasta que expire de manera natural.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Solo borra la cookie en el cliente, pero no invalida el token en el backend
+app.post('/api/auth/logout', (req, res) => {
+  res.clearCookie('access_token'); // El token sigue siendo válido de forma remota
+  return res.json({ success: true });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Registro del token saliente en un almacén de revocación rápida (Redis)
+import { createClient } from 'redis';
+const redisClient = createClient();
+redisClient.connect();
+app.post('/api/auth/logout', ensureAuthenticated, async (req: any, res) => {
+  const token = req.token; // Extraído de cabeceras de autorización
+  const expiresAt = req.tokenPayload.exp; // Fecha de expiración UNIX del JWT
+  const now = Math.floor(Date.now() / 1000);
+  const timeLeft = expiresAt - now;
+  if (timeLeft > 0) {
+    // Almacenar el JWT inhabilitado en Redis hasta que expire para evitar reuso
+    await redisClient.setEx(`revoked_token:${token}`, timeLeft, 'true');
+  }
+  res.clearCookie('access_token');
+  return res.json({ message: 'SessionTerminatedSuccessfully' });
+});
+🛑 PA-07-07-1327 — Fuga de Identificadores de Sesión Mediante la Cabecera "Referer"
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La inclusión de tokens de sesión o parámetros de autenticación en la URL de una página que enlaza a recursos de terceros provoca que el navegador del usuario envíe estos datos confidenciales dentro de la cabecera HTTP Referer a los servidores externos destino.
+2. Evidencia del Hallazgo
+HTML
+<!-- INSEGURO: El enlace incluye información sensible que se fugará a external-site.com en la cabecera Referer -->
+<a href="https://external-site.com/help">Consulte ayuda externa</a>
+<!-- URL de origen: https://app.enterprise.com/dashboard?session_id=8ef7733ba001e -->
+3. Refactorización Segura Propuesta
+HTML
+<!-- SEGURO: Restricción estricta de Referrer-Policy en la cabecera y uso de atributos de enlace protectores -->
+<!-- Backend: Inyectar cabecera Referrer-Policy: no-referrer o same-origin -->
+<!-- Frontend: Uso estricto de rel="noreferrer" en etiquetas de hipervínculos externos -->
+<a href="https://external-site.com/help" rel="noopener noreferrer">Consulte ayuda externa</a>
+🛑 PA-07-07-1328 — Omisión de las Banderas de Seguridad HttpOnly y Secure en Cookies de Sesión
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Establecer cookies de identificación de sesión sin los atributos de protección HttpOnly y Secure expone las credenciales de sesión al robo directo a través de vectores XSS que utilicen la interfaz document.cookie e incrementa el riesgo de interceptación pasiva en tránsito si se utilizan canales no cifrados.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Configuración por defecto expone las cookies a lecturas de JS y canales HTTP planos
+app.use(session({
+  secret: 'weak-secret',
+  cookie: {
+    httpOnly: false, // JavaScript puede leer la cookie
+    secure: false    // Se transmitirá sobre HTTP inseguro
+  }
+}));
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Establecer banderas robustas de aislamiento y protección del canal de comunicación
+app.use(session({
+  secret: process.env.SESSION_SECRET_KEY as string,
+  name: '__Host-SessionID', // Forzar seguridad mediante prefijo estandarizado
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,       // Mitigación total de lectura via scripts client-side
+    secure: true,         // Bloquea el envío si el canal no está envuelto en TLS/HTTPS
+    sameSite: 'strict',   // Restringe cookies en peticiones de origen cruzado (Anti-CSRF)
+    maxAge: 30 * 60 * 1000 // Expiración inactiva recomendada de 30 minutos
+  }
+}));
+🛑 PA-07-07-1329 — Secretos Simétricos Compartidos Inseguros para Verificación de JWT en Arquitectura Distribuida
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Compartir la misma clave simétrica privada (HMAC) entre múltiples microservicios para la generación y validación de tokens de sesión incrementa la superficie de ataque del sistema entero de forma exponencial; si un solo servicio periférico se ve comprometido, un atacante podrá forjar tokens válidos para cualquier otro servicio del ecosistema.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Múltiples servicios pequeños poseen la clave secreta simétrica compartida para verificar tokens
+const verifyToken = (token: string) => {
+  // Si este secreto se filtra de un microservicio de baja seguridad, se compromete todo el dominio
+  return jwt.verify(token, 'shared-symmetric-key-across-all-microservices');
+};
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Firma asimétrica (RS256/ES256) donde solo el Identity Provider posee la clave privada
+// Los microservicios satélite únicamente poseen o consultan la clave pública (JWKS)
+import jwksClient from 'jwks-rsa';
+const client = jwksClient({
+  jwksUri: 'https://identity.enterprise.com/.well-known/jwks.json'
+});
+const verifyTokenAsymmetric = (token: string) => {
+  return new Promise((resolve, reject) => {
+    jwt.verify(token, (header, callback) => {
+      client.getSigningKey(header.kid, (err, key) => {
+        const signingKey = key?.getPublicKey();
+        callback(null, signingKey);
+      });
+    }, { algorithms: ['RS256'] }, (err, decoded) => {
+      if (err) return reject(err);
+      resolve(decoded);
+    });
+  });
+};
+🛑 PA-07-07-1330 — Session Hijacking por Omisión de Vinculación de Contexto de Cliente (Client Binding)
+Severidad: MEDIO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El motor de validación de sesiones se limita a corroborar la vigencia y firma de un identificador de sesión, omitiendo validar variaciones anómalas en el contexto de origen de la solicitud (como cambios abruptos en la dirección IP pública o la firma del User-Agent), facilitando el secuestro pasivo de tokens extraídos remotamente.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: La sesión se aprueba ciegamente si el ID es correcto, sin importar de dónde proviene
+app.get('/api/billing', ensureAuthenticated, (req, res) => {
+  // No hay comprobación de consistencia respecto a los metadatos de sesión iniciales
+  return res.json({ data: 'Billing data' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Guardar y validar una firma de fingerprint (User-Agent e IP de origen) en cada solicitud de sesión
+app.get('/api/billing', ensureAuthenticated, async (req: any, res) => {
+  const sessionData = req.session;
+  const currentIp = req.ip;
+  const currentUserAgent = req.headers['user-agent'];
+  // Crear un hash de los atributos inmutables del origen de la sesión
+  const currentFingerprint = crypto
+    .createHash('sha256')
+    .update(`${currentIp}-${currentUserAgent}`)
+    .digest('hex');
+  if (!sessionData.fingerprint) {
+    // Vincular permanentemente el origen durante el handshake inicial
+    sessionData.fingerprint = currentFingerprint;
+  } else if (sessionData.fingerprint !== currentFingerprint) {
+    // Alarma por potencial secuestro de sesión: Forzar cierre inmediato y auditoría
+    req.session.destroy(() => {
+      console.warn('Potential session hijacking detected and terminated.');
+    });
+    return res.status(401).json({ error: 'SessionRevokedDueToContextAnomaly' });
+  }
+  return res.json({ data: 'Billing data' });
+});
+🛑 PA-07-07-1331 — Vulnerabilidad de CSRF en Endpoints Críticos por Falta de Tokens de Sincronización
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La aplicación utiliza autenticación basada en cookies pero no cuenta con un sistema de verificación de tokens CSRF (Cross-Site Request Forgery). Un atacante puede orquestar una solicitud maliciosa desde un sitio de terceros para que el navegador de la víctima ejecute acciones administrativas o financieras aprovechando las cookies activas en la sesión.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Endpoint de cambio de email vulnerable a ataques Cross-Site Request Forgery (CSRF)
+app.post('/api/user/change-email', ensureAuthenticated, async (req: any, res) => {
+  // Si la sesión es válida vía cookie, el backend realiza la acción sin validar origen ni token CSRF
+  await prisma.user.update({
+    where: { id: req.user.id },
+    data: { email: req.body.email }
+  });
+  return res.json({ success: true });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Configuración de protección CSRF mediante uso de tokens de doble envío (Double-Submit Cookie)
+import csrf from 'csurf';
+const csrfProtection = csrf({ cookie: { httpOnly: true, secure: true, sameSite: 'strict' } });
+// Aplicar el middleware de protección CSRF de forma universal a todos los métodos mutadores
+app.post('/api/user/change-email', 
+  ensureAuthenticated, 
+  csrfProtection, 
+  async (req: any, res) => {
+    await prisma.user.update({
+      where: { id: req.user.id },
+      data: { email: req.body.email }
+    });
+    return res.json({ success: true });
+});
+// Endpoint para entregar el token CSRF inicial de forma segura al frontend
+app.get('/api/auth/csrf-token', csrfProtection, (req: any, res) => {
+  return res.json({ csrfToken: req.csrfToken() });
+});
+🛑 PA-07-07-1332 — Debilidad Criptográfica en la Generación de Identificadores de Sesión (Baja Entropía)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La utilización de algoritmos de generación de números pseudoaleatorios basados en el tiempo o en APIs no criptográficas (como Math.random()) genera identificadores de sesión con un espectro de entropía sumamente predecible, permitiendo a los atacantes calcular matemáticamente futuros identificadores válidos.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: ID de sesión generado con generadores de baja entropía propensos a colisión y predicción
+const generateSessionId = () => {
+  const randomSegment = Math.random().toString(36).substring(2);
+  const timestampSegment = Date.now().toString(36);
+  return `SESSION-${randomSegment}-${timestampSegment}`; // Fácilmente predecible
+};
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Uso exclusivo de un generador de números aleatorios seguro criptográficamente (CSPRNG)
+import crypto from 'crypto';
+const generateSessionIdSecure = (): string => {
+  // Generar 32 bytes de aleatoriedad criptográfica pura (256 bits de entropía)
+  return crypto.randomBytes(32).toString('hex');
+};
+🛑 PA-07-07-1333 — Revelación (Leak) de Credenciales e Identificadores en Logs del Servidor
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La captura descontrolada de metadatos o peticiones HTTP completas mediante middleware de logging del servidor provoca el almacenamiento de información altamente confidencial (como la cabecera Authorization o cookies de sesión) en archivos de registro planos, exponiendo las credenciales ante cualquier violación del almacenamiento secundario.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Logging indiscriminado de todos los encabezados y cuerpo de las peticiones del cliente
+app.use((req, res, next) => {
+  console.log(`[REQUEST LOG] IP: ${req.ip} - Headers: ${JSON.stringify(req.headers)} - Body: ${JSON.stringify(req.body)}`);
+  next(); // Expone la contraseña de login y el token de sesión en los archivos de texto de logs
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Sanitización y descarte explícito de cabeceras de autorización y contraseñas antes del logging
+import winston from 'winston';
+const logger = winston.createLogger({
+  transports: [new winston.transports.Console()]
+});
+app.use((req, res, next) => {
+  // Clonar las cabeceras para sanitización
+  const cleanHeaders = { ...req.headers };
+  const cleanBody = { ...req.body };
+  // Redactar atributos confidenciales y sensibles de sesión
+  if (cleanHeaders['authorization']) cleanHeaders['authorization'] = '[REDACTED]';
+  if (cleanHeaders['cookie']) cleanHeaders['cookie'] = '[REDACTED]';
+  // Sanitizar contraseñas en formularios de inicio de sesión
+  if (cleanBody['password']) cleanBody['password'] = '[REDACTED]';
+  logger.info({
+    message: 'HttpRequestReceived',
+    method: req.method,
+    url: req.url,
+    headers: cleanHeaders,
+    body: cleanBody
+  });
+  next();
+});
+🛑 PA-07-07-1334 — Ausencia de Confirmación de Credencial Actual para Cambios Sensibles de Cuenta
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Permitir la alteración de parámetros críticos del perfil de un usuario (como la dirección de correo electrónico, número telefónico o contraseña de acceso) confiando únicamente en la vigencia del token de sesión activo facilita la toma total de la cuenta en caso de un descuido de sesión abierta (shoulder surfing o dispositivos compartidos).
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Permite cambiar la contraseña de acceso basándose únicamente en el token de sesión actual
+app.post('/api/auth/change-password', ensureAuthenticated, async (req: any, res) => {
+  const { newPassword } = req.body; // El atacante cambia la contraseña sin conocer la actual
+  const hashedPassword = await hashPassword(newPassword);
+  await prisma.user.update({
+    where: { id: req.user.id },
+    data: { password: hashedPassword }
+  });
+  return res.json({ success: true });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Forzar la verificación obligatoria de la contraseña actual antes de efectuar modificaciones críticas
+app.post('/api/auth/change-password', ensureAuthenticated, async (req: any, res) => {
+  const { currentPassword, newPassword } = req.body;
+  const userId = req.user.id;
+  // 1. Recuperar el registro original del usuario
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user) return res.status(404).json({ error: 'UserNotFound' });
+  // 2. Comprobar la validez del factor de acceso vigente
+  const isMatch = await comparePassword(currentPassword, user.password);
+  if (!isMatch) {
+    return res.status(401).json({ error: 'ReauthenticationRequiredIncorrectCurrentPassword' });
+  }
+  // 3. Procesar el cambio con la nueva contraseña hashes de forma segura
+  const hashedNewPassword = await hashPassword(newPassword);
+  await prisma.user.update({
+    where: { id: userId },
+    data: { password: hashedNewPassword }
+  });
+  return res.json({ success: true, message: 'PasswordSuccessfullyUpdated' });
+});
+🛑 PA-07-07-1335 — Reusabilidad y Falta de Estado Único en Códigos de un Solo Uso (One-Time Tokens / OTP)
+Severidad: CRÍTICO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La falta de consumo instantáneo y marcado de invalidez inmediato de un código OTP en la base de datos de control permite a un atacante duplicar la solicitud original de canje en paralelo u obtener acceso mediante ataques de repetición (Replay) del token intermedio mientras el OTP esté dentro de su vigencia temporal nominal.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Valida si el código es correcto y está vigente, pero no lo destruye/consume en el momento
+app.post('/api/auth/verify-otp', async (req, res) => {
+  const { userId, code } = req.body;
+  const otpRecord = await prisma.otp.findFirst({
+    where: { userId, code, expiredAt: { gte: new Date() } }
+  });
+  if (!otpRecord) return res.status(400).json({ error: 'InvalidOrExpiredOTP' });
+  // El código sigue siendo válido en la BD hasta que pase expiredAt, permitiendo reusabilidad
+  return res.json({ token: generateSessionToken(userId) });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Consumir el código de un solo uso inmediatamente después de validarlo en un paso de base de datos
+app.post('/api/auth/verify-otp', async (req, res) => {
+  const { userId, code } = req.body;
+  // Transacción atómica para verificar, marcar consumo e invalidar de por vida el OTP
+  const updatedOtp = await prisma.$transaction(async (tx) => {
+    const otpRecord = await tx.otp.findFirst({
+      where: { userId, code, used: false, expiredAt: { gte: new Date() } }
+    });
+    if (!otpRecord) return null;
+    // Marcar de forma inmediata el recurso como utilizado para bloquear llamadas concurrentes
+    return await tx.otp.update({
+      where: { id: otpRecord.id },
+      data: { used: true }
+    });
+  });
+  if (!updatedOtp) {
+    return res.status(400).json({ error: 'OTPCodeIsInvalidExpiredOrAlreadyConsumed' });
+  }
+  return res.json({ token: generateSessionToken(userId) });
+});
+🛑 PA-07-07-1336 — Inexistencia de Lista de Denegación de JWT (Denylist) para Revocaciones Inmediatas
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Dado el carácter autocontenido y descentralizado de la validación de tokens JWT, un usuario expulsado de la plataforma o con credenciales suspendidas continuará operando sin restricción alguna hasta que la vida del token (claim exp) expire formalmente, debido a la falta de validación contra un registro rápido de revocación intermedia.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: El middleware aprueba ciegamente el JWT basándose únicamente en la validación criptográfica local
+app.use((req: any, res, next) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET as string) as any;
+    req.user = decoded;
+    next(); // El usuario opera libremente, aunque su cuenta haya sido deshabilitada en la BD
+  } catch {
+    return res.status(401).send();
+  }
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Implementar una verificación en caché rápida (Redis) contra una Denylist activa para exclusión instantánea
+import { createClient } from 'redis';
+const redisClient = createClient();
+redisClient.connect();
+app.use(async (req: any, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) return res.status(401).json({ error: 'Unauthenticated' });
+  const token = authHeader.split(' ')[1];
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET as string) as any;
+    // Consultar instantáneamente si el ID del token (jti) está registrado en la lista de bloqueos activa
+    const isRevoked = await redisClient.get(`jwt_denylist:${decoded.jti}`);
+    if (isRevoked) {
+      return res.status(401).json({ error: 'TokenHasBeenExplicitlyRevokedBySystem' });
+    }
+    req.user = decoded;
+    next();
+  } catch (err) {
+    return res.status(401).json({ error: 'InvalidAuthenticationCredentials' });
+  }
+});
+🛑 PA-07-07-1337 — Configuración Permisiva de SameSite en Cookies permitiendo Explotación CSRF
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La declaración del atributo SameSite: None sin una justificación técnica o de forma descuidada obliga al navegador a enviar la cookie de sesión del usuario en cualquier petición HTTP saliente originada en sitios web de terceros, facilitando directamente la concreción de ataques de suplantación.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Uso de SameSite: 'none' sin la capa de protección correcta, exponiendo la sesión globalmente
+res.cookie('session_id', sessionId, {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' // Permite el transporte automático de la cookie desde cualquier origen externo
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Ajustar SameSite a un nivel restrictivo (Lax o Strict) para confinar las cookies al origen autorizado
+res.cookie('session_id', sessionId, {
+  httpOnly: true,
+  secure: true,
+  // Lax previene el envío automático de cookies en peticiones de origen cruzado de subrutinas (ej: llamadas de API AJAX)
+  sameSite: 'lax', 
+  maxAge: 60 * 60 * 1000 // 1 hora de duración máxima
+});
+🛑 PA-07-07-1338 — Transporte de Identificadores de Sesión en Parámetros de URL (Query Strings)
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+El paso de tokens de autenticación o identificadores de sesión en los parámetros URL facilita de manera crítica la fuga involuntaria de credenciales a través del historial local de navegación del cliente, logs de proxies inversos intermedios, capturas de pantalla, capturas de tráfico pasivo e inyección en cabeceras Referer.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Se recibe el token de autenticación a través de la query string de la petición
+app.get('/api/v1/user-profile', (req, res) => {
+  const token = req.query.token; // El token queda grabado en texto plano en cualquier log de servidor web
+  if (token) {
+    const user = verifyToken(token as string);
+    return res.json(user);
+  }
+  return res.status(401).json({ error: 'MissingToken' });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Transporte exclusivo de tokens dentro de cabeceras HTTP seguras u opciones de cookies protegidas
+app.get('/api/v1/user-profile', (req, res) => {
+  // Extraer el token de sesión de la cabecera estándar de autorización Bearer
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'AuthorizationBearerHeaderRequired' });
+  }
+  const token = authHeader.split(' ')[1];
+  try {
+    const user = verifyToken(token);
+    return res.json(user);
+  } catch (error) {
+    return res.status(401).json({ error: 'InvalidAuthenticationCredentials' });
+  }
+});
+🛑 PA-07-07-1339 — Omisión de Validación de Claims del Emisor (Issuer) y Audiencia (Audience) en JWT
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+Limitar el análisis del token JWT únicamente a la validez temporal y a la firma criptográfica permite que un cliente utilice tokens legítimos emitidos por el mismo proveedor pero destinados a un sistema alternativo (falla de segmentación de audiencias) o un emisor diferente de confianza limitada.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Verifica la firma pero no valida si el token fue creado específicamente para esta API
+import jwt from 'jsonwebtoken';
+app.get('/api/payment/execute', (req, res) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  // Vulnerable: Un token emitido para el portal de "Soporte" del mismo dominio puede usarse en "Pagos"
+  const payload = jwt.verify(token as string, process.env.JWT_SECRET as string) as any;
+  return res.json({ balance: payload.balance });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Configuración de validación estricta de claims "iss" (Issuer) e "aud" (Audience)
+import jwt from 'jsonwebtoken';
+app.get('/api/payment/execute', (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'InvalidAuthScheme' });
+  }
+  const token = authHeader.split(' ')[1];
+  try {
+    // Validar de forma exhaustiva las propiedades de origen y destino del token
+    const verifiedPayload = jwt.verify(token, process.env.JWT_SECRET as string, {
+      audience: 'https://api.payments.enterprise.com', // Forzar destino unívoco
+      issuer: 'https://auth.enterprise.com',           // Validar procedencia oficial
+      algorithms: ['HS256']
+    }) as jwt.JwtPayload;
+    return res.json({ balance: verifiedPayload.balance });
+  } catch (error) {
+    return res.status(401).json({ error: 'TokenTargetAudienceOrIssuerMismatch' });
+  }
+});
+🛑 PA-07-07-1340 — Condición de Carrera (Race Condition) en Flujo de Redención de Authorization Codes en OAuth2
+Severidad: ALTO
+Dominio Relacionado: Dominio 7: Control de Acceso, Autenticación y Gestión de Autorización
+1. Diagnóstico Técnico e Incumplimiento
+La gestión asíncrona no bloqueante de las solicitudes de canje de códigos de autorización OAuth 2.0 (code) permite a un atacante disparar ráfagas concurrentes de peticiones simultáneas, explotando la brecha de retardo entre la validación inicial del código y su actualización en el sistema de almacenamiento persistente para emitir múltiples tokens con un solo código.
+2. Evidencia del Hallazgo
+TypeScript
+// INSEGURO: Valida y canjea de forma no atómica, propenso a condiciones de carrera por peticiones concurrentes
+app.post('/oauth/token', async (req, res) => {
+  const { code, clientId } = req.body;
+  const authCode = await prisma.oauthCode.findUnique({ where: { code } });
+  if (!authCode || authCode.used) {
+    return res.status(400).json({ error: 'InvalidCode' });
+  }
+  // Latencia asincrónica intermedia que el atacante explota enviando 5 peticiones simultáneas
+  const token = generateAccessToken(authCode.userId, clientId);
+  await prisma.oauthCode.update({
+    where: { code },
+    data: { used: true }
+  });
+  return res.json({ accessToken: token });
+});
+3. Refactorización Segura Propuesta
+TypeScript
+// SEGURO: Bloqueo de concurrencia de códigos mediante transacciones atómicas exclusivas y locks distribuidos
+app.post('/oauth/token', async (req, res) => {
+  const { code, clientId } = req.body;
+  try {
+    // Resolver en una transacción atómica con actualización inmediata para evitar colisiones
+    const updatedCode = await prisma.$transaction(async (tx) => {
+      const authCode = await tx.oauthCode.findFirst({
+        where: { code, used: false }
+      });
+      if (!authCode) return null;
+      // Actualizar inmediatamente de forma persistente y bloqueante para evitar lecturas concurrentes
+      return await tx.oauthCode.update({
+        where: { code },
+        data: { used: true }
+      });
+    });
+    if (!updatedCode) {
+      return res.status(400).json({ error: 'AuthCodeInvalidOrAlreadyRedeemed' });
+    }
+    // Emitir el token una única vez de manera garantizada
+    const token = generateAccessToken(updatedCode.userId, clientId);
+    return res.json({ accessToken: token });
+  } catch (error) {
+    return res.status(500).json({ error: 'TransactionConcurrencyProcessingFailure' });
+  }
+});

@@ -1,0 +1,706 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 1: COMPLEJIDAD ALGORÍTMICA Y ANÁLISIS DE FLUJO DE CONTROL
+Subdominio 1.7: Gestión de Excepciones Pesadas y Desborde de Control de Flujo en Runtimes Específicos (Puntos 121 a 140)
+Contexto y Detalle Técnico General del Subdominio
+En sistemas de alta concurrencia y motores de ejecución optimizados (JVM, V8, CLR, BEAM, Go Runtime), el uso de excepciones como mecanismo de control de flujo operativo (antipatrón Exceptions for Flow Control) degrada catastróficamente el rendimiento. Esto ocurre porque la instanciación de una excepción requiere que el runtime detenga temporalmente el hilo, realice un recorrido hacia atrás en los marcos de activación de la pila (Stack Walk) y capture metadatos físicos de ejecución (archivo, línea, método, variables locales) para construir el Stack Trace. Sincronizar esta captura en bucles de alta frecuencia o entornos concurrentes masivos altera las métricas de CPU y memoria en el Heap, transformando un proceso de complejidad lógica aparente $O(1)$ en un cuello de botella con pausas de recolección de basura prolongadas y bloqueos de hilos del kernel. Las auditorías de este subdominio aseguran que las excepciones se reserven estrictamente para condiciones verdaderamente anómalas e impredecibles, forzando el uso de cláusulas de guarda deterministas o estructuras de retorno algebraicas (Either, Result, excepciones pre-instanciadas).
+PA-01-07-121: Instanciación Concurrente de Stack Traces en Loops de Alta Frecuencia (Exception Overhead)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Incremento del ~350% en el consumo de CPU en hilos del motor de ejecución y degradación exponencial de la tasa de transacciones por segundo (TPS) debido a la captura física de metadatos de ejecución en el Heap.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+import java.util.List;
+public class TransactionProcessor {
+    public void processBatchVulnerable(List<String> rawPayloads) {
+        for (String payload : rawPayloads) {
+            try {
+                // MAL: Uso de excepciones para validar lógica de negocio ordinaria dentro de un bucle masivo
+                if (payload == null || payload.trim().isEmpty()) {
+                    throw new IllegalArgumentException("Payload estructurado inválido o nulo"); 
+                }
+                // Lógica operativa...
+            } catch (IllegalArgumentException e) {
+                System.err.println("Error detectado: " + e.getMessage());
+            }
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+import java.util.List;
+public class TransactionProcessor {
+    // BIEN: Excepción estática pre-instanciada sin recopilación de Stack Trace (WritableStackTrace = false)
+    private static final IllegalArgumentException FAST_VALIDATION_EXCEPTION = 
+        new IllegalArgumentException("Payload estructurado inválido o nulo", null, false, false);
+    public void processBatchOptimized(List<String> rawPayloads) {
+        if (rawPayloads == null) return;
+        for (String payload : rawPayloads) {
+            // BIEN: Cláusula de guarda determinista en lugar de delegar el flujo a bloques try-catch
+            if (payload == null || payload.trim().isEmpty()) {
+                handleOperationalAnomaly(FAST_VALIDATION_EXCEPTION);
+                continue; 
+            }
+            // Lógica operativa segura...
+        }
+    }
+    private void handleOperationalAnomaly(IllegalArgumentException ex) {
+        // Registro ligero sin costo de inspección del stack frame
+    }
+}
+PA-01-07-122: Captura Genérica de Throwable u Object en Hilos de Fondo sin Propagación
+Severidad: Crítica
+Mapeo CWE: CWE-391 (Unchecked Error Condition)
+Métricas Operacionales: Enmascaramiento de errores de falta de memoria (OutOfMemoryError) o desbordamientos de pila (StackOverflowError), induciendo al proceso demonio a un estado zombi inconsistente sin capacidad de autorreparación.
+Código Vulnerable (C#)
+C#
+using System;
+using System.Threading.Tasks;
+public class WorkerDaemon {
+    public void StartListeningVulnerable() {
+        Task.Run(() => {
+            while (true) {
+                try {
+                    FetchNextEvent();
+                } catch (Exception) { 
+                    // MAL: Capturar la clase base ocultando fallas críticas del sistema (como OOM)
+                    // e impidiendo que el runtime colapse de forma controlada o reinicie el Pod.
+                }
+            }
+        });
+    }
+    private void FetchNextEvent() { throw new OutOfMemoryException(); }
+}
+Código Optimizado (C#)
+C#
+using System;
+using System.Threading.Tasks;
+public class WorkerDaemon {
+    public void StartListeningOptimized() {
+        Task.Run(() => {
+            while (true) {
+                try {
+                    FetchNextEvent();
+                } catch (OperationCanceledException) {
+                    break; // Salida limpia por cancelación solicitada
+                } catch (Exception ex) when (IsNotSystemFatal(ex)) {
+                    // BIEN: Filtrado estricto de excepciones lógicas operacionales únicamente
+                    LogErrorContext(ex);
+                }
+            }
+        });
+    }
+    private bool IsNotSystemFatal(Exception ex) {
+        // BIEN: Excluir explícitamente errores fatales de infraestructura del runtime
+        return !(ex is OutOfMemoryException || ex is StackOverflowException);
+    }
+    private void FetchNextEvent() {}
+    private void LogErrorContext(Exception ex) {}
+}
+PA-01-07-123: Abuso de Excepciones para Control de Salida Lógica en Runtimes Asíncronos (V8 Event Loop)
+Severidad: Media
+Mapeo CWE: CWE-755 (Improper Handling of Exceptional Conditions)
+Métricas Operacionales: Destrucción de la optimización JIT (Just-In-Time Compiler) de las funciones en V8, forzando la desoptimización (Deoptimization Bailout) del bloque sintáctico y duplicando la latencia en milisegundos.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: Romper la ejecución asíncrona de forma artificial lanzando un error para salir del flujo
+async function findUserSessionVulnerable(tokens: string[]): Promise<string> {
+    try {
+        tokens.forEach(token => {
+            if (isValidToken(token)) {
+                throw new Error(token); // Abuso de excepción para "retornar" anticipadamente
+            }
+        });
+    } catch (e: any) {
+        return e.message; 
+    }
+    return "";
+}
+function isValidToken(t: string) { return true; }
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Control de flujo determinista basado en iteraciones estructuradas nativas o métodos funcionales
+async function findUserSessionOptimized(tokens: string[]): Promise<string> {
+    // BIEN: Uso de métodos que respetan el control de flujo y permiten la optimización JIT
+    const activeToken = tokens.find(token => isValidToken(token));
+    return activeToken || "";
+}
+function isValidToken(t: string) { return true; }
+PA-01-07-124: Re-throw de Excepciones sin Preservar el Stack Trace Original (Loss of Context)
+Severidad: Baja
+Mapeo CWE: CWE-778 (Insufficient Logging)
+Métricas Operacionales: Pérdida absoluta de la línea física de origen del fallo durante el análisis post-mortem en sistemas de telemetría (APM), incrementando el tiempo medio de resolución (MTTR).
+Código Vulnerable (C#)
+C#
+using System;
+public class AuditService {
+    public void ExecuteAuditVulnerable() {
+        try {
+            PersistAuditRecord();
+        } catch (Exception ex) {
+            // MAL: Lanzar la variable 'ex' directamente reinicia el Stack Trace, 
+            // haciendo creer al APM que el error se originó en esta línea y no en PersistAuditRecord
+            throw ex; 
+        }
+    }
+    private void PersistAuditRecord() { throw new InvalidOperationException("DB Connection Timeout"); }
+}
+Código Optimizado (C#)
+C#
+using System;
+public class AuditService {
+    public void ExecuteAuditOptimized() {
+        try {
+            PersistAuditRecord();
+        } catch (Exception) {
+            // BIEN: El uso de 'throw' vacío preserva intacto el Stack Trace original 
+            // desde su punto inicial de propagación en el kernel/infraestructura
+            throw; 
+        }
+    }
+    private void PersistAuditRecord() {}
+}
+PA-01-07-125: Fugas de Recursos Críticos por Bloques finally Vacíos o Ausentes ante Panics del Runtime
+Severidad: Alta
+Mapeo CWE: CWE-775 (Missing Release of File Descriptor or Directory Stream after Effective Lifetime)
+Métricas Operacionales: Agotamiento crítico de descriptores de archivos del sistema operativo por hilos abortados abruptamente, bloqueando peticiones de entrada/salida (I/O).
+Código Vulnerable (Go)
+Go
+package main
+import "os"
+// MAL: Si la función processFileInsecure entra en un estado de pánico (panic), 
+// el archivo permanece abierto en memoria del kernel indefinidamente.
+func processFileVulnerable(path string) {
+file, err := os.Open(path)
+if err != nil {
+return
+}
+// Error: No se registra una rutina diferida para asegurar la liberación ante fallas severas
+processData(file)
+file.Close() 
+}
+func processData(f *os.File) { panic("Corrupt binary sector encountered") }
+Código Optimizado (Go)
+Go
+package main
+import "os"
+func processFileOptimized(path string) {
+file, err := os.Open(path)
+if err != nil {
+return
+}
+// BIEN: defer se ejecuta de forma garantizada, incluso si se propaga un pánico (panic) 
+// por desenrollado de la pila del framework de Go
+defer file.Close() 
+processData(file)
+}
+func processData(f *os.File) {}
+PA-01-07-126: Mutación Mutua de Estado Global dentro de Bloques catch Concurrentes
+Severidad: Alta
+Mapeo CWE: CWE-362 (Concurrent Execution using Shared Resource with Improper Synchronization)
+Métricas Operacionales: Inconsistencia y corrupción de los contadores internos de métricas sanitarias del software bajo ráfagas intensas de fallos controlados.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+public class ErrorCounterVulnerable {
+    private int globalErrorCount = 0;
+    public void trackFailureVulnerable() {
+        try {
+            executeRiskyOperation();
+        } catch (Exception e) {
+            // MAL: Modificación no atómica de una variable de estado compartida 
+            // en un bloque de captura concurrente (Race Condition)
+            globalErrorCount++; 
+        }
+    }
+    private void executeRiskyOperation() throws Exception { throw new Exception(); }
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+import java.util.concurrent.atomic.AtomicInteger;
+public class ErrorCounterOptimized {
+    // BIEN: Uso de primitivas atómicas del paquete concurrency de la JVM
+    private final AtomicInteger globalErrorCount = new AtomicInteger(0);
+    public void trackFailureOptimized() {
+        try {
+            executeRiskyOperation();
+        } catch (Exception e) {
+            // BIEN: Incremento atómico a nivel de instrucciones del procesador (CAS)
+            globalErrorCount.incrementAndGet(); 
+        }
+    }
+    private void executeRiskyOperation() throws Exception {}
+}
+PA-01-07-127: Desborde de Pila por Recursión Inducida mediante Capturas de Excepción Anidadas
+Severidad: Alta
+Mapeo CWE: CWE-674 (Uncontrolled Recursion)
+Métricas Operacionales: Colapso físico inmediato del subproceso por StackOverflowError debido a ciclos infinitos de recuperación ante fallos de conexión persistentes.
+Código Vulnerable (Python)
+Python
+# MAL: Intentar recuperar una conexión fallida llamando a la misma función 
+# recursivamente dentro del bloque catch sin límite de profundidad física.
+def connect_database_vulnerable():
+    try:
+        # Lógica de red propensa a fallas de infraestructura
+        raise ConnectionError("Timeout de conexión primario")
+    except ConnectionError:
+        print("Fallo de red detectado, reintentando de forma recursiva...")
+        connect_database_vulnerable() 
+Código Optimizado (Python)
+Python
+# BIEN: Mitigación del desborde de pila mediante un enfoque iterativo estructurado 
+# complementado con un límite determinista de intentos y retroceso exponencial (Exponential Backoff).
+import time
+def connect_database_optimized(max_retries=3):
+    retries = 0
+    while retries < max_retries:
+        try:
+            # Lógica de red primaria
+            raise ConnectionError("Timeout de conexión primario")
+        except ConnectionError as ce:
+            retries += 1
+            if retries >= max_retries:
+                raise RuntimeError("Límite crítico de reintentos agotado") from ce
+            backoff_time = 2 ** retries
+            time.sleep(backoff_time) # Evita sobrecargar el runtime de inmediato
+PA-01-07-128: Overhead por Deserialización y Parseo Dinámico de Cadenas en Mensajes de Error internos
+Severidad: Media
+Mapeo CWE: CWE-248 (Uncaught Exception)
+Métricas Operacionales: Consumo excesivo de memoria e hilos asignados a la transformación de payloads estructurados en texto plano durante picos de fallos de validación de API.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: El formateo complejo e instanciación de JSON estructurado dentro del constructor 
+// de la excepción penaliza el Heap incluso si el error se captura inmediatamente aguas arriba.
+function validateSchemaVulnerable(data) {
+    if (!data.uid) {
+        throw new Error(JSON.stringify({ error: "MissingUID", timestamp: Date.now(), context: data }));
+    }
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Retornar objetos tipados planos basados en el patrón Result/Either 
+// eliminando la sobrecarga estructural del lanzamiento de excepciones.
+function validateSchemaOptimized(data) {
+    if (!data.uid) {
+        return {
+            success: false,
+            error: { code: "MissingUID", timestamp: Date.now() }
+        };
+    }
+    return { success: true, data };
+}
+PA-01-07-129: Ocultamiento de Violaciones de Segmentación mediante Handlers de Señales Inseguros (POSIX)
+Severidad: Crítica
+Mapeo CWE: CWE-697 (Incorrect Comparison)
+Métricas Operacionales: Corrupción silenciosa de memoria física del sistema y bypass de protecciones de seguridad del Kernel (ASLR) al intentar continuar tras recibir un SIGSEGV.
+Código Vulnerable (C++)
+C++
+#include <iostream>
+#include <csignal>
+// MAL: Capturar un fallo de segmentación e intentar ignorarlo para evitar la caída del binario 
+// deja la memoria del proceso en un estado corrupto e indeterminado.
+void sigsegv_handler_vulnerable(int signum) {
+    std::cerr << "Fallo de segmentación interceptado de forma insegura. Continuando...\n";
+    // El retorno permite que la instrucción corrupta intente ejecutarse nuevamente, induciendo un bucle infinito.
+}
+int main() {
+    std::signal(SIGSEGV, sigsegv_handler_vulnerable);
+    int* ptr = nullptr;
+    *ptr = 42; // Forzar un SIGSEGV de forma explícita
+    return 0;
+}
+Código Optimizado (C++)
+C++
+#include <iostream>
+#include <csignal>
+#include <cstdlib>
+// BIEN: Un manejador de señales graves debe registrar el evento técnico en un canal aislado 
+// y abortar de inmediato para proteger la integridad de los datos de la base de datos perimetral.
+void sigsegv_handler_optimized(int signum) {
+    std::cerr << "CRÍTICO: Violación de segmentación detectada. Abortando proceso de forma segura.\n";
+    // Liberación rápida o volcado si la plataforma lo permite, luego terminación física imediata
+    std::_Exit(EXIT_FAILURE); 
+}
+int main() {
+    std::signal(SIGSEGV, sigsegv_handler_optimized);
+    int* ptr = nullptr;
+    // Evitar desreferenciación nula mediante cláusula preventiva estricta
+    if (ptr != nullptr) {
+        *ptr = 42;
+    }
+    return 0;
+}
+PA-01-07-130: Interrupción Abrupta de Constructores dejando Objetos Parcialmente Inicializados
+Severidad: Alta
+Mapeo CWE: CWE-664 (Improper Control of a Resource Through its Lifetime)
+Métricas Operacionales: Creación de punteros colgantes (Dangling Pointers) o fugas de descriptores nativos en lenguajes con gestión manual de memoria al fallar un paso intermedio del inicializador.
+Código Vulnerable (C++)
+C++
+#include <string>
+class NetworkSessionVulnerable {
+private:
+    int* buffer;
+    bool connectionActive;
+public:
+    NetworkSessionVulnerable() {
+        buffer = new int[1024]; // Alocación de recurso inicial
+        // MAL: Si el método de red lanza una excepción, el destructor de la clase nunca se invoca, 
+        // provocando una fuga de memoria física irrecuperable sobre el array 'buffer'.
+        initializeSocket(); 
+        connectionActive = true;
+    }
+    void initializeSocket() { throw std::runtime_error("Network hardware timeout"); }
+    ~NetworkSessionVulnerable() { delete[] buffer; }
+};
+Código Optimizado (C++)
+C++
+#include <string>
+#include <memory>
+#include <stdexcept>
+class NetworkSessionOptimized {
+private:
+    // BIEN: Gestión automatizada de recursos mediante punteros inteligentes (RAII Pattern)
+    std::unique_ptr<int[]> buffer;
+    bool connectionActive;
+public:
+    NetworkSessionOptimized() : buffer(std::make_unique<int[]>(1024)), connectionActive(false) {
+        // BIEN: Si initializeSocket falla, el puntero único (unique_ptr) libera automáticamente 
+        // la memoria en el Heap al desenrollar la pila del hilo operativo.
+        initializeSocket();
+        connectionActive = true;
+    }
+    void initializeSocket() { throw std::runtime_error("Network hardware timeout"); }
+};
+PA-01-07-131: Silenciado de Excepciones del Pool de Conexiones mediante Capturas Vacías de Tipo SqlException
+Severidad: Crítica
+Mapeo CWE: CWE-392 (Missing Report of Error Condition)
+Métricas Operacionales: Saturación invisible de conexiones caídas en el pool, bloqueando indefinidamente la capacidad transaccional de la arquitectura RAG/Base de Datos.
+Código Vulnerable (C#)
+C#
+using System.Data.SqlClient;
+public class DatabaseGateway {
+    public void ExecuteQueryVulnerable(string query) {
+        try {
+            using (SqlCommand cmd = new SqlCommand(query)) { cmd.ExecuteNonQuery(); }
+        } catch (SqlException) {
+            // MAL: Silenciar el error evita que los circuitos de resiliencia (Circuit Breaker) 
+            // se percaten de la caída del clúster principal de persistencia de datos.
+        }
+    }
+}
+Código Optimizado (C#)
+C#
+using System;
+using System.Data.SqlClient;
+public class DatabaseGateway {
+    public void ExecuteQueryOptimized(string query) {
+        try {
+            using (SqlCommand cmd = new SqlCommand(query)) { cmd.ExecuteNonQuery(); }
+        } catch (SqlException sqlEx) {
+            // BIEN: Propagación explícita mediante encapsulamiento semántico o relanzamiento directo.
+            // Permite al middleware centralizado rastrear la degradación del estado del canal de red.
+            throw new InvalidOperationException("Fallo estructural en el motor de persistencia relacional.", sqlEx);
+        }
+    }
+}
+PA-01-07-132: Desbordamiento del Búfer de Telemetría por Logging Recursivo en Handlers Globales de Error
+Severidad: Alta
+Mapeo CWE: CWE-674 (Uncontrolled Recursion)
+Métricas Operacionales: Bloqueo absoluto y posterior colapso por Out-of-Memory (OOM) en el agente de logs al generarse un fallo interno dentro de la misma rutina de reporte de telemetría.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: Si el cliente de logging (LoggerClient) falla internamente al emitir un log por problemas de red, 
+// volverá a invocar de forma infinita al manejador global provocando un desborde estructural.
+process.on('uncaughtException', (error) => {
+    LoggerClient.sendErrorToCloudSync(error); 
+});
+Código Optimizado (TypeScript)
+TypeScript
+let isHandlingFatalError = false;
+// BIEN: Interruptor de seguridad de estado binario para romper cualquier bucle de error recursivo
+process.on('uncaughtException', (error) => {
+    if (isHandlingFatalError) {
+        // Salida de emergencia cruda por consola de bajo nivel para evitar ciclos infinitos
+        process.stderr.write("Error recursivo crítico detectado en el subsistema de telemetría.\n");
+        process.exit(1);
+    }
+    try {
+        isHandlingFatalError = true;
+        // Registro controlado
+        console.error("Fallo del sistema controlado:", error);
+        process.exit(1);
+    } catch {
+        process.exit(1);
+    }
+});
+PA-01-07-133: Pérdida del Tipo Concreto de Error por Wrappers de Excepciones No Homologados
+Severidad: Media
+Mapeo CWE: CWE-397 (Declaration of Throws for Generic Exception)
+Métricas Operacionales: Complejización de la lógica reactiva en capas superiores del backend, forzando un parseo ineficiente de strings de texto plano para adivinar el tipo de error.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+public class PaymentService {
+    public void processPaymentVulnerable() throws Exception {
+        try {
+            executeGatewayCharge();
+        } catch (java.io.IOException | java.net.http.HttpTimeoutException e) {
+            // MAL: Envolver errores tipados en la clase base genérica destruye la firma semántica 
+            throw new Exception("Error en la pasarela externa"); 
+        }
+    }
+    private void executeGatewayCharge() throws java.io.IOException {}
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+// BIEN: Definición de una jerarquía especializada de excepciones de negocio (Domain Exceptions)
+class GatewayTransactionException extends RuntimeException {
+    public GatewayTransactionException(String message, Throwable cause) { super(message, cause); }
+}
+public class PaymentService {
+    public void processPaymentOptimized() {
+        try {
+            executeGatewayCharge();
+        } catch (java.io.IOException e) {
+            // BIEN: Preservación del tipo semántico abstracto para lógica reactiva especializada aguas arriba
+            throw new GatewayTransactionException("Timeout crítico de conexión en pasarela de cobros", e);
+        }
+    }
+    private void executeGatewayCharge() throws java.io.IOException {}
+}
+PA-01-07-134: Uso Inseguro del Patrón Async/Await sin Estructura Try-Catch en Runtimes Unthreaded
+Severidad: Alta
+Mapeo CWE: CWE-248 (Uncaught Exception)
+Métricas Operacionales: Caídas intermitentes de servidores API Node.js/V8 por fallas no controladas en promesas asíncronas flotantes del motor de base de datos.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: Si la función db.query falla, la falta de captura provoca la terminación 
+// abrupta del proceso Node.js por UnhandledPromiseRejection.
+async function fetchSystemMetricsVulnerable(req, res) {
+    const data = await db.query("SELECT * FROM critical_telemetry"); 
+    res.status(200).json(data);
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Envoltura estricta en estructuras de control de excepciones asíncronas, 
+// delegando limpiamente el fallo hacia el middleware de manejo centralizado de errores.
+async function fetchSystemMetricsOptimized(req, res, next) {
+    try {
+        const data = await db.query("SELECT * FROM critical_telemetry");
+        res.status(200).json(data);
+    } catch (error) {
+        // BIEN: Se propaga el error de forma segura sin colapsar el event loop general
+        next(error); 
+    }
+}
+PA-01-07-135: Degradación de Memoria por Retención Colectiva de Excepciones Pesadas en Colecciones Estáticas
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Fuga gradual y continua de memoria en el Heap debido a la acumulación involuntaria de grafos de hilos asociados a los metadatos de los objetos de excepción retenidos.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+import java.util.ArrayList;
+import java.util.List;
+public class DiagnosticsTracker {
+    // MAL: Almacenar las excepciones crudas en una lista estática persistente en memoria 
+    // retiene la totalidad de los metadatos del Stack Trace, impidiendo la recolección de basura del Heap.
+    private static final List<Exception> failureLogCache = new ArrayList<>();
+    public void archiveErrorVulnerable(Exception ex) {
+        failureLogCache.add(ex); 
+    }
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+import java.util.ArrayList;
+import java.util.List;
+public class DiagnosticsTracker {
+    // BIEN: Almacenar únicamente representaciones inmutables reducidas (Data Transfer Objects) 
+    // liberando inmediatamente las referencias nativas pesadas de la JVM.
+    private static final List<String> failureSummaryCache = new ArrayList<>();
+    public void archiveErrorOptimized(Exception ex) {
+        if (ex == null) return;
+        String operationalSnapshot = String.format("Type: %s | Msg: %s", ex.getClass().getName(), ex.getMessage());
+        failureSummaryCache.add(operationalSnapshot);
+    }
+}
+PA-01-07-136: Violación de Seguridad y Fuga de Información por Serialización Excluyente de Mensajes Internos
+Severidad: Alta
+Mapeo CWE: CWE-209 (Generation of Error Message Containing Sensitive Information)
+Métricas Operacionales: Exposición de cadenas de conexión, credenciales en texto plano o topologías de red internas en las respuestas HTTP devueltas al cliente final durante fallos operativos de la base de datos.
+Código Vulnerable (Python)
+Python
+from flask import Flask, jsonify
+app = Flask(__name__)
+@app.route('/query')
+def perform_lookup_vulnerable():
+    try:
+        raise ConnectionError("Access denied for user 'admin'@'10.0.4.12' using password: YES")
+    except Exception as e:
+        # MAL: Enviar el mensaje nativo de la excepción directamente al cliente externo 
+        # expone vectores de ataque internos a atacantes maliciosos.
+        return jsonify({"status": "error", "reason": str(e)}), 500
+Código Optimizado (Python)
+Python
+from flask import Flask, jsonify
+import logging
+app = Flask(__name__)
+logger = logging.getLogger("SecurityLogger")
+@app.route('/query')
+def perform_lookup_optimized():
+    try:
+        raise ConnectionError("Access denied for user 'admin'@'10.0.4.12' using password: YES")
+    except ConnectionError as ce:
+        # BIEN: Registrar el error técnico real únicamente de forma interna en canales seguros cifrados
+        logger.error("Database connection vector anomaly encountered: %s", str(ce), exc_info=True)
+        // BIEN: Responder al cliente externo con un identificador abstracto y un mensaje sanitizado
+        return jsonify({
+            "status": "fail", 
+            "message": "Un error interno temporal ha ocurrido en el procesador. Contacte soporte técnico."
+        }), 500
+PA-01-07-137: Interrupción de la Consistencia Transaccional por Omisión de Rollback ante Excepciones de Runtime
+Severidad: Crítica
+Mapeo CWE: CWE-284 (Improper Access Control)
+Métricas Operacionales: Persistencia parcial de registros en base de datos de forma fragmentaria, generando discrepancias de integridad financiera u operativa irreversibles.
+Código Vulnerable (TypeScript/Prisma)
+TypeScript
+import { PrismaClient } from '@prisma/client';
+const prisma = new PrismaClient();
+// MAL: Utilizar llamadas imperativas separadas sin asegurar un control unitario. 
+// Si la creación de la factura (invoice) falla, el cobro del balance del usuario ya se ejecutó y no se revierte.
+async function settlementPipelineVulnerable(userId: number, total: number) {
+    await prisma.user.update({ where: { id: userId }, data: { balance: { decrement: total } } });
+    await prisma.invoice.create({ data: { userId, amount: total, status: "PAID" } }); 
+}
+Código Optimizado (TypeScript/Prisma)
+TypeScript
+import { PrismaClient } from '@prisma/client';
+const prisma = new PrismaClient();
+async function settlementPipelineOptimized(userId: number, total: number) {
+    // BIEN: Envolver las operaciones secuenciales correlacionadas en una transacción atómica nativa ($transaction)
+    // El motor revierte físicamente cualquier mutación intermedia si se lanza un error durante la ejecución.
+    await prisma.$transaction(async (tx) => {
+        await tx.user.update({ where: { id: userId }, data: { balance: { decrement: total } } });
+        await tx.invoice.create({ data: { userId, amount: total, status: "PAID" } });
+    });
+}
+PA-01-07-138: Abortos Indebidos de Mutex por Pánicos de Sincronización sin Captura (Poisoned Locks)
+Severidad: Alta
+Mapeo CWE: CWE-667 (Improper Locking)
+Métricas Operacionales: Bloqueo permanente de hilos subordinados (Deadlock por candados envenenados) al morir un hilo primario mientras poseía un recurso exclusivo de exclusión mutua.
+Código Vulnerable (Rust)
+Rust
+use std::sync::Mutex;
+// MAL: Si el código entra en un estado de pánico (panic!) entre la adquisición del Mutex 
+// y el final de la función, el Mutex queda envenenado (poisoned), bloqueando futuros accesos de otros hilos.
+fn process_shared_state_vulnerable(lock: &Mutex<i32>) {
+    let mut data = lock.lock().unwrap();
+    if *data < 0 {
+        panic!("Valor negativo ilegal detectado en memoria compartida"); 
+    }
+    *data += 1;
+}
+Código Optimizado (Rust)
+Rust
+use std::sync::Mutex;
+use std::panic;
+fn process_shared_state_optimized(lock: &Mutex<i32>) {
+    // BIEN: Interceptar de forma controlada el pánico estructural del hilo 
+    // mediante catch_unwind para asegurar la salud operativa del estado general
+    let result = panic::catch_unwind(|| {
+        let mut data = lock.lock().unwrap();
+        if *data < 0 {
+            return Err("Valor negativo ilegal detectado en memoria compartida");
+        }
+        *data += 1;
+        Ok(())
+    });
+    if result.is_err() {
+        // Lógica reactiva opcional para sanear el Mutex o reiniciar el hilo de fondo
+    }
+}
+PA-01-07-139: Incompatibilidad Operativa por Excepciones Cruzadas entre Capas lógicas Diferentes
+Severidad: Media
+Mapeo CWE: CWE-756 (Missing Custom Error Page)
+Métricas Operacionales: Violación de las capas de abstracción arquitectónica, exponiendo detalles de bajo nivel de la base de datos (ej. JDBC Driver Exceptions) en los controladores de la API web o la interfaz de usuario.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+import java.sql.SQLException;
+public class UserActionController {
+    // MAL: El controlador de la API web expone tipos crudos SQLException específicos de la persistencia física, 
+    // rompiendo el desacoplamiento de la arquitectura de la aplicación.
+    public void handleHttpRequest() throws SQLException {
+        new UserRepository().fetchRecord();
+    }
+}
+class UserRepository { void fetchRecord() throws SQLException { throw new SQLException(); } }
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+import java.sql.SQLException;
+// BIEN: Definición de una excepción de abstracción limpia para la capa de arquitectura superior
+class DataAccessException extends RuntimeException {
+    public DataAccessException(String message, Throwable cause) { super(message, cause); }
+}
+public class UserActionController {
+    public void handleHttpRequest() {
+        try {
+            new UserRepository().fetchRecord();
+        } catch (DataAccessException e) {
+            // Lógica limpia y sanitizada para el protocolo de transporte HTTP
+        }
+    }
+}
+class UserRepository { 
+    void fetchRecord() { 
+        try {
+            throw new SQLException(); 
+        } catch (SQLException e) {
+            // BIEN: Conversión del tipo de error físico a una excepción arquitectónica abstracta
+            throw new DataAccessException("Error de lectura en el almacén de datos", e);
+        }
+    } 
+}
+PA-01-07-140: Agotamiento de la Pila de Ejecución por Lanzamiento de Excepciones dentro de Bloques finally
+Severidad: Alta
+Mapeo CWE: CWE-584 (Return Inside Finally Block)
+Métricas Operacionales: Supresión y enmascaramiento absoluto del fallo original real que causó la excepción inicial, imposibilitando la depuración precisa en entornos productivos.
+Código Vulnerable (Java)
+Java
+package com.governance.audit;
+public class ResourceGateway {
+    public void processSessionVulnerable() {
+        try {
+            throw new NullPointerException("Fallo primario real del negocio");
+        } finally {
+            // MAL: Lanzar una excepción dentro de finally enmascara y descarta por completo 
+            // la NullPointerException original, alterando el flujo esperado del runtime.
+            throw new IllegalArgumentException("Error secundario dentro de finally que oculta el origen");
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+package com.governance.audit;
+public class ResourceGateway {
+    public void processSessionOptimized() {
+        try {
+            throw new NullPointerException("Fallo primario real del negocio");
+        } finally {
+            try {
+                // BIEN: Si es estrictamente necesario ejecutar operaciones propensas a fallas en finally, 
+                // se deben contener en bloques internos para evitar la supresión de la excepción original.
+                executeCleanup();
+            } catch (Exception e) {
+                System.err.println("Fallo menor de limpieza contenido de forma segura: " + e.getMessage());
+            }
+        }
+    }
+    private void executeCleanup() throws Exception {}
+}
+Quedo a la espera de sus indicaciones para continuar de manera idéntica y con la misma correlatividad estricta con el desarrollo del Subdominio 1.8 (Puntos 141 al 160).

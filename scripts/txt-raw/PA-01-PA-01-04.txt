@@ -1,0 +1,532 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 1: COMPLEJIDAD ALGORÍTMICA Y ANÁLISIS DE FLUJO DE CONTROL
+Subdominio 1.4: Concurrencia Insegura, Bloqueos Mutuos (Deadlocks) y Condiciones de Carrera en la Sincronización
+Este módulo expone los puntos de control críticos para auditar la ejecución paralela y concurrente, garantizando la integridad de los estados compartidos y la vitalidad de los hilos de ejecución.
+PA-01-04-061: Mutación de Estado Compartido sin Primitivas de Sincronización
+Severidad: Crítica
+Mapeo CWE: CWE-362 (Concurrent Execution using Shared Resource with Improper Synchronization)
+Métricas Operacionales: Corrupción silenciosa de datos en memoria y discrepancias matemáticas bajo cargas concurrentes elevadas.
+Código Vulnerable (Go)
+Go
+package main
+type SafeCounterVulnerable struct {
+    value int
+}
+func (c *SafeCounterVulnerable) Increment() {
+    // Falla crítica: Operación de lectura-modificación-escritura no atómica sobre memoria compartida
+    c.value++ 
+}
+Código Optimizado (Go)
+Go
+package main
+import "sync"
+type SafeCounterOptimized struct {
+    mu    sync.Mutex
+    value int
+}
+func (c *SafeCounterOptimized) Increment() {
+    c.mu.Lock()
+    defer c.mu.Unlock() // Garantiza la liberación del bloqueo incluso ante pánicos involuntarios
+    c.value++
+}
+PA-01-04-062: Bloqueo Mutuo (Deadlock) por Adquisición Inconsistente de Locks
+Severidad: Crítica
+Mapeo CWE: CWE-833 (Deadlock)
+Métricas Operacionales: Congelamiento permanente de hilos de procesamiento, requiriendo reinicios forzados del contenedor.
+Código Vulnerable (Java)
+Java
+public class AccountTransferVulnerable {
+    public void transfer(Object lockA, Object lockB) {
+        synchronized (lockA) {
+            synchronized (lockB) { // Si otro hilo invoca al revés (lockB, lockA), ocurre un deadlock
+                // Procesar transferencia
+            }
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+public class AccountTransferOptimized {
+    public void transfer(Object lockA, Object lockB) {
+        // Establecer un orden jerárquico determinista basado en el hash system de identidad
+        Object firstLock = System.identityHashCode(lockA) < System.identityHashCode(lockB) ? lockA : lockB;
+        Object secondLock = firstLock == lockA ? lockB : lockA;
+        synchronized (firstLock) {
+            synchronized (secondLock) {
+                // Procesar transferencia de forma segura independientemente del orden de los parámetros
+            }
+        }
+    }
+}
+PA-01-04-063: Agotamiento de Hilos por Instanciación Ilimitada (Thread Exhaustion)
+Severidad: Alta
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: Caída de la JVM por error java.lang.OutOfMemoryError: unable to create new native thread.
+Código Vulnerable (Java)
+Java
+public void processRequestsVulnerable(List<Runnable> tasks) {
+    for (Runnable task : tasks) {
+        // Instanciar un hilo del sistema operativo por cada tarea sin límite superior
+        new Thread(task).start(); 
+    }
+}
+Código Optimizado (Java)
+Java
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+public void processRequestsOptimized(List<Runnable> tasks) {
+    // Uso de un pool acotado proporcional a los recursos reales de hardware de la máquina
+    int coreCount = Runtime.getRuntime().availableProcessors();
+    ExecutorService executor = Executors.newFixedThreadPool(coreCount * 2);
+    for (Runnable task : tasks) {
+        executor.submit(task);
+    }
+    executor.shutdown();
+}
+PA-01-04-064: Fugas de Recursos por Goroutines Huérfanas (Goroutine Leak)
+Severidad: Alta
+Mapeo CWE: CWE-401 (Missing Release of Memory after Effective Lifetime)
+Métricas Operacionales: Incremento lineal escalonado del consumo de memoria RAM hasta el colapso del sistema.
+Código Vulnerable (Go)
+Go
+package main
+func QueryDataVulnerable() string {
+    ch := make(chan string) // Canal sin buffer (blocking channel)
+    go func() {
+        // Si la función principal termina por timeout, este envío se bloquea para siempre
+        ch <- "result_data" 
+    }()
+    return "timeout_or_early_exit"
+}
+Código Optimizado (Go)
+Go
+package main
+func QueryDataOptimized() string {
+    // Canal con buffer de capacidad 1. La goroutine escribe y finaliza sin bloquearse
+    ch := make(chan string, 1) 
+    go func() {
+        ch <- "result_data"
+    }()
+    return "timeout_or_early_exit"
+}
+PA-01-04-065: Uso de Colecciones No Protegidas en Contextos Multihilo
+Severidad: Alta
+Mapeo CWE: CWE-362
+Métricas Operacionales: Excepciones del tipo ConcurrentModificationException en ejecución o punteros corruptos intermitentes.
+Código Vulnerable (Java)
+Java
+import java.util.HashMap;
+import java.util.Map;
+public class DataRegistryVulnerable {
+    // HashMap estándar no es seguro para accesos y modificaciones concurrentes
+    private final Map<String, String> cache = new HashMap<>();
+    public void put(String key, String val) { cache.put(key, val); }
+    public String get(String key) { return cache.get(key); }
+}
+Código Optimizado (Java)
+Java
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.Map;
+public class DataRegistryOptimized {
+    // Implementación optimizada con bloqueos segmentados de grano fino de alto throughput
+    private final Map<String, String> cache = new ConcurrentHashMap<>();
+    public void put(String key, String val) { cache.put(key, val); }
+    public String get(String key) { return cache.get(key); }
+}
+PA-01-04-066: Inicialización de Doble Comprobación (Double-Checked Locking) sin volatile
+Severidad: Media-Alta
+Mapeo CWE: CWE-609 (Double-Checked Locking)
+Métricas Operacionales: Retorno de instancias parcialmente inicializadas a hilos secundarios debido al reordenamiento de instrucciones en la CPU.
+Código Vulnerable (Java)
+Java
+public class SingletonVulnerable {
+    private static SingletonVulnerable instance; // Falta modificador volatile
+    public static SingletonVulnerable getInstance() {
+        if (instance == null) {
+            synchronized (SingletonVulnerable.class) {
+                if (instance == null) {
+                    instance = new SingletonVulnerable(); 
+                }
+            }
+        }
+        return instance;
+    }
+}
+Código Optimizado (Java)
+Java
+public class SingletonOptimized {
+    // volatile impide el reordenamiento de escrituras en memoria en la arquitectura de CPU
+    private static volatile SingletonOptimized instance;
+    public static SingletonOptimized getInstance() {
+        SingletonOptimized result = instance;
+        if (result == null) {
+            synchronized (SingletonOptimized.class) {
+                result = instance;
+                if (result == null) {
+                    instance = result = new SingletonOptimized();
+                }
+            }
+        }
+        return result;
+    }
+}
+PA-01-04-067: Condiciones de Carrera en Sistema de Archivos (TOCTOU)
+Severidad: Alta
+Mapeo CWE: CWE-367 (Time-of-Check Time-of-Use Race Condition)
+Métricas Operacionales: Evasión de controles de seguridad de archivos mediante enlaces simbólicos inyectados entre la validación y la escritura.
+Código Vulnerable (Python)
+Python
+import os
+def write_to_file_vulnerable(filepath, data):
+    # Time-of-Check: Se valida la preexistencia del archivo
+    if not os.path.exists(filepath):
+        # Time-of-Use: Un atacante puede crear un enlace aquí antes de la apertura
+        with open(filepath, "w") as f:
+            f.write(data)
+Código Optimizado (Python)
+Python
+import os
+def write_to_file_optimized(filepath, data):
+    # Uso de flags atómicos del kernel a nivel de sistema operativo (O_CREAT | O_EXCL)
+    try:
+        fd = os.open(filepath, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        with os.fdopen(fd, 'w') as f:
+            f.write(data)
+    except FileExistsError:
+        pass # Manejo seguro: el archivo ya existía y la operación abortó atómicamente
+PA-01-04-068: Invocación Insegura de Notificaciones de Condición (Signal Starvation)
+Severidad: Media
+Mapeo CWE: CWE-546 (Suspicious Comment) / CWE-833
+Métricas Operacionales: Hilos en espera indeterminada debido a la pérdida de señales de reactivación lógicas.
+Código Vulnerable (Java)
+Java
+public synchronized void releaseResourceVulnerable() {
+    // Despierta a un solo hilo arbitrario; los demás hilos críticos podrían quedar colgados
+    notify(); 
+}
+Código Optimizado (Java)
+Java
+public synchronized void releaseResourceOptimized() {
+    // Difunde la señal a todo el pool de hilos en espera para garantizar la re-evaluación del estado
+    notifyAll(); 
+}
+PA-01-04-069: Condiciones de Carrera en Promesas Asíncronas No Esperadas
+Severidad: Alta
+Mapeo CWE: CWE-362
+Métricas Operacionales: Inconsistencias en persistencia de datos relacionales al alterar el orden de ejecución esperado de las operaciones de red.
+Código Vulnerable (TypeScript)
+TypeScript
+async function saveUserDataVulnerable(repo: any, user: any) {
+    // Falla crítica: Se disparan las promesas en paralelo sin esperar su resolución secuencial
+    repo.saveProfile(user.profile); 
+    repo.saveMetadata(user.meta);
+    return "Processing completed";
+}
+Código Optimizado (TypeScript)
+TypeScript
+async function saveUserDataOptimized(repo: any, user: any) {
+    // Asegurar la consistencia lineal estricta o procesamiento transaccional mediante await
+    await repo.saveProfile(user.profile);
+    await repo.saveMetadata(user.meta);
+    return "Processing completed";
+}
+PA-01-04-070: Omisión de Cancelación de Contextos en Bucles Concurrentes Infinitos
+Severidad: Alta
+Mapeo CWE: CWE-400
+Métricas Operacionales: Fugas latentes de procesos secundarios en background que continúan consumiendo I/O después de abortar la petición HTTP raíz.
+Código Vulnerable (Go)
+Go
+package main
+import "context"
+func WorkerLoopVulnerable(ctx context.Context, tasks chan int) {
+    for task := range tasks {
+        // Procesa la tarea ignorando si el contexto del cliente ya fue cancelado por la red
+        println(task)
+    }
+}
+Código Optimizado (Go)
+Go
+package main
+import "context"
+func WorkerLoopOptimized(ctx context.Context, tasks chan int) {
+    for {
+        select {
+        case <-ctx.Done():
+            return // Abortar inmediatamente el bucle de trabajo si el contexto expira o se cancela
+        case task, ok := <-tasks:
+            if !ok { return }
+            println(task)
+        }
+    }
+}
+PA-01-04-071: Inversión de Prioridades en Sincronizadores Personalizados (Priority Inversion)
+Severidad: Media
+Mapeo CWE: CWE-1073 (Non-Standard / Inefficient Control Flow)
+Métricas Operacionales: Tareas críticas de alta prioridad bloqueadas indefinidamente por procesos de baja prioridad.
+Código Vulnerable (C++)
+C++
+// Uso de Mutex planos estándar en sistemas de tiempo real sin protocolos de herencia de prioridad
+std::mutex criticalResourceMutex; 
+void LowPriorityTask() {
+    criticalResourceMutex.lock();
+    // Tarea larga interrumplible por prioridades medias
+    criticalResourceMutex.unlock();
+}
+Código Optimizado (C++)
+C++
+// En entornos POSIX / Tiempo Real, se debe forzar el protocolo PTHREAD_PRIO_INHERIT
+pthread_mutexattr_t attr;
+pthread_mutexattr_init(&attr);
+pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT); // Eleva temporalmente la prioridad del poseedor del lock
+pthread_mutex_t criticalResourceMutexOptimized;
+pthread_mutex_init(&criticalResourceMutexOptimized, &attr);
+PA-01-04-072: Fraccionamiento de Operaciones Compuestas sobre Variables Atómicas
+Severidad: Alta
+Mapeo CWE: CWE-362
+Métricas Operacionales: Ruptura de la atomicidad lógica global a pesar de usar tipos atómicos individuales encapsulados.
+Código Vulnerable (Java)
+Java
+import java.util.concurrent.atomic.AtomicInteger;
+public class MetricsTrackerVulnerable {
+    private final AtomicInteger threshold = new AtomicInteger(100);
+    public void updateVulnerable() {
+        // La condición check-then-act externa no es atómica entre el get y el set
+        if (threshold.get() == 100) { 
+            threshold.set(105); 
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+import java.util.concurrent.atomic.AtomicInteger;
+public class MetricsTrackerOptimized {
+    private final AtomicInteger threshold = new AtomicInteger(100);
+    public void updateOptimized() {
+        // Uso de operaciones nativas hardware de tipo Compare-And-Swap (CAS) integrales
+        threshold.compareAndSet(100, 105);
+    }
+}
+PA-01-04-073: Bloqueos de Transacciones SQL por Actualizaciones Secuenciales Invertidas
+Severidad: Crítica
+Mapeo CWE: CWE-833
+Métricas Operacionales: Errores Deadlock found when trying to get lock; try restarting transaction en motores relacionales.
+Código Vulnerable (Python / SQL)
+Python
+def update_balances_vulnerable(cursor, user_a, user_b):
+    # El orden depende del flujo de entrada dinámico, permitiendo interbloqueos cruzados
+    cursor.execute("UPDATE users SET balance = balance - 10 WHERE id = %s", (user_a,))
+    cursor.execute("UPDATE users SET balance = balance + 10 WHERE id = %s", (user_b,))
+Código Optimizado (Python / SQL)
+Python
+def update_balances_optimized(cursor, user_a, user_b):
+    # Ordenamiento determinista estricto de identificadores antes de adquirir bloqueos de fila
+    first_id, second_id = (user_a, user_b) if user_a < user_b else (user_b, user_a)
+    # Las transacciones concurrentes ahora se alinean en la misma cola secuencial
+    if first_id == user_a:
+        cursor.execute("UPDATE users SET balance = balance - 10 WHERE id = %s", (user_a,))
+        cursor.execute("UPDATE users SET balance = balance + 10 WHERE id = %s", (user_b,))
+    else:
+        cursor.execute("UPDATE users SET balance = balance + 10 WHERE id = %s", (user_b,))
+        cursor.execute("UPDATE users SET balance = balance - 10 WHERE id = %s", (user_a,))
+PA-01-04-074: Bloqueo Activo (Livelock) por Algoritmos de Reintento Sin Dispersión
+Severidad: Alta
+Mapeo CWE: CWE-835 (Loop with Unreachable Exit Condition)
+Métricas Operacionales: Consumo continuo del $100\%$ de CPU sin avanzar en el procesamiento de transacciones debido a colisiones perpetuas.
+Código Vulnerable (Go)
+Go
+package main
+import "time"
+func ProcessWithLivelockVulnerable(lockA, lockB *CustomLock) {
+    for {
+        if lockA.TryLock() {
+            if lockB.TryLock() {
+                return // Éxito
+            }
+            lockA.Unlock()
+        }
+        time.Sleep(10 * time.Millisecond) // Reintento síncrono simétrico idéntico en hilos paralelos
+    }
+}
+Código Optimizado (Go)
+Go
+package main
+import (
+"math/rand"
+"time"
+)
+func ProcessWithLivelockOptimized(lockA, lockB *CustomLock) {
+    for {
+        if lockA.TryLock() {
+            if lockB.TryLock() {
+                return
+            }
+            lockA.Unlock()
+        }
+        // Algoritmo de truncamiento exponencial con jitter aleatorio (Dispersión de colisiones)
+        jitter := time.Duration(rand.Intn(15)) * time.Millisecond
+        time.Sleep(10*time.Millisecond + jitter)
+    }
+}
+PA-01-04-075: Publicación Insegura de Referencias Internas (Escape de "this")
+Severidad: Media
+Mapeo CWE: CWE-362
+Métricas Operacionales: Hilos concurrentes acceden a objetos cuyo constructor no ha finalizado, provocando lecturas de datos corruptos o nulos.
+Código Vulnerable (Java)
+Java
+public class EventListenerVulnerable {
+    public EventListenerVulnerable(EventSource source) {
+        // Falla crítica: Publicar la referencia 'this' antes de terminar la inicialización del objeto
+        source.registerListener(this); 
+        this.initializedState = "READY";
+    }
+    private String initializedState;
+}
+Código Optimizado (Java)
+Java
+public class EventListenerOptimized {
+    private String initializedState;
+    private EventListenerOptimized() {
+        this.initializedState = "READY";
+    }
+    // Factory Method seguro: Registra el listener únicamente después de garantizar la construcción total
+    public static EventListenerOptimized createAndRegister(EventSource source) {
+        EventListenerOptimized listener = new EventListenerOptimized();
+        source.registerListener(listener);
+        return listener;
+    }
+}
+PA-01-04-076: Suposición Errónea de Atomicidad por el GIL de Python
+Severidad: Alta
+Mapeo CWE: CWE-362
+Métricas Operacionales: Pérdida y sobreescritura accidental de registros bajo procesamiento masivo de datos mediante hilos locales.
+Código Vulnerable (Python)
+Python
+import threading
+shared_counter = 0
+def worker_vulnerable():
+    global shared_counter
+    # Aunque el GIL evita la ejecución paralela nativa, el bytecode de esta operación es interrumpible
+    shared_counter += 1 
+Código Optimizado (Python)
+Python
+import threading
+shared_counter = 0
+counter_lock = threading.Lock()
+def worker_optimized():
+    global shared_counter
+    # El bloqueo explícito garantiza la atomicidad del conjunto de instrucciones compiladas
+    with counter_lock:
+        shared_counter += 1
+PA-01-04-077: Inicialización Perezosa Insegura en Arquitecturas Monohilo Simuladas
+Severidad: Media-Alta
+Mapeo CWE: CWE-609
+Métricas Operacionales: Multiplicación innecesaria de conexiones a bases de datos o clientes API de terceros.
+Código Vulnerable (TypeScript)
+TypeScript
+class DatabaseClientVulnerable {
+    private static instance: DatabaseClientVulnerable;
+    public static getInstance(): DatabaseClientVulnerable {
+        if (!DatabaseClientVulnerable.instance) {
+            // En operaciones asíncronas concurrentes, múltiples flujos pueden entrar aquí en paralelo
+            DatabaseClientVulnerable.instance = new DatabaseClientVulnerable();
+        }
+        return DatabaseClientVulnerable.instance;
+    }
+}
+Código Optimizado (TypeScript)
+TypeScript
+class DatabaseClientOptimized {
+    // Inicialización inmediata controlada durante la carga del módulo (Eager Initialization)
+    private static instance: DatabaseClientOptimized = new DatabaseClientOptimized();
+    public static getInstance(): DatabaseClientOptimized {
+        return DatabaseClientOptimized.instance;
+    }
+}
+PA-01-04-078: Fugas de Memoria por Limpieza Deficiente de Variables de Almacenamiento Local de Hilos (ThreadLocal)
+Severidad: Alta
+Mapeo CWE: CWE-401
+Métricas Operacionales: Acumulación persistente de objetos retenidos en servidores de aplicaciones (Tomcat, WildFly) debido al ciclo de vida prolongado del pool de hilos.
+Código Vulnerable (Java)
+Java
+public class UserContextHolderVulnerable {
+    private static final ThreadLocal<UserContext> context = new ThreadLocal<>();
+    public static void set(UserContext user) { context.set(user); }
+    // Falla crítica: No se implementa ni invoca un método de remoción al terminar la transacción HTTP
+}
+Código Optimizado (Java)
+Java
+public class UserContextHolderOptimized {
+    private static final ThreadLocal<UserContext> context = new ThreadLocal<>();
+    public static void set(UserContext user) { context.set(user); }
+    public static UserContext get() { return context.get(); }
+    // Invocación obligatoria mediante bloques try-finally en la capa de filtrado o interceptores
+    public static void clear() {
+        context.remove(); // Libera la referencia previniendo la fuga en el hilo reciclado del pool
+    }
+}
+PA-01-04-079: Inundación de Caché por Fallo Concurrente Síncrono (Cache Stampede)
+Severidad: Alta
+Mapeo CWE: CWE-400 / CWE-362
+Métricas Operacionales: Degradación instantánea de la base de datos principal al expirar llaves de alta demanda (Thundering Herd Effect).
+Código Vulnerable (TypeScript)
+TypeScript
+async function getMetricsVulnerable(cache: any, db: any): Promise<any> {
+    let data = await cache.get("metrics");
+    if (!data) {
+        // Al expirar, 10,000 peticiones simultáneas golpearán la base de datos a la vez
+        data = await db.fetchHeavyMetrics();
+        await cache.set("metrics", data, 60);
+    }
+    return data;
+}
+Código Optimizado (TypeScript)
+TypeScript
+import Mutex from 'async-mutex'; 
+const cacheMutex = new Mutex(); // Exclusión mutua a nivel de flujo asíncrono
+async function getMetricsOptimized(cache: any, db: any): Promise<any> {
+    let data = await cache.get("metrics");
+    if (!data) {
+        // Bloqueo de paso para que solo la primera petición consulte la base de datos
+        const release = await cacheMutex.acquire();
+        try {
+            // Doble comprobación bajo el entorno protegido
+            data = await cache.get("metrics");
+            if (!data) {
+                data = await db.fetchHeavyMetrics();
+                await cache.set("metrics", data, 60);
+            }
+        } finally {
+            release();
+        }
+    }
+    return data;
+}
+PA-01-04-080: Silenciamiento Indebido de Excepciones en Hilos de Fondo
+Severidad: Alta
+Mapeo CWE: CWE-391 (Unchecked Error Condition)
+Métricas Operacionales: Fallas invisibles en subprocesos críticos de auditoría o limpieza de logs, dejando al sistema en un estado zombie indeterminado.
+Código Vulnerable (Python)
+Python
+import threading
+def critical_background_task_vulnerable():
+    try:
+        # Lógica operativa propensa a fallas de conexión o formato
+        raise ConnectionError("Database background sync failed")
+    except Exception:
+        # Silenciar el error por completo impide la notificación a los sistemas de telemetría o APM
+        pass
+threading.Thread(target=critical_background_task_vulnerable).start()
+Código Optimizado (Python)
+Python
+import threading
+import logging
+logger = logging.getLogger("TelemetryLogger")
+def critical_background_task_optimized():
+    try:
+        raise ConnectionError("Database background sync failed")
+    except ConnectionError as ce:
+        # Registro explícito del stack trace completo en los sistemas de monitoreo perimetral
+        logger.error("Critical background task failed structurally: %s", str(ce), exc_info=True)
+        # Lógica reactiva adicional: Alerta a paneles de control o banderas de salud (Healthchecks)
+        raise ce 
+threading.Thread(target=critical_background_task_optimized).start()

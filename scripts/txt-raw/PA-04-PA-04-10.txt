@@ -1,0 +1,518 @@
+﻿Subdominio 4.10: Seguridad en Bases de Datos, Persistencia y Manejo de Archivos (PA-04-10-781 a 800)
+Este subdominio establece los requisitos de codificación segura y diseño arquitectónico para mitigar riesgos asociados a la persistencia de datos, la interacción con motores de bases de datos (SQL y NoSQL) y la manipulación, almacenamiento y recuperación segura de archivos en el servidor (RULE-0001).
+PA-04-10-781: Inyección SQL (SQL Injection - SQLi)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-89 (Improper Neutralization of Special Elements used in an SQL Command)
+Métricas Operacionales: Reducción a 0% de consultas SQL construidas mediante concatenación de texto con variables del cliente.
+1. Contexto y Detalle Técnico
+La inyección SQL ocurre cuando datos proporcionados por el usuario se concatenan directamente en una consulta SQL, permitiendo al atacante alterar la lógica de la sentencia. Esto puede resultar en bypass de autenticación, lectura no autorizada de toda la base de datos, modificación de datos o ejecución de comandos en el sistema operativo subyacente.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar exclusivamente consultas preparadas (Parameterized Queries / Prepared Statements).
+[ ] Emplear ORMs de confianza de manera que los parámetros lúdicos sean mapeados de forma estricta.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java)
+Java
+// MAL: El input se concatena directamente en la cadena SQL
+String query = "SELECT * FROM users WHERE username = '" + username + "' AND password = '" + password + "'";
+Statement statement = connection.createStatement();
+ResultSet resultSet = statement.executeQuery(query);
+Código Optimizado (Java)
+Java
+// BIEN: Uso de consultas parametrizadas con marcadores de posición
+String query = "SELECT id, username, email FROM users WHERE username = ? AND password_hash = ?";
+try (PreparedStatement pstmt = connection.prepareStatement(query)) {
+    pstmt.setString(1, username);
+    pstmt.setString(2, passwordHash);
+    try (ResultSet resultSet = pstmt.executeQuery()) {
+        // Procesamiento seguro de resultados
+    }
+}
+PA-04-10-782: Inyección NoSQL (NoSQL Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-943 (Improper Neutralization of RegEx in Queries in a NoSQL Database)
+Métricas Operacionales: Asegurar el tipado o sanitización estricta de operadores de consulta en APIs que consuman NoSQL.
+1. Contexto y Detalle Técnico
+Las bases de datos NoSQL (como MongoDB) son vulnerables si aceptan objetos de consulta dinámicos o expresiones lógicas directamente desde el cliente. Un atacante puede inyectar operadores lógicos (ej. $gt, $ne) para evadir validaciones de autenticación o extraer masivamente colecciones de documentos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Castear explícitamente los datos de entrada al tipo de dato primitivo esperado (por ejemplo, forzar a string o number).
+[ ] Evitar pasar el cuerpo JSON entrante directamente como filtro de consulta.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js / Express + MongoDB)
+TypeScript
+// MAL: Pasar el objeto del body directamente permite inyección de operadores como {"username": {"$ne": ""}}
+const user = await db.collection('users').findOne({
+    username: req.body.username,
+    password: req.body.password
+});
+Código Optimizado (Node.js / Express + MongoDB)
+TypeScript
+// BIEN: Forzar la conversión de parámetros a strings planos, neutralizando operadores lógicos
+const safeUsername = String(req.body.username);
+const safePassword = String(req.body.password);
+const user = await db.collection('users').findOne({
+    username: { $eq: safeUsername },
+    password: { $eq: safePassword }
+});
+PA-04-10-783: Carga de Archivos Sin Restricción de Tipo (Unrestricted File Upload)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-434 (Unrestricted Upload of File with Dangerous Type)
+Métricas Operacionales: El 100% de los archivos cargados deben ser validados mediante firmas reales (MIME magic numbers) y no por extensión de archivo.
+1. Contexto y Detalle Técnico
+Permitir que los usuarios suban archivos sin una validación rigurosa facilita que carguen scripts maliciosos (ej. web shells como .php, .jsp, .asp). Si el servidor web permite la ejecución en la carpeta de destino, el atacante puede tomar el control absoluto del sistema operativo del servidor.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Validar el contenido interno del archivo utilizando su firma binaria (Magic Numbers).
+[ ] Renombrar el archivo subido utilizando un identificador único (como UUID) generado por el backend.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Python)
+Python
+import magic
+import uuid
+import os
+ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "application/pdf"]
+UPLOAD_DIR = "/var/secure_uploads/"
+# BIEN: Validar el tipo de archivo mediante su firma binaria y guardarlo con un nombre seguro
+def handle_uploaded_file(file_data, original_filename):
+    # Detectar el tipo de medio real
+    mime = magic.Magic(mime=True)
+    file_mime_type = mime.from_buffer(file_data.read(2048))
+    file_data.seek(0) # Retornar el puntero al inicio
+    if file_mime_type not in ALLOWED_MIME_TYPES:
+        raise ValueError("Tipo de archivo no permitido.")
+    # Desvincular el nombre original para evitar Path Traversal
+    ext = os.path.splitext(original_filename)[1]
+    safe_name = f"{uuid.uuid4()}{ext}"
+    target_path = os.path.join(UPLOAD_DIR, safe_name)
+    with open(target_path, "wb") as f:
+        f.write(file_data.read())
+PA-04-10-784: Desbordamiento de Directorio / Inclusión de Archivos Locales (Path Traversal / LFI)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-22 (Improper Limitation of a Pathname to a Restricted Directory)
+Métricas Operacionales: Reducción a 0% de rutas de lectura de archivos compuestas dinámicamente con parámetros de usuario.
+1. Contexto y Detalle Técnico
+El Path Traversal ocurre cuando una aplicación utiliza entradas del usuario para construir rutas de archivos en el disco sin la debida desinfección. Un atacante puede usar secuencias especiales (como ../ o ..\) para escapar del directorio de la aplicación y leer archivos confidenciales del sistema operativo (como /etc/passwd o archivos de configuración).
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar que el usuario defina directamente nombres de archivos para funciones de E/S.
+[ ] Resolver la ruta absoluta en tiempo de ejecución y validar que comience con el directorio base permitido.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Node.js)
+TypeScript
+// MAL: El input del usuario se concatena directamente en la ruta de archivos
+const filePath = path.join(__dirname, 'public', req.query.filename);
+res.sendFile(filePath);
+Código Optimizado (Node.js)
+TypeScript
+import path from 'path';
+import fs from 'fs';
+// BIEN: Resolver la ruta absoluta y verificar que pertenezca al directorio base
+export function serveSafeFile(filename: string, res: any) {
+    const baseDir = path.resolve(__dirname, 'public');
+    const targetPath = path.resolve(baseDir, filename);
+    // Asegurar que la ruta resuelta empiece estrictamente con la ruta del directorio base
+    if (!targetPath.startsWith(baseDir)) {
+        res.status(403).send("Acceso denegado: Ruta inválida.");
+        return;
+    }
+    if (fs.existsSync(targetPath)) {
+        res.sendFile(targetPath);
+    } else {
+        res.status(404).send("Archivo no encontrado.");
+    }
+}
+PA-04-10-785: Exposición de Directorios e Índices de Archivos (Directory Indexing)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-548 (Exposure of Information Through Directory Listing)
+Métricas Operacionales: El 100% de los directorios públicos expuestos en servidores web deben tener deshabilitada la función de autoindexado.
+1. Contexto y Detalle Técnico
+Si un servidor web recibe una petición para un directorio que no contiene un archivo de inicio predeterminado (como index.html), y el listado de directorios está habilitado, mostrará una lista con todos los archivos contenidos. Esto permite a los atacantes descubrir recursos privados, copias de seguridad de código o archivos temporales.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar el servidor web o proxy de salida para que retorne código de estado 403 (Forbidden) o 404 en lugar de listar archivos.
+3. Plantilla de Mitigación y Corrección
+Configuración de Servidor de Aplicación (Apache Server - .htaccess)
+Apache
+# BIEN: Deshabilitar de forma explícita el listado automático de archivos en el directorio
+Options -Indexes
+PA-04-10-786: Ejecución de Archivos Subidos en el Servidor (Stored File Execution)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-434 / CWE-276 (Incorrect Default Permissions)
+Métricas Operacionales: Garantizar que el directorio físico de almacenamiento de archivos externos no posea permisos de ejecución de scripts.
+1. Contexto y Detalle Técnico
+Incluso si el sistema no valida el tipo de archivo al subirlo, se puede neutralizar el peligro impidiendo que el servidor web ejecute cualquier archivo guardado en el directorio de descargas. El directorio debe ser tratado estrictamente como un almacén estático sin privilegios lógicos de ejecución.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Deshabilitar el procesamiento de scripts (PHP, ASP, JSP, etc.) en las carpetas de subida.
+[ ] Almacenar los archivos fuera de la raíz del documento web público (Document Root).
+3. Plantilla de Mitigación y Corrección
+Configuración de Mitigación (Nginx)
+Nginx
+# BIEN: Impedir la ejecución de scripts en el directorio destinado a cargas de usuarios
+location /uploads/ {
+    location ~ \.(php|php5|phtml|sh|pl|py|jsp|asp|aspx)$ {
+        deny all;
+    }
+}
+PA-04-10-787: Uso de Credenciales de Base de Datos con Altos Privilegios (Overprivileged DB Accounts)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-250 (Execution with Unnecessary Privileges)
+Métricas Operacionales: Restringir los permisos de las cuentas de conexión de la aplicación a operaciones estrictamente necesarias (ej. SELECT, INSERT, UPDATE).
+1. Contexto y Detalle Técnico
+Configurar la conexión de la aplicación a la base de datos utilizando la cuenta de administración principal (como root, sa o postgres) amplifica enormemente el impacto de cualquier vulnerabilidad de inyección SQL. El atacante podría ejecutar procedimientos de administración, borrar tablas enteras del sistema o interactuar con el sistema de archivos del servidor.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Crear usuarios de base de datos dedicados por servicio, aplicando el principio de menor privilegio.
+[ ] Deshabilitar permisos de comandos administrativos (ej. DROP TABLE, CREATE DATABASE o comandos como xp_cmdshell en SQL Server) para la cuenta que usa la aplicación.
+3. Plantilla de Mitigación y Corrección
+Declaración SQL de Mitigación (PostgreSQL)
+SQL
+-- BIEN: Crear un rol de aplicación restrictivo asignando solo accesos necesarios para operar
+CREATE ROLE app_user WITH LOGIN PASSWORD 'Secure_App_Password_123';
+GRANT CONNECT ON DATABASE production_db TO app_user;
+GRANT USAGE ON SCHEMA public TO app_user;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO app_user;
+PA-04-10-788: Ausencia de Cifrado en Conexiones de Base de Datos (Unencrypted DB Connections)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-319 (Cleartext Transmission of Sensitive Information)
+Métricas Operacionales: El 100% de las conexiones desde los clientes de aplicación hacia el motor de base de datos deben configurarse en modo cifrado forzado (SSL/TLS).
+1. Contexto y Detalle Técnico
+Si los datos transmitidos entre el servidor de aplicación y el servidor de base de datos viajan en texto claro, un atacante que obtenga acceso a la red interna puede capturar consultas completas y datos de negocio confidenciales mediante intercepción pasiva.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar el parámetro de conexión JDBC, ADO.NET o de cliente de base de datos equivalente para requerir SSL de forma estricta.
+3. Plantilla de Mitigación y Corrección
+Cadena de Conexión de Mitigación (C# / .NET Connection String)
+Ini, TOML
+; BIEN: Forzar encriptación del canal y validación de certificado en la conexión SQL Server
+Server=myServerAddress;Database=myDataBase;User Id=myUsername;Password=myPassword;Encrypt=true;TrustServerCertificate=false;
+PA-04-10-789: Inyección de Comandos en Sistemas de Archivos (OS Command Injection via File Operations)
+Severidad: CRÍTICA (Critical)
+Mapeo CWE: CWE-78 (Improper Neutralization of Special Elements used in an OS Command)
+Métricas Operacionales: Reducción a 0% de llamadas a consolas de comandos del sistema operativo (exec, popen, system) utilizando variables del cliente.
+1. Contexto y Detalle Técnico
+Se genera cuando la aplicación interactúa con el sistema de archivos ejecutando utilidades nativas del sistema operativo (por ejemplo, herramientas como tar, gzip, unzip, imagemagick) y concatena nombres de archivos provistos directamente por el usuario en la línea de comandos. Esto permite la inyección de metacaracteres de consola (ej. ;, &&, |) para ejecutar comandos arbitrarios.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar invocar comandos directamente mediante el shell nativo.
+[ ] Utilizar API nativas o librerías internas seguras del lenguaje de programación para empaquetar, comprimir o editar imágenes en lugar de utilidades del sistema.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python)
+Python
+# MAL: Uso de shell=True concatenando directamente entradas externas
+import os
+def extract_archive(user_file):
+    os.system(f"tar -xzf {user_file} -C /var/tmp") # Permite inyectar "; rm -rf /" en user_file
+Código Optimizado (Python)
+Python
+import subprocess
+# BIEN: Pasar argumentos como una lista estructurada y deshabilitar explícitamente el shell del sistema
+def extract_archive_secure(user_file_path):
+    # La lista de argumentos evita la ejecución del intérprete de comandos secundario
+    subprocess.run(
+        ["tar", "-xzf", user_file_path, "-C", "/var/tmp"],
+        shell=False, # Bloquea la interpretación de metacaracteres de terminal
+        check=True
+    )
+PA-04-10-790: Denegación de Servicio por Consultas Ineficientes en Bases de Datos (Resource Exhaustion via DB Queries)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-400 (Uncontrolled Resource Consumption)
+Métricas Operacionales: El 100% de las búsquedas en tablas de base de datos de alta escala deben poseer índices optimizados y paginación estricta.
+1. Contexto y Detalle Técnico
+Si los endpoints de la API que retornan colecciones no limitan el número máximo de registros que el cliente puede solicitar (ej. peticiones que solicitan 100,000 registros de golpe) o carecen de índices en los campos de búsqueda, un atacante puede saturar la memoria RAM del servidor de aplicaciones y bloquear la base de datos de producción mediante el escaneo secuencial de tablas gigantescas.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Validar e imponer límites máximos de registros (pagination limits) en el backend para cualquier endpoint de tipo búsqueda o listado.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (TypeScript / TypeORM)
+TypeScript
+import { Repository } from 'typeorm';
+// BIEN: Forzar paginación estricta y limitar el número máximo de resultados por consulta
+export async function getPaginatedLogs(repo: Repository<Log>, page: number, limit: number) {
+    const safeLimit = Math.min(limit, 100); // Imponer un límite máximo de 100 registros por llamada
+    const safeOffset = (page - 1) * safeLimit;
+    return await repo.find({
+        take: safeLimit,
+        skip: safeOffset,
+        order: { createdAt: "DESC" }
+    });
+}
+PA-04-10-791: Exposición de Metadatos en Archivos Almacenados (Metadata Leakage in Files)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-201 (Insertion of Sensitive Information Into Sent Data)
+Métricas Operacionales: El 100% de las imágenes, documentos PDF u ofimáticos subidos de forma pública deben pasar por un proceso automático de remoción de metadatos (como EXIF).
+1. Contexto y Detalle Técnico
+Las imágenes digitales y documentos capturan metadatos de forma automática (coordenadas GPS de captura, fecha, modelo del dispositivo, nombres de usuarios que editaron el archivo, estructuras de directorios de red locales). Si el backend distribuye estos archivos sin saneamiento previo, expone información privada de los usuarios e infraestructura corporativa.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Emplear rutinas de procesamiento de imágenes que eliminen los metadatos EXIF al subirlas o antes de servirlas públicamente.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Node.js / Sharp Library)
+TypeScript
+import sharp from 'sharp';
+// BIEN: Procesar la imagen entrante para remover metadatos EXIF antes de guardarla en disco
+export async function sanitizeImageMetadata(inputBuffer: Buffer): Promise<Buffer> {
+    return await sharp(inputBuffer)
+        .rotate() // Mantiene orientación física basada en EXIF antes de eliminarlo
+        .keepMetadata({}) // Configurado por defecto para omitir metadatos (EXIF, IPTC, etc.) si se pasa vacío o no se especifica keepMetadata
+        .toBuffer();
+}
+PA-04-10-792: Configuración Insegura de Permisos en el Sistema de Archivos (Insecure File Permissions)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-732 (Incorrect Permission Assignment for Critical Resource)
+Métricas Operacionales: Mantener permisos restrictivos en los directorios de la aplicación a nivel del sistema operativo.
+1. Contexto y Detalle Técnico
+Asignar permisos laxos en el sistema de archivos (ej. chmod 777 en Linux) a los archivos de configuración, base de datos local o directorios temporales de la aplicación, permite que otros procesos locales comprometidos o usuarios sin privilegios del mismo servidor lean, modifiquen o destruyan recursos vitales.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Configurar directorios con la máscara de permisos menos permisiva posible (ej. directorios 750 o 700, archivos 600 o 640).
+[ ] Asegurar que el usuario del proceso que ejecuta el servidor web no sea el dueño de los archivos de código estáticos para evitar su alteración en caliente.
+3. Plantilla de Mitigación y Corrección
+Comandos de Endurecimiento en Terminal (Linux Bash)
+Bash
+# BIEN: Establecer permisos restrictivos sobre la carpeta de configuración sensible
+chown -R www-data:www-data /var/www/app/config/
+chmod 700 /var/www/app/config/
+chmod 600 /var/www/app/config/database.json
+PA-04-10-793: Secuestro de Enlaces de Descarga / Exposición de Identificadores (Insecure File Download via IDOR)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-639 (Access Control Bypass Through User-Controlled Key)
+Métricas Operacionales: El 100% de las peticiones de descarga de archivos privados deben validar la autorización de la sesión activa contra el archivo solicitado.
+1. Contexto y Detalle Técnico
+Se genera cuando la descarga de archivos se gestiona mediante parámetros idénticos a los identificadores lógicos secuenciales del archivo (como /download?file_id=1024). Si el backend no verifica la propiedad o permisos sobre el archivo consultado, un atacante puede adivinar e iterar los IDs para descargar información privada de otros clientes.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Evitar el uso de IDs lógicos secuenciales expuestos.
+[ ] Implementar un control de acceso estricto a nivel de base de datos asociando el recurso al ID de usuario autenticado antes de autorizar la entrega del archivo.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Python / Flask)
+Python
+# MAL: Se entrega el archivo directamente al consultar el ID secuencial sin autenticación
+@app.route("/download")
+def download_file():
+    file_id = request.args.get("file_id")
+    file_record = db.get_file(file_id)
+    return send_file(file_record.filepath)
+Código Optimizado (Python / Flask)
+Python
+# BIEN: Verificar que el archivo pertenezca al usuario autenticado en sesión activa
+@app.route("/secure-download")
+@login_required
+def download_file_secure():
+    file_id = request.args.get("file_id")
+    file_record = db.get_file(file_id)
+    if not file_record:
+        abort(404, "Recurso no encontrado.")
+    # Validar control de accesos lógico
+    if file_record.owner_id != current_user.id:
+        abort(403, "No autorizado para descargar este archivo.")
+    return send_file(file_record.filepath)
+PA-04-10-794: Inyección LDAP (LDAP Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-90 (Improper Neutralization of Special Elements used in an LDAP Query)
+Métricas Operacionales: Sanitizar metacaracteres de consulta de directorios activos antes de realizar operaciones de búsqueda de usuarios.
+1. Contexto y Detalle Técnico
+Las aplicaciones que interactúan con servicios de directorio LDAP (para autenticación corporativa o asignación de roles) pueden ser blanco de ataques de inyección si construyen dinámicamente los filtros de búsqueda LDAP usando entradas del cliente sin desinfectar. El uso de caracteres especiales como *, (, ), &, | permite alterar las consultas lógicas para evadir accesos o extraer datos del directorio.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Escapar caracteres de control LDAP de las entradas de usuario utilizando librerías validadas de escape de directorios.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Java)
+Java
+import javax.naming.directory.SearchControls;
+import javax.naming.directory.InitialDirContext;
+// BIEN: Utilizar constructores de filtros parametrizados o escapar caracteres especiales
+public class LdapSearchService {
+    public void searchUser(InitialDirContext ctx, String username) throws Exception {
+        // Escapar caracteres LDAP críticos de la variable de entrada
+        String sanitizedUsername = username.replaceAll("[\\\\*\\(\\)\\/\\0]", "\\\\$0");
+        String filter = "(&(objectClass=user)(sAMAccountName=" + sanitizedUsername + "))";
+        SearchControls constraints = new SearchControls();
+        constraints.setSearchScope(SearchControls.SUBTREE_SCOPE);
+        ctx.search("ou=users,dc=mycorp,dc=com", filter, constraints);
+    }
+}
+PA-04-10-795: Inyección ORM (ORM Injection)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-564 (SQL Injection: Hibernate)
+Métricas Operacionales: Reducción a 0% del uso de concatenación en cadenas HQL, JPQL o equivalentes de ORM.
+1. Contexto y Detalle Técnico
+Aunque los ORMs ayudan a prevenir la inyección SQL clásica al mapear propiedades a tablas, muchos admiten lenguajes de consulta de bases de datos de objetos avanzados (como JPQL, HQL o expresiones dinámicas de Hibernate). Si el desarrollador concatena variables directamente en estas consultas lógicas del ORM, se introduce una vulnerabilidad de Inyección de ORM/HQL.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Utilizar parámetros posicionales o parámetros con nombre en cualquier tipo de consulta nativa u orientada a objetos expuesta en el ORM.
+3. Plantilla de Mitigación y Corrección
+Código Vulnerable (Java / Hibernate)
+Java
+// MAL: El uso de concatenación de texto en JPQL es vulnerable a inyección
+String hql = "FROM UserEntity WHERE status = 'ACTIVE' AND email = '" + userInput + "'";
+Query query = session.createQuery(hql);
+Código Optimizado (Java / Hibernate)
+Java
+// BIEN: Utilizar enlaces seguros de parámetros del motor ORM
+String hql = "FROM UserEntity WHERE status = 'ACTIVE' AND email = :emailParam";
+Query query = session.createQuery(hql);
+query.setParameter("emailParam", userInput);
+PA-04-10-796: Almacenamiento Local Temporal Inseguro (Insecure Temporary File Storage)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-377 (Insecure Temporary File)
+Métricas Operacionales: Forzar que la generación de archivos temporales de sistema se aloje en directorios restringidos y seguros con eliminación garantizada tras el procesamiento.
+1. Contexto y Detalle Técnico
+La creación de archivos temporales mediante nombres predecibles en directorios de acceso compartido del sistema operativo (como /tmp/ o /var/tmp/) facilita ataques de secuestro, donde procesos locales maliciosos crean enlaces simbólicos o leen de manera concurrente información confidencial antes de que concluya el proceso legítimo de la aplicación.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Crear archivos temporales utilizando generadores seguros del lenguaje que asignen nombres aleatorios criptográficamente fuertes y configuren automáticamente permisos de visualización privada.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Java)
+Java
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.attribute.PosixFilePermissions;
+// BIEN: Generar archivo temporal seguro configurando permisos POSIX explícitos de lectura y escritura exclusivos para el dueño
+public class TempFileHandler {
+    public void processTempData(byte[] data) throws Exception {
+        var attr = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"));
+        File tempFile = Files.createTempFile("app-secure-", ".tmp", attr).toFile();
+        try {
+            Files.write(tempFile.toPath(), data);
+            // Realizar procesamiento del archivo
+        } finally {
+            // Asegurar la destrucción física inmediata tras finalizar su uso
+            if (tempFile.exists()) {
+                tempFile.delete();
+            }
+        }
+    }
+}
+PA-04-10-797: Falta de Validación de Cuotas y Tamaños de Archivos (Disk Exhaustion / Zip Bomb)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-409 (Improper Handling of Highly Compressed Data - Zip Bomb)
+Métricas Operacionales: Limitar el tamaño máximo de descompresión física de archivos .zip o equivalentes antes de iniciar el desempaquetado.
+1. Contexto y Detalle Técnico
+Aceptar archivos comprimidos comprimidos de forma recursiva (conocidos como bombas de descompresión o "Zip Bombs", como un archivo de 4 KB que se expande a varios Terabytes) puede agotar por completo el almacenamiento en disco o la memoria RAM del servidor de aplicaciones, deteniendo todos los servicios operativos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Comprobar el tamaño total de los archivos contenidos en el archivo comprimido antes de escribir físicamente en el disco.
+[ ] Limitar el número máximo de archivos individuales permitidos dentro del contenedor comprimido.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Go)
+Go
+package main
+import (
+"archive/zip"
+"errors"
+"io"
+)
+const MaxUncompressedSize = 100 * 1024 * 1024 // Límite estricto: 100 MB de tamaño total descomprimido
+// BIEN: Validar acumulativamente el tamaño de salida mientras se lee el flujo comprimido
+func SafeUnzip(rc *zip.ReadCloser) error {
+var totalBytesWritten int64
+for _, file := range rc.File {
+// Validar tamaño declarado
+if int64(file.UncompressedSize64) > MaxUncompressedSize {
+return errors.New("archivo comprimido excede el tamaño máximo permitido")
+}
+src, err := file.Open()
+if err != nil {
+return err
+}
+defer src.Close()
+// Limitar físicamente la escritura del stream mediante LimitReader para evitar alteración del tamaño declarado
+limitedReader := io.LimitReader(src, MaxUncompressedSize)
+// Procesar y escribir el flujo de manera controlada
+written, err := io.Copy(io.Discard, limitedReader) // Reemplazar Discard por archivo destino
+if err != nil {
+return err
+}
+totalBytesWritten += written
+if totalBytesWritten > MaxUncompressedSize {
+return errors.New("ataque por desbordamiento de descompresión detectado (Zip Bomb)")
+}
+}
+return nil
+}
+PA-04-10-798: Fuga de Información en Mensajes de Error de Base de Datos (Database Error Verbosity)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-209 (Generation of Error Message Containing Sensitive Information)
+Métricas Operacionales: El 100% de los errores de bases de datos atrapados en el backend de producción deben enmascararse para el usuario final.
+1. Contexto y Detalle Técnico
+Mostrar en la interfaz web o en la respuesta de la API la traza del error crudo devuelto por la base de datos (como fallos de restricción, nombres de tablas o nombres de columnas como Error in table 'users' on column 'credit_card') facilita a los atacantes el reconocimiento de la estructura interna del esquema y la lógica de validación de datos.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Implementar un manejador global de excepciones que intercepte cualquier fallo de base de datos y retorne una respuesta genérica y amigable.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (C# / ASP.NET Core Middleware)
+C#
+using Microsoft.AspNetCore.Http;
+using System;
+using System.Threading.Tasks;
+// BIEN: Captura y depuración interna del error, pero enviando un mensaje neutro a la respuesta pública del cliente
+public class ExceptionHandlingMiddleware
+{
+    private readonly RequestDelegate _next;
+    public ExceptionHandlingMiddleware(RequestDelegate next)
+    {
+        _next = next;
+    }
+    public async Task InvokeAsync(HttpContext context)
+    {
+        try
+        {
+            await _next(context);
+        }
+        catch (System.Data.Common.DbException dbEx)
+        {
+            // Registrar los detalles específicos en logs locales de la empresa (SIEM / Archivos locales protegidos)
+            LogToInternalMonitoring(dbEx);
+            // Retornar un error genérico seguro y sin detalles sensibles al usuario final
+            context.Response.StatusCode = 500;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync("{\"error\": \"Se produjo un error al procesar su solicitud en el sistema de persistencia.\"}");
+        }
+    }
+    private void LogToInternalMonitoring(Exception ex) { /* Lógica de logging robusto interno */ }
+}
+PA-04-10-799: No Desvincular Sesiones de Persistencia Activas (Session Leakage in Connection Pools)
+Severidad: MEDIA (Medium)
+Mapeo CWE: CWE-402 (Transmission of Private Resources into a New Sphere)
+Métricas Operacionales: Garantizar el cierre explícito de transacciones y de conexiones de bases de datos antes de liberarlas de vuelta al pool.
+1. Contexto y Detalle Técnico
+Cuando una aplicación utiliza un pool de conexiones compartidas, si una conexión se devuelve al pool manteniendo estados temporales, variables de sesión específicas del usuario u operaciones sin confirmar (uncommitted transactions), la siguiente petición de un usuario diferente que herede dicha conexión del pool puede acceder de forma involuntaria a datos aislados o modificar registros de forma no autorizada.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Asegurar que el ciclo de vida de las conexiones y transacciones se maneje mediante bloques try-with-resources o using para forzar su cierre y limpieza automática en caso de error o salida exitosa.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (Java)
+Java
+import javax.sql.DataSource;
+import java.sql.Connection;
+// BIEN: El uso del bloque try-with-resources garantiza que la conexión se cierre de forma segura
+// y devuelva su estado original limpio al pool de conexiones de la aplicación
+public class DataRepository {
+    private final DataSource dataSource;
+    public DataRepository(DataSource dataSource) {
+        this.dataSource = dataSource;
+    }
+    public void persistTransaction(String sqlCmd) throws Exception {
+        try (Connection conn = dataSource.getConnection()) {
+            conn.setAutoCommit(false); // Iniciar transacción explícita
+            try (var stmt = conn.createStatement()) {
+                stmt.executeUpdate(sqlCmd);
+                conn.commit(); // Guardar cambios confirmados
+            } catch (Exception ex) {
+                conn.rollback(); // Deshacer cambios en caso de error, previniendo contaminación de la conexión
+                throw ex;
+            }
+        } // Cierra automáticamente la conexión, limpiando el pool de persistencia
+    }
+}
+PA-04-10-800: Modificación No Autorizada de Datos en Caché de Persistencia (Cache Poisoning via Insecure Cache State)
+Severidad: ALTA (High)
+Mapeo CWE: CWE-524 / CWE-915 (Improperly Controlled Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: El 100% de las estructuras de datos modificadas lúdicamente deben invalidar de forma automática su homólogo en las memorias de almacenamiento en caché (Redis / Memcached).
+1. Contexto y Detalle Técnico
+Si una aplicación almacena en caché respuestas completas de la base de datos para acelerar consultas de datos sensibles de usuarios y no actualiza, expira o invalida de forma atómica dichos registros cuando el usuario modifica sus datos o su nivel de privilegios, se genera una discrepancia de estado. Esto permite a un usuario de sesión antigua operar bajo un estado de caché desactualizado con privilegios revocados o acceder a datos de terceros.
+2. Puntos Clave de Verificación (Checklist)
+[ ] Invalidar o actualizar inmediatamente el registro en caché al ejecutar cualquier consulta mutante de base de datos (UPDATE, DELETE, INSERT) sobre el mismo recurso.
+3. Plantilla de Mitigación y Corrección
+Código Optimizado (TypeScript / Redis Cache Implementation)
+TypeScript
+import { Redis } from 'ioredis';
+const redis = new Redis();
+interface UserProfile {
+    id: string;
+    role: string;
+    email: string;
+}
+// BIEN: Sincronizar de forma atómica e invalidar de forma forzada la caché intermedia en cualquier cambio estructural de la entidad
+export class UserProfileService {
+    async updateProfile(user: UserProfile, updatedData: Partial<UserProfile>): Promise<void> {
+        // 1. Actualizar el registro primario persistente en base de datos
+        await db.updateUserInDB(user.id, updatedData);
+        // 2. Invalidar de forma inmediata la clave en caché para evitar la entrega de datos obsoletos
+        const cacheKey = `user:profile:${user.id}`;
+        await redis.del(cacheKey); 
+    }
+}

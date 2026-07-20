@@ -1,0 +1,970 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 6: VALIDACIÓN DE DATOS, SANITIZACIÓN Y MANEJO DE ENTRADAS DE USUARIO
+Subdominio 6.4: Deserialización Insegura y Vulnerabilidades de Inyección de Objetos (Puntos 1061 a 1080)
+Contexto y Detalle Técnico General del Subdominio
+La deserialización insegura ocurre cuando datos estructurados o binarios controlados por el usuario son reconstruidos en memoria por una aplicación sin realizar una validación rigurosa de tipo, estructura o jerarquía antes de instanciar el objeto correspondiente. Muchos lenguajes y frameworks permiten codificar en el flujo de datos no solo valores primitivos, sino también metadatos de tipos polimórficos, nombres de clases o llamadas directas a funciones. Un atacante puede explotar esto enviando un flujo manipulado que contenga clases maliciosas existentes en el entorno de ejecución de la aplicación (comúnmente llamadas gadget classes).
+Al instanciar o destruir estos objetos, el motor de ejecución invoca automáticamente métodos del ciclo de vida (como destructores, métodos mágicos de deserialización o resolvedores reflexivos), los cuales ejecutan operaciones que pueden resultar en Ejecución Remota de Código (RCE), evasión de controles de seguridad, inyección de archivos o agotamiento crítico de recursos (DoS). El foco principal de esta auditoría es erradicar formatos de serialización polimórficos innecesarios, forzar el uso de listas blancas estrictas en deserializadores heredados y privilegiar esquemas planos con tipado estático cerrado (como JSON/Protocol Buffers).
+PA-06-04-1061: Deserialización Insegura en Java usando ObjectInputStream nativo
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Eliminación del riesgo de Ejecución Remota de Código (RCE) mediante la interceptación de la resolución de clases durante la reconstrucción de objetos en el classpath.
+Código Vulnerable (Java)
+Java
+// MAL: El endpoint HTTP lee directamente un flujo de bytes (ObjectInputStream) proveniente de la petición.
+// Si un atacante envía un objeto serializado estructurado con "gadgets" de librerías comunes (como Commons Collections),
+// la llamada a readObject() ejecutará código arbitrario en el servidor antes de lanzar cualquier ClassCastException.
+package com.governance.audit;
+import java.io.*;
+import javax.servlet.http.*;
+public class SessionServlet extends HttpServlet {
+    protected void doPost(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        try (InputStream is = request.getInputStream();
+             ObjectInputStream ois = new ObjectInputStream(is)) {
+            // Vulnerabilidad Crítica: deserialización polimórfica sin validación de tipos
+            Object userSession = ois.readObject(); 
+            response.getWriter().println("Sesión cargada: " + userSession.toString());
+        } catch (ClassNotFoundException e) {
+            response.setStatus(400);
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Implementación de un filtro de deserialización estricto (JEP 290) o uso de una lista blanca
+// explícita mediante la clase ValidatingObjectInputStream de Apache Commons IO.
+package com.governance.audit;
+import java.io.*;
+import javax.servlet.http.*;
+import org.apache.commons.io.serialization.ValidatingObjectInputStream;
+public class SessionServletSecure extends HttpServlet {
+    protected void doPost(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        try (InputStream is = request.getInputStream();
+             // BIEN: ValidatingObjectInputStream restringe la deserialización a clases explícitamente autorizadas
+             ValidatingObjectInputStream vois = new ValidatingObjectInputStream(is)) {
+            // Solo permitimos la clase de sesión de usuario de nuestro paquete seguro
+            vois.accept(com.governance.audit.UserSession.class);
+            Object userSession = vois.readObject();
+            response.getWriter().println("Sesión procesada con seguridad.");
+        } catch (ClassNotFoundException e) {
+            response.setStatus(400);
+        }
+    }
+}
+PA-06-04-1062: Deserialización de JSON.NET con TypeNameHandling activado en C# (.NET)
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Reducción a 0% de instanciaciones dinámicas de clases de infraestructura (gadgets de .NET) al deserializar payloads JSON.
+Código Vulnerable (C#)
+C#
+// MAL: Configurar TypeNameHandling en un valor diferente de "None" (como All, Auto u Objects) indica a JSON.NET
+// que lea la propiedad especial "$type" del JSON entrante e instancie dinámicamente dicha clase.
+// Un atacante puede inyectar clases del framework .NET que ejecutan comandos al crearse.
+using Newtonsoft.Json;
+using Microsoft.AspNetCore.Mvc;
+[ApiController]
+[Route("api/[controller]")]
+public class DataController : ControllerBase
+{
+    [HttpPost("deserialize")]
+    public IActionResult ProcessData([FromBody] string rawJson)
+    {
+        var settings = new JsonSerializerSettings
+        {
+            // Vulnerable: Permite la instanciación de cualquier tipo de clase enviada en el payload
+            TypeNameHandling = TypeNameHandling.All 
+        };
+        object obj = JsonConvert.DeserializeObject(rawJson, settings);
+        return Ok(obj);
+    }
+}
+Código Optimizado (C#)
+C#
+// BIEN: Desactivar por completo TypeNameHandling (configurándolo en None, que es el valor por defecto)
+// e instanciar clases estrictamente tipadas. Si se requiere polimorfismo, usar un SerializationBinder personalizado.
+using Newtonsoft.Json;
+using Newtonsoft.Json.Serialization;
+using Microsoft.AspNetCore.Mvc;
+using System;
+public class SafeBinder : ISerializationBinder
+{
+    public Type BindToType(string assemblyName, string typeName)
+    {
+        // Lista blanca explícita de tipos permitidos para deserialización polimórfica
+        if (typeName == "MyCompany.Models.UserProfile" || typeName == "MyCompany.Models.AdminConfig")
+        {
+            return Type.GetType($"{typeName}, {assemblyName}");
+        }
+        throw new UnauthorizedAccessException("Intento de deserialización de tipo no autorizado.");
+    }
+    public void BindToName(Type serializedType, out string assemblyName, out string typeName)
+    {
+        assemblyName = serializedType.Assembly.FullName;
+        typeName = serializedType.FullName;
+    }
+}
+[ApiController]
+[Route("api/[controller]")]
+public class DataControllerSecure : ControllerBase
+{
+    [HttpPost("deserialize")]
+    public IActionResult ProcessData([FromBody] string rawJson)
+    {
+        var settings = new JsonSerializerSettings
+        {
+            // BIEN: Se limita estrictamente la resolución de tipos dinámicos mediante un Binder seguro
+            TypeNameHandling = TypeNameHandling.Objects,
+            SerializationBinder = new SafeBinder()
+        };
+        try 
+        {
+            var profile = JsonConvert.DeserializeObject<UserProfile>(rawJson, settings);
+            return Ok(profile);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return BadRequest(ex.Message);
+        }
+    }
+}
+PA-06-04-1063: Deserialización Insegura en Python mediante el uso del módulo pickle
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Prevención del secuestro de hilos y la inyección de payloads de ejecución del sistema operativo mediante la eliminación de serializadores binarios no estructurados.
+Código Vulnerable (Python)
+Python
+# MAL: El uso de 'pickle.loads' sobre datos directamente proporcionados por el usuario
+# (como una cookie codificada en base64) permite la inyección de objetos que implementan la función
+# mágica '__reduce__', la cual se ejecuta inmediatamente para iniciar procesos del sistema operativo.
+import pickle
+import base64
+from flask import Flask, request, jsonify
+app = Flask(__name__)
+@app.route('/get_session')
+def get_session():
+    session_cookie = request.cookies.get('session_data')
+    if session_cookie:
+        # Vulnerable: Deserialización sin ningún tipo de control de clases
+        data = pickle.loads(base64.b64decode(session_cookie)) 
+        return jsonify(data)
+    return "No session cookie", 400
+Código Optimizado (Python)
+Python
+# BIEN: Sustituir por completo pickle por serialización de texto plano estructurada y segura (como JSON)
+# o utilizar firmas criptográficas simétricas (HMAC) si se requiere preservar tipos internos.
+import json
+from flask import Flask, request, jsonify
+from itsdangerous import Signer, BadSignature
+app = Flask(__name__)
+# Llave simétrica de alta entropía cargada de forma segura desde las variables de entorno
+signer = Signer(import_env_variable_secure("APP_SIGNING_KEY"))
+@app.route('/get_session')
+def get_session():
+    session_cookie = request.cookies.get('session_data')
+    if session_cookie:
+        try:
+            # BIEN: Verificación criptográfica de que la firma coincide y no ha sido alterada
+            verified_data = signer.unsign(session_cookie.encode('utf-8'))
+            data = json.loads(verified_data) // Deserialización estructurada segura en formato estático
+            return jsonify(data)
+        except BadSignature:
+            return "Firma inválida - intento de alteración", 401
+    return "No session cookie", 400
+def import_env_variable_secure(var_name):
+    import os
+    val = os.getenv(var_name)
+    if not val:
+        raise ValueError(f"Missing env variable: {var_name}")
+    return val
+PA-06-04-1064: Deserialización No Segura en PHP mediante la función unserialize()
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Control total sobre la ejecución automática de métodos mágicos (__wakeup, __destruct, __toString) y POP chains de PHP.
+Código Vulnerable (PHP)
+PHP
+// MAL: Pasar parámetros provistos de forma externa a la función 'unserialize' nativa de PHP.
+// Esto permite la inyección de objetos de cualquier clase instanciada dentro de la aplicación o sus dependencias Composer,
+// disparando secuencias de explotación de métodos mágicos de descarte (POP Chains).
+class UserSession {
+    public $username;
+}
+$userData = $_GET['user_data']; // Payload base64 enviado por el usuario
+// Vulnerable: Permite la instanciación de cualquier clase arbitraria
+$user = unserialize(base64_decode($userData)); 
+Código Optimizado (PHP)
+PHP
+// BIEN: Reemplazar el motor por un formateador no polimórfico (como json_decode) o, en caso extremo de necesitar
+// unserialize, restringir explícitamente la lista de clases permitidas a un array cerrado y desactivar el resto.
+$userData = $_GET['user_data'];
+// BIEN: Indicamos que solo se permite recrear la clase del modelo específica de sesión.
+// Cualquier otro intento de inyección de clases se descartará de forma atómica.
+$options = [
+    'allowed_classes' => ['UserSession'] 
+];
+$user = unserialize(base64_decode($userData), $options);
+if ($user === false || !($user instanceof UserSession)) {
+    throw new Exception("Payload de sesión inválido.");
+}
+PA-06-04-1065: Deserialización Insegura en Node.js usando la librería node-serialize
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Bloqueo de inyecciones de funciones auto-invocadas (IIFE) en entornos de ejecución basados en el motor V8.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: La librería 'node-serialize' procesa strings que pueden definir código ejecutable usando el prefijo
+// especial "_$$ND_FUNC$$_". Al llamar a unserialize(), se compila e invoca la función, resultando en RCE inmediato.
+const express = require('express');
+const serialize = require('node-serialize');
+const cookieParser = require('cookie-parser');
+const app = express();
+app.use(cookieParser());
+app.get('/dashboard', (req, res) => {
+  if (req.cookies.profile) {
+    // Si la cookie contiene: {"rce":"_$$ND_FUNC$$_function(){require('child_process').exec('id',...)}()"}
+    // la ejecución de la función se realiza de manera directa durante la hidratación del objeto.
+    const profile = serialize.unserialize(req.cookies.profile); 
+    res.send(`Hola de nuevo, ${profile.username}`);
+  } else {
+    res.send('Sin perfil');
+  }
+});
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Reemplazar 'node-serialize' por deserialización JSON estructurada nativa (JSON.parse),
+// y validar rigurosamente el esquema de salida utilizando bibliotecas de validación tipada como Zod.
+const express = require('express');
+const cookieParser = require('cookie-parser');
+const { z } = require('zod');
+const app = express();
+app.use(cookieParser());
+// BIEN: Definición de un esquema estricto de entrada de datos de sesión
+const ProfileSchema = z.object({
+  username: z.string().min(1).max(50),
+  role: z.enum(['user', 'manager'])
+});
+app.get('/dashboard', (req, res) => {
+  if (req.cookies.profile) {
+    try {
+      // JSON.parse no ejecuta funciones ni evalúa código dinámicamente
+      const rawProfile = JSON.parse(req.cookies.profile);
+      const profile = ProfileSchema.parse(rawProfile); // Validación estricta del esquema de datos
+      res.send(`Hola de nuevo, ${profile.username}`);
+    } catch (err) {
+      res.status(400).send('Payload de sesión inválido.');
+    }
+  } else {
+    res.send('Sin perfil');
+  }
+});
+PA-06-04-1066: Parsing Inseguro de Archivos YAML en Python con PyYAML usando yaml.load
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Prevención de llamadas a constructores del sistema mediante el bloqueo de cargadores con resolución polimórfica en payloads de configuración.
+Código Vulnerable (Python)
+Python
+# MAL: El cargador estándar (yaml.load) resuelve etiquetas YAML especiales (como '!!python/object/apply:subprocess.Popen')
+# que facilitan la instanciación de clases y subprocesos arbitrarios del entorno durante el parsing del documento.
+import yaml
+from flask import Flask, request
+app = Flask(__name__)
+@app.post('/api/upload-config')
+def upload_config():
+    yaml_data = request.data.decode('utf-8')
+    # Vulnerabilidad Crítica: Uso del Loader por defecto de PyYAML expuesto a inyección de constructores
+    config = yaml.load(yaml_data) 
+    return {"status": "Configuración cargada de forma insegura"}
+Código Optimizado (Python)
+Python
+# BIEN: Utilizar el cargador 'safe_load' de PyYAML, el cual bloquea por diseño la resolución de etiquetas
+# que contengan tipos y objetos dinámicos de Python, reduciendo el procesamiento a diccionarios y arrays básicos.
+import yaml
+from flask import Flask, request, jsonify
+app = Flask(__name__)
+@app.post('/api/upload-config')
+def upload_config():
+    yaml_data = request.data.decode('utf-8')
+    try:
+        # BIEN: safe_load restringe el análisis estrictamente a tipos de datos simples y seguros
+        config = yaml.safe_load(yaml_data)
+        # Validar la presencia exclusiva de llaves de negocio seguras
+        if not isinstance(config, dict) or 'app_name' not in config:
+            return jsonify({"error": "Formato de configuración inválido"}), 400
+        return jsonify({"status": "Configuración procesada de forma segura", "app": config['app_name']})
+    except yaml.YAMLError:
+        return jsonify({"error": "Error de sintaxis en archivo YAML"}), 400
+PA-06-04-1067: Deserialización XML Insegura en .NET usando BinaryFormatter
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Erradicación completa de serializadores obsoletos e inherentemente vulnerables en plataformas .NET modernas.
+Código Vulnerable (C#)
+C#
+// MAL: El uso de BinaryFormatter para deserializar flujos de bytes directamente desde un stream no confiable
+// no es seguro y no se puede mitigar de forma eficaz. Microsoft desaconseja explícitamente su uso
+// debido a la imposibilidad de filtrar de manera segura las llamadas internas que instancian tipos maliciosos.
+using System.IO;
+using System.Runtime.Serialization.Formatters.Binary;
+using Microsoft.AspNetCore.Http;
+public class BinaryPayloadProcessor
+{
+    public static object ProcessPayloadVulnerable(HttpContext context)
+    {
+        BinaryFormatter formatter = new BinaryFormatter();
+        // Vulnerable: Deserialización de bytes crudos con un motor inseguro por diseño
+        return formatter.Deserialize(context.Request.Body); 
+    }
+}
+Código Optimizado (C#)
+C#
+// BIEN: Utilizar serialización JSON estricta y segura (como System.Text.Json) con tipos explícitos de transferencia de datos (DTO).
+using System.IO;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
+public class UserSessionDto
+{
+    public string SessionId { get; set; }
+    public int UserId { get; set; }
+}
+public class BinaryPayloadProcessorSecure
+{
+    public static async Task<UserSessionDto> ProcessPayloadSecure(HttpContext context)
+    {
+        // BIEN: System.Text.Json no soporta polimorfismo dinámico por defecto y es inmune a ataques de BinaryFormatter
+        using (StreamReader reader = new StreamReader(context.Request.Body))
+        {
+            string rawJson = await reader.ReadToEndAsync();
+            var options = new JsonSerializerOptions
+            {
+                AllowTrailingCommas = false,
+                MaxDepth = 8 // Límite estricto de profundidad recursiva para evitar agotamiento de memoria
+            };
+            UserSessionDto session = JsonSerializer.Deserialize<UserSessionDto>(rawJson, options);
+            if (session == null || string.IsNullOrEmpty(session.SessionId))
+            {
+                throw new InvalidDataException("Los datos de la petición no son válidos.");
+            }
+            return session;
+        }
+    }
+}
+PA-06-04-1068: Inyección de Objetos en Ruby mediante Marshal.load
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Aseguramiento de datos de sesión persistidos contra inyección de cadenas de explotación de ActiveSupport.
+Código Vulnerable (Ruby)
+Ruby
+# MAL: Marshal es el serializador nativo de Ruby, el cual permite empaquetar objetos binarios complejos.
+# Cargar un stream binario de Marshal proveniente del cliente web permite restaurar clases arbitrarias
+# y ejecutar llamadas a llamadas internas destructivas mediante la manipulación lógicas de los ganchos de carga.
+require 'sinatra'
+require 'base64'
+get '/load_session' do
+  # El usuario provee la cookie codificada en Base64 directamente
+  raw_cookie = params[:session]
+  # Vulnerable: Deserialización binaria sin verificación de firmas ni filtro de clases
+  user_session = Marshal.load(Base64.decode64(raw_cookie))
+  "Sesión restaurada para: #{user_session.username}"
+end
+Código Optimizado (Ruby)
+Ruby
+# BIEN: Utilizar ActiveSupport::MessageEncryptor para garantizar el cifrado y firma criptográfica
+# del payload antes de procesar su lectura en el servidor, o usar serializadores JSON puros.
+require 'sinatra'
+require 'json'
+require 'active_support'
+# Clave de cifrado de alta entropía del backend
+SECRET_KEY = ENV['SECRET_KEY_BASE'] || "a_very_long_and_secure_random_key_of_64_bytes_for_aes_encryption_1234"
+get '/load_session' do
+  encrypted_cookie = params[:session]
+  begin
+    # BIEN: Se utiliza MessageEncryptor para asegurar que los datos no puedan ser manipulados por terceros
+    encryptor = ActiveSupport::MessageEncryptor.new(SECRET_KEY[0..31], cipher: 'aes-256-gcm')
+    # Desencriptado y verificación de firma atómica
+    decrypted_json = encryptor.decrypt_and_verify(encrypted_cookie)
+    # Parseo de datos planos seguro
+    session_data = JSON.parse(decrypted_json)
+    "Sesión restaurada de forma segura para: #{session_data['username']}"
+  rescue ActiveSupport::MessageEncryptor::InvalidMessage
+    status 401
+    "Payload de sesión corrupto o alterado de forma maliciosa"
+  end
+end
+PA-06-04-1069: Polimorfismo Inseguro en Jackson (Java) mediante la habilitación global de Default Typing
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Restricción estricta del árbol de herencia de clases autorizadas para deserialización polimórfica en APIs REST basadas en Spring.
+Código Vulnerable (Java)
+Java
+// MAL: Activar de manera global el mapeo polimórfico de Jackson usando 'enableDefaultTyping()'
+// instruye al parser a leer tipos incluidos en campos como "@class" del JSON.
+// Esto permite que se instancie cualquier clase presente en el entorno (ej. templates compilados).
+package com.governance.audit;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+public class CustomMapper {
+    public static ObjectMapper getVulnerableMapper() {
+        ObjectMapper mapper = new ObjectMapper();
+        // Vulnerable: Habilitación indiscriminada de tipado polimórfico global
+        mapper.enableDefaultTyping(); 
+        return mapper;
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Reemplazar el tipado global permisivo por la configuración de un validador estricto de tipos polimórficos
+// (PolymorphicTypeValidator) restringido explícitamente a tipos bajo control de la aplicación.
+package com.governance.audit;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.jsontype.BasicPolymorphicTypeValidator;
+import com.fasterxml.jackson.databind.jsontype.PolymorphicTypeValidator;
+public class CustomMapperSecure {
+    public static ObjectMapper getSecureMapper() {
+        ObjectMapper mapper = new ObjectMapper();
+        // BIEN: Creamos un validador que restringe explícitamente qué paquetes se pueden deserializar polimórficamente
+        PolymorphicTypeValidator validator = BasicPolymorphicTypeValidator.builder()
+                .allowIfBaseType("com.governance.audit.dto.interfaces.SafeBaseType") // Permite solo interfaces seguras
+                .allowIfSubType("com.governance.audit.dto.implementations")          // Permite solo implementaciones conocidas
+                .build();
+        // Activación del polimorfismo controlado usando el validador
+        mapper.activateDefaultTyping(validator, ObjectMapper.DefaultTyping.NON_FINAL);
+        return mapper;
+    }
+}
+PA-06-04-1070: Deserialización Insegura en C++ usando la librería Boost.Serialization
+Severidad: Alta
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Prevención de corrupción de memoria por instanciación polimórfica de flujos de datos no validados criptográficamente.
+Código Vulnerable (C++)
+C++
+// MAL: El programa C++ acepta un archivo plano binario proveniente del cliente
+// e inmediatamente inicializa un flujo de lectura 'boost::archive::binary_iarchive' para cargar la clase.
+// Al carecer de firma digital, el payload puede ser alterado para comprometer punteros de memoria o vtables.
+#include <fstream>
+#include <boost/archive/binary_iarchive.hpp>
+#include <boost/serialization/export.hpp>
+class UserSession {
+public:
+    std::string username;
+    int privilege_level;
+    template<class Archive>
+    void serialize(Archive & ar, const unsigned int version) {
+        ar & username;
+        ar & privilege_level;
+    }
+};
+void load_session_vulnerable(const std::string& filepath) {
+    std::ifstream ifs(filepath, std::ios::binary);
+    boost::archive::binary_iarchive ia(ifs);
+    UserSession session;
+    // Vulnerable: Se carga el objeto del disco sin validar si proviene de una fuente legítima o fue manipulado
+    ia >> session; 
+}
+Código Optimizado (C++)
+C++
+// BIEN: Implementar verificación de integridad y autenticación del archivo (HMAC-SHA256)
+// antes de inicializar la lectura o usar formatos estructurados sin polimorfismo dinámico (como FlatBuffers).
+#include <fstream>
+#include <vector>
+#include <stdexcept>
+#include <openssl/hmac.h>
+#include <boost/archive/binary_iarchive.hpp>
+// Función para validar la firma HMAC del archivo binario antes de procesarlo
+bool verify_file_hmac(const std::string& filepath, const std::vector<unsigned char>& key) {
+    std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
+    std::streamsize size = ifs.tellg();
+    if (size < 32) return false; // El archivo debe contener al menos la firma de 32 bytes de SHA256
+    ifs.seekg(0, std::ios::beg);
+    std::vector<unsigned char> file_data(size - 32);
+    std::vector<unsigned char> stored_signature(32);
+    ifs.read(reinterpret_cast<char*>(file_data.data()), file_data.size());
+    ifs.read(reinterpret_cast<char*>(stored_signature.data()), 32);
+    unsigned int sig_len = 32;
+    std::vector<unsigned char> computed_signature(32);
+    HMAC(EVP_sha256(), key.data(), key.size(), file_data.data(), file_data.size(), computed_signature.data(), &sig_len);
+    // Comparación en tiempo constante para mitigar ataques de canal lateral (Timing Attacks)
+    return CRYPTO_memcmp(stored_signature.data(), computed_signature.data(), 32) == 0;
+}
+void load_session_secure(const std::string& filepath, const std::vector<unsigned char>& hmac_key) {
+    // BIEN: Validamos la firma HMAC del archivo binario antes de instanciar o deserializar el archivo
+    if (!verify_file_hmac(filepath, hmac_key)) {
+        throw std::runtime_error("Firma digital del archivo de sesión inválida. Operación cancelada.");
+    }
+    std::ifstream ifs(filepath, std::ios::binary);
+    boost::archive::binary_iarchive ia(ifs);
+    UserSession session;
+    ia >> session; // BIEN: Proceso seguro bajo garantía de origen y no-repudio del payload
+}
+PA-06-04-1071: Deserialización Insegura en Java usando XMLDecoder
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Bloqueo absoluto de inyecciones de código reflexivo y llamadas a métodos arbitrarios definidos en esquemas XML.
+Código Vulnerable (Java)
+Java
+// MAL: XMLDecoder de Java reconstruye componentes basándose en la especificación explícita de llamadas reflexivas
+// contenidas en las etiquetas del documento XML entrante, facilitando la ejecución de comandos.
+package com.governance.audit;
+import java.beans.XMLDecoder;
+import java.io.*;
+import javax.servlet.http.*;
+public class XmlServlet extends HttpServlet {
+    protected void doPost(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        // Un XML manipulado puede definir una etiqueta de tipo <object class="java.lang.ProcessBuilder">
+        // que ejecute comandos inmediatamente al llamar a readObject().
+        XMLDecoder decoder = new XMLDecoder(request.getInputStream());
+        Object result = decoder.readObject(); // Vulnerabilidad Crítica de ejecución reflexiva de beans
+        decoder.close();
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Eliminar por completo el uso de XMLDecoder de la aplicación.
+// En su lugar, parsear el payload XML utilizando Jackson XML Mapper con un DTO estricto libre de tipado dinámico.
+package com.governance.audit;
+import com.fasterxml.jackson.dataformat.xml.XmlMapper;
+import java.io.*;
+import javax.servlet.http.*;
+// Definición estricta del DTO seguro
+class SystemConfigDto {
+    public String settingName;
+    public int settingValue;
+}
+public class XmlServletSecure extends HttpServlet {
+    protected void doPost(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        // BIEN: XmlMapper de Jackson mapea los campos planos a un DTO estricto e impide cualquier ejecución reflexiva de beans
+        XmlMapper xmlMapper = new XmlMapper();
+        try (InputStream is = request.getInputStream()) {
+            SystemConfigDto config = xmlMapper.readValue(is, SystemConfigDto.class);
+            response.getWriter().println("Configuración de negocio deserializada de forma segura.");
+        } catch (Exception e) {
+            response.setStatus(400);
+            response.getWriter().println("Error en la estructura del documento XML.");
+        }
+    }
+}
+PA-06-04-1072: Deserialización Insegura en Ruby usando la librería YAML con clases arbitrarias
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Mitigación de llamadas a procesos del sistema operativo por inyección de tags de clase en Psych.
+Código Vulnerable (Ruby)
+Ruby
+# MAL: El método 'YAML.load' de Ruby (utilizando el motor de parseo Psych por debajo) de forma predeterminada
+# en versiones anteriores mapea y deserializa clases complejas declaradas en el archivo de texto usando sintaxis de tags.
+# Un atacante puede inyectar objetos destructivos usando clases como 'Gem::Installer' u 'ActiveSupport::Deprecation'.
+require 'yaml'
+def process_user_report(yaml_string)
+  # Vulnerable: Permite la instanciación de cualquier clase cargada en el motor de ejecución
+  config = YAML.load(yaml_string) 
+  return config
+end
+Código Optimizado (Ruby)
+Ruby
+# BIEN: Utilizar obligatoriamente el método 'YAML.safe_load' (o especificar explícitamente clases autorizadas
+# mediante listas blancas) para impedir la instanciación accidental de objetos del sistema.
+require 'yaml'
+def process_user_report_secure(yaml_string)
+  begin
+    # BIEN: safe_load solo deserializa tipos estándar (Array, Hash, String, Numeric)
+    # y arrojará una excepción si se intenta definir un tipo polimórfico personalizado.
+    config = YAML.safe_load(yaml_string, permitted_classes: [])
+    return config
+  rescue Psych::DisallowedClass => e
+    # Log de alerta de seguridad para los sistemas de telemetría
+    log_security_event("Intento de inyección de clases no permitidas: #{e.message}")
+    raise "Error en el formato de configuración de entrada"
+  end
+end
+def log_security_event(msg)
+  puts "[SECURITY ALERT] #{msg}"
+end
+PA-06-04-1073: Deserialización Insegura en Python con el módulo shelve
+Severidad: Alta
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Garantizar la inmutabilidad lógica de la persistencia basada en llaves-valores reduciendo el procesamiento de objetos binarios locales.
+Código Vulnerable (Python)
+Python
+# MAL: El módulo 'shelve' utiliza por debajo serialización con pickle para almacenar objetos de Python en un motor dbm.
+# Si el backend abre un archivo de base de datos provisto de forma directa desde una interfaz de carga,
+# se ejecutarán los exploits de pickle de forma automática al acceder a las claves.
+import shelve
+from flask import Flask, request
+app = Flask(__name__)
+@app.post('/api/import-database')
+def import_db():
+    db_file_path = "/tmp/uploaded_db.db"
+    # Suponiendo que el cliente de red subió el archivo de base de datos localmente...
+    # Vulnerable: Al abrir el archivo de base de datos no confiable con shelve, se ejecutan payloads de pickle
+    with shelve.open(db_file_path) as db:
+        data = db.get('user_preferences')
+    return {"status": "Base de datos importada"}
+Código Optimizado (Python)
+Python
+# BIEN: Descartar por completo el almacenamiento mediante pickle/shelve de datos estructurados de entrada.
+# En su lugar, importar un archivo JSON estructurado de forma secuencial y persistirlo en una base de datos relacional parametrizada.
+import json
+import sqlite3
+from flask import Flask, request, jsonify
+app = Flask(__name__)
+@app.post('/api/import-database')
+def import_db_secure():
+    try:
+        # BIEN: La entrada es JSON en texto plano, inmune a la ejecución de código por deserialización de clases
+        raw_data = request.data.decode('utf-8')
+        uploaded_json = json.loads(raw_data)
+        if not isinstance(uploaded_json, dict):
+            return jsonify({"error": "Formato inválido"}), 400
+        # Almacenamiento seguro en SQLite parametrizada
+        conn = sqlite3.connect('/var/lib/app/secure.db')
+        cursor = conn.cursor()
+        # Inserción controlada e inmune a vulnerabilidades de deserialización binaria
+        for key, val in uploaded_json.items():
+            cursor.execute(
+                "INSERT OR REPLACE INTO preferences (pref_key, pref_value) VALUES (?, ?)", 
+                (str(key), str(val))
+            )
+        conn.commit()
+        conn.close()
+        return jsonify({"status": "Datos importados de forma segura"})
+    except (json.JSONDecodeError, sqlite3.Error) as e:
+        return jsonify({"error": "Error procesando el payload de configuración"}), 400
+PA-06-04-1074: Deserialización de JSON en Go con interfaces vacías y reflexión dinámica
+Severidad: Media
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Garantizar que los modelos lógicos utilicen tipos fuertes definidos en tiempo de compilación antes del procesamiento reflexivo de sus atributos.
+Código Vulnerable (Go)
+Go
+// MAL: Deserializar un payload JSON en un mapa con valor interface vacía (map[string]interface{})
+// y de forma posterior inicializar reflect para ejecutar métodos sobre el tipo determinado de forma dinámica.
+// Esto evade las garantías del compilador de Go y puede provocar pánicos de runtime o ejecuciones de métodos no controladas.
+package main
+import (
+"encoding/json"
+"fmt"
+"net/http"
+"reflect"
+)
+type Executor struct{}
+func (e *Executor) Run() { fmt.Println("Ejecución de rutina de control...") }
+func HandleVulnerable(w http.ResponseWriter, r *http.Request) {
+var payload map[string]interface{}
+_ = json.NewDecoder(r.Body).Decode(&payload)
+// Se busca ejecutar dinámicamente un método llamado de la misma manera que indique un campo en el JSON
+methodName := payload["target_method"].(string)
+executor := &Executor{}
+meth := reflect.ValueOf(executor).MethodByName(methodName)
+// Vulnerable: Si la firma o el método no existen o apuntan a llamadas internas de pánico, colapsa el servicio
+meth.Call(nil) 
+}
+Código Optimizado (Go)
+Go
+// BIEN: Vinculación a un struct cerrado, verificando la firma de métodos y erradicando la resolución reflexiva
+// directa a través de strings enviados por el cliente.
+package main
+import (
+"encoding/json"
+"net/http"
+)
+type UserRequest struct {
+// Definimos estrictamente los campos permitidos en tiempo de compilación
+Action string `json:"action"`
+}
+func HandleSecure(w http.ResponseWriter, r *http.Request) {
+var req UserRequest
+// BIEN: Decodificar el JSON estrictamente a una estructura cerrada sin reflexión de variables arbitrarias
+err := json.NewDecoder(r.Body).Decode(&req)
+if err != nil {
+http.Error(w, "JSON inválido", http.StatusBadRequest)
+return
+}
+// BIEN: Lógica determinista usando sentencias switch cerradas para invocar de forma manual las rutinas autorizadas
+switch req.Action {
+case "process_payment":
+ExecutePaymentRoute()
+case "update_profile":
+ExecuteProfileUpdateRoute()
+default:
+http.Error(w, "Acción o método no autorizado en el sistema", http.StatusForbidden)
+}
+}
+func ExecutePaymentRoute()     {}
+func ExecuteProfileUpdateRoute() {}
+PA-06-04-1075: Procesamiento de Sesiones Serializadas en PHP sin Clave de Firma Unificada
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Garantizar la autenticidad del origen de las sesiones serializadas persistidas de forma externa mediante validación criptográfica simétrica.
+Código Vulnerable (PHP)
+PHP
+// MAL: Leer de forma directa payloads serializados de un backend remoto (como Redis o Base de Datos)
+// que son poblados por el cliente HTTP, sin validar si el origen de datos intermedio fue comprometido.
+// Si un atacante inyecta una sesión serializada en la base de datos, PHP la deserializará sin verificación.
+namespace App\Session;
+class DatabaseSessionProvider {
+    private $pdo;
+    public function loadSession($sessionId) {
+        $stmt = $this->pdo->prepare("SELECT data FROM sessions WHERE id = :id");
+        $stmt->execute(['id' => $sessionId]);
+        $rawSession = $stmt->fetchColumn();
+        // Vulnerable: Se asume que el valor en base de datos es 100% seguro y no ha sido alterado de forma directa en el motor
+        return unserialize($rawSession); 
+    }
+}
+Código Optimizado (PHP)
+PHP
+// BIEN: Firmar criptográficamente (HMAC-SHA256) todo payload serializado antes de almacenarlo o transmitirlo,
+// y verificar la coincidencia de dicha firma antes de proceder con el proceso de deserialización nativo.
+namespace App\Session;
+class DatabaseSessionProviderSecure {
+    private $pdo;
+    private $secretKey; // Clave secreta persistida en vault o variables de entorno del servidor
+    public function __construct($pdo, $secretKey) {
+        $this->pdo = $pdo;
+        $this->secretKey = $secretKey;
+    }
+    public function loadSession($sessionId) {
+        $stmt = $this->pdo->prepare("SELECT data FROM sessions WHERE id = :id");
+        $stmt->execute(['id' => $sessionId]);
+        $payload = $stmt->fetchColumn();
+        if (!$payload) {
+            return null;
+        }
+        // Se espera el formato: "firma_hmac:datos_serializados"
+        $parts = explode(':', $payload, 2);
+        if (count($parts) !== 2) {
+            throw new \Exception("Formato del payload de sesión inválido.");
+        }
+        list($signature, $serializedData) = $parts;
+        // BIEN: Cálculo estricto del hash coincidente para validar el origen seguro del payload
+        $expectedSignature = hash_hmac('sha256', $serializedData, $this->secretKey);
+        if (!hash_equals($expectedSignature, $signature)) {
+            // Mitigación de inyecciones maliciosas de alteración directa en base de datos o almacenamiento en caché
+            throw new \SecurityException("Intento de manipulación de integridad detectado en la sesión.");
+        }
+        // BIEN: Solo deserializamos el objeto si pasó con éxito la verificación criptográfica
+        return unserialize($serializedData, ['allowed_classes' => ['App\UserSession']]);
+    }
+}
+PA-06-04-1076: Deserialización Insegura de JSON en Java con Fastjson (AutoType habilitado)
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Mitigación de Ejecución Remota de Código (RCE) en servicios que utilicen el motor de serialización Fastjson mediante la desactivación de metadatos dinámicos.
+Código Vulnerable (Java)
+Java
+// MAL: Habilitar de manera global la propiedad "AutoTypeSupport" en Fastjson. Esto le indica a la biblioteca
+// que procese propiedades del JSON como "@type" para cargar clases en runtime de forma dinámica,
+// lo que ha facilitado históricamente múltiples CVEs de RCE masivos.
+package com.governance.audit;
+import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson.parser.ParserConfig;
+public class FastJsonVulnerable {
+    public static void initializeVulnerableParser(String incomingJson) {
+        // Habilita el mapeo polimórfico inseguro de forma global
+        ParserConfig.getGlobalInstance().setAutoTypeSupport(true); 
+        // Vulnerable: Fastjson cargará y ejecutará código de la clase maliciosa inyectada en el JSON
+        Object obj = JSON.parseObject(incomingJson, Object.class);
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Desactivar por completo el soporte de AutoType en Fastjson, configurar un validador seguro de clases permitidas
+// (SafeMode) o utilizar librerías alternativas con tipado estático cerrado (como Gson).
+package com.governance.audit;
+import com.alibaba.fastjson.JSON;
+import com.alibaba.fastjson.parser.ParserConfig;
+import com.governance.audit.dto.UserProfileDto;
+public class FastJsonSecure {
+    public static void initializeSecureParser(String incomingJson) {
+        // BIEN: Activar de forma global el modo seguro (SafeMode), el cual bloquea completamente AutoType
+        // independientemente de las propiedades enviadas en el JSON
+        ParserConfig.getGlobalInstance().setSafeMode(true);
+        // BIEN: Especificar una clase DTO estricta de destino en lugar de usar Object.class
+        UserProfileDto userProfile = JSON.parseObject(incomingJson, UserProfileDto.class);
+    }
+}
+PA-06-04-1077: Inyección de Objetos en Perl usando Storable::thaw
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Prevención de inyección de clases y ejecución de rutinas mediante la desactivación del cargador nativo binario de Perl.
+Código Vulnerable (Perl)
+Perl
+# MAL: El módulo 'Storable' de Perl serializa y deserializa estructuras de datos en flujos binarios.
+# Al invocar el método 'thaw' con flujos de bytes no validados, es posible restaurar clases arbitrarias
+# y ejecutar de forma directa código arbitrario mediante destructores 'DESTROY' inyectados en la jerarquía.
+use strict;
+use warnings;
+use CGI;
+use Storable qw(thaw);
+use MIME::Base64;
+my $q = CGI->new;
+my $session_cookie = $q->cookie('session_data');
+if ($session_cookie) {
+    my $frozen_data = decode_base64($session_cookie);
+    # Vulnerabilidad Crítica: Deserialización de bytes crudos provenientes de cookies no confiables
+    my $session_obj = thaw($frozen_data); 
+    print "Hola, " . $session_obj->{username};
+}
+Código Optimizado (Perl)
+Perl
+# BIEN: Reemplazar el almacenamiento nativo de Storable por un serializador plano estructurado en JSON.
+# Utilizar la librería JSON::XS que no soporta polimorfismo dinámico para evitar la inyección de objetos en memoria.
+use strict;
+use warnings;
+use CGI;
+use JSON::XS;
+use MIME::Base64;
+my $q = CGI->new;
+my $session_cookie = $q->cookie('session_data');
+if ($session_cookie) {
+    my $json_data = decode_base64($session_cookie);
+    # Eval para capturar de forma atómica excepciones de sintaxis JSON
+    my $session_obj = eval { decode_json($json_data) };
+    if ($@) {
+        print $q->header(-status => '400 Bad Request');
+        print "Error de validación en los datos de sesión.";
+        exit;
+    }
+    # Validación explícita de campos estructurados
+    if (ref($session_obj) eq 'HASH' && exists $session_obj->{username}) {
+        print "Hola de nuevo, " . $session_obj->{username};
+    } else {
+        print $q->header(-status => '400 Bad Request');
+        print "Estructura de datos corrupta.";
+    }
+}
+PA-06-04-1078: Deserialización Insegura en .NET usando SoapFormatter
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Eliminación de formateadores SOAP polimórficos vulnerables a la inyección de tipos.
+Código Vulnerable (C#)
+C#
+// MAL: SoapFormatter es un serializador heredado altamente vulnerable en el ecosistema .NET.
+// No se debe utilizar para procesar datos que provengan de fuentes que no sean 100% confiables,
+// ya que permite la inicialización y ejecución del flujo de control de clases maliciosas del sistema.
+using System.IO;
+using System.Runtime.Serialization.Formatters.Soap;
+using Microsoft.AspNetCore.Http;
+public class SoapDataHandler
+{
+    public static object ProcessSoapPayload(HttpContext context)
+    {
+        SoapFormatter formatter = new SoapFormatter();
+        // Vulnerable: Deserialización directa desde el body del request HTTP
+        return formatter.Deserialize(context.Request.Body); 
+    }
+}
+Código Optimizado (C#)
+C#
+// BIEN: Descartar por completo el uso de formateadores SOAP heredados y utilizar Web APIs estructuradas
+// con serialización estricta mediante JSON sobre estructuras de transferencia de datos definidas.
+using System.IO;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
+public class EnterpriseConfigDto
+{
+    public string ConfigurationKey { get; set; }
+    public string ConfigurationValue { get; set; }
+}
+public class SoapDataHandlerSecure
+{
+    public static async Task<EnterpriseConfigDto> ProcessSoapPayloadSecure(HttpContext context)
+    {
+        using (StreamReader reader = new StreamReader(context.Request.Body))
+        {
+            string rawJson = await reader.ReadToEndAsync();
+            // BIEN: System.Text.Json no admite ni mapea tipos de clases polimórficas dinámicas de forma predeterminada
+            EnterpriseConfigDto secureConfig = JsonSerializer.Deserialize<EnterpriseConfigDto>(rawJson);
+            if (secureConfig == null || string.IsNullOrEmpty(secureConfig.ConfigurationKey))
+            {
+                throw new InvalidDataException("Los datos de configuración no cumplen el esquema de seguridad.");
+            }
+            return secureConfig;
+        }
+    }
+}
+PA-06-04-1079: Deserialización de JSON en Python con jsonpickle sin Restricciones
+Severidad: Crítica
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Control de la resolución de módulos y namespaces en Python a través de metadatos deserializados de forma dinámica.
+Código Vulnerable (Python)
+Python
+# MAL: La librería 'jsonpickle' extiende el formato JSON estándar agregando metadatos para recrear objetos
+# complejos mediante la propiedad "py/object". Al recibir un JSON directo del usuario sin configurar restricciones,
+# jsonpickle importará e instanciará cualquier clase de Python presente en las dependencias.
+import jsonpickle
+from flask import Flask, request
+app = Flask(__name__)
+@app.post('/api/process-state')
+def process_state():
+    user_payload = request.data.decode('utf-8')
+    # Vulnerable: Deserialización polimórfica sin lista blanca de tipos
+    user_state = jsonpickle.decode(user_payload) 
+    return {"status": "Estado de la sesión recuperado con éxito"}
+Código Optimizado (Python)
+Python
+# BIEN: Utilizar el serializador nativo 'json' de Python para garantizar que únicamente se procesen tipos
+# estructurados de datos primitivos (str, int, float, dict, list), bloqueando la instanciación de clases dinámicas.
+import json
+from flask import Flask, request, jsonify
+from pydantic import BaseModel, ValidationError
+app = Flask(__name__)
+# Definición del esquema estricto de entrada mediante Pydantic
+class UserStateDto(BaseModel):
+    user_id: int
+    current_step: str
+    metadata: dict
+@app.post('/api/process-state')
+def process_state_secure():
+    try:
+        user_payload = request.data.decode('utf-8')
+        # BIEN: El módulo json estándar mapea estrictamente a tipos básicos sin instanciar objetos complejos
+        raw_dict = json.loads(user_payload)
+        # Validación robusta del esquema de datos entrantes
+        user_state = UserStateDto(**raw_dict)
+        return jsonify({"status": "Estado verificado", "user_id": user_state.user_id})
+    except (json.JSONDecodeError, ValidationError) as e:
+        return jsonify({"error": "Payload de estado de sesión inválido o corrupto"}), 400
+PA-06-04-1080: Deserialización Insegura en Java usando Kryo sin Registro Obligatorio de Clases
+Severidad: Alta
+Mapeo CWE: CWE-502 (Deserialization of Untrusted Data)
+Métricas Operacionales: Garantizar que únicamente las clases debidamente registradas y auditadas puedan ser procesadas en microservicios o clusters de datos distribuidos.
+Código Vulnerable (Java)
+Java
+// MAL: Desactivar la validación de registro en Kryo (setRegistrationRequired(false)) instruye al motor
+// a serializar y deserializar clases dinámicas mapeadas por nombre de clase directo.
+// Si el stream de bytes es comprometido o proviene de una interfaz de carga, un atacante inyectará clases maliciosas.
+package com.governance.audit;
+import com.esotericsoftware.kryo.Kryo;
+import com.esotericsoftware.kryo.io.Input;
+import java.io.InputStream;
+public class KryoSerializationHandler {
+    public Object deserializeFromNetwork(InputStream inputStream) {
+        Kryo kryo = new Kryo();
+        // Vulnerable: Permite deserializar cualquier tipo de clase enviada en el flujo binario
+        kryo.setRegistrationRequired(false); 
+        try (Input input = new Input(inputStream)) {
+            return kryo.readClassAndObject(input);
+        }
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Configurar obligatoriamente "setRegistrationRequired(true)" en el serializador Kryo
+// y registrar de manera explícita cada una de las clases de negocio autorizadas para la deserialización binaria.
+package com.governance.audit;
+import com.esotericsoftware.kryo.Kryo;
+import com.esotericsoftware.kryo.io.Input;
+import com.governance.audit.dto.KryoSessionDto;
+import java.io.InputStream;
+public class KryoSerializationHandlerSecure {
+    public Object deserializeFromNetworkSecure(InputStream inputStream) {
+        Kryo kryo = new Kryo();
+        // BIEN: Forzar a Kryo a rechazar de manera atómica cualquier clase que no haya sido previamente registrada
+        kryo.setRegistrationRequired(true);
+        // Registro explícito y controlado de las clases permitidas
+        kryo.register(KryoSessionDto.class, 101);
+        kryo.register(java.util.ArrayList.class, 102);
+        try (Input input = new Input(inputStream)) {
+            return kryo.readClassAndObject(input);
+        } catch (Exception ex) {
+            throw new IllegalArgumentException("Error de deserialización binaria: tipo no reconocido.");
+        }
+    }
+}

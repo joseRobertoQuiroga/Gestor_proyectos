@@ -1,0 +1,897 @@
+﻿BANCO DE CONOCIMIENTO RAG - AUDITORÍA DE CÓDIGO AVANZADA
+DOMINIO 6: VALIDACIÓN DE DATOS, SANITIZACIÓN Y MANEJO DE ENTRADAS DE USUARIO
+Subdominio 6.3: Asignación Masiva Insegura (Mass Assignment / Overposting) en Modelos de Datos de Entrada (Puntos 1041 a 1060)
+Contexto y Detalle Técnico General del Subdominio
+La vulnerabilidad de Asignación Masiva (Mass Assignment) u Overposting ocurre cuando un framework de desarrollo o un motor de mapeo objeto-relacional (ORM) vincula de forma automática los parámetros provenientes del cliente HTTP (habitualmente payloads JSON o inputs de formularios) directamente con propiedades internas de modelos o registros de la base de datos. Si el sistema no implementa un mecanismo de filtrado estricto (como Data Transfer Objects - DTOs, interfaces de validación rígidas, o configuración de esquemas permisivos restringidos), un atacante puede inyectar parámetros maliciosos adicionales en el cuerpo de la petición.
+Esto le permite modificar campos sensibles que no deberían ser manipulables directamente por el usuario (como roles de seguridad, privilegios administrativos, balances financieros, identificadores de tenant, o marcas de estado de aprobación), lo que compromete gravemente la lógica de negocio y propicia escaladas horizontales y verticales de privilegios. El foco de auditoría es verificar la desconexión total entre el esquema físico/lógico de persistencia y las estructuras de enlace expuestas en el pipeline de transporte.
+PA-06-03-1041: Vinculación Directa en NestJS sin Validación de Lista Blanca (Whitelist) en Class-Validator
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Prevención de inyección de atributos de infraestructura (como roles, estados de cuenta o IDs) a través del pipeline de deserialización global de NestJS.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: Al no tener configurada la opción "whitelist" en el ValidationPipe global,
+// NestJS deserializará cualquier propiedad enviada en el body, mapeándola directamente
+// a la entidad de la base de datos a través de 'Object.assign' o propagándola al servicio.
+import { Controller, Post, Body } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { User } from './user.entity';
+@Controller('users')
+export class UserController {
+  constructor(
+    @InjectRepository(User)
+    private readonly userRepository: Repository<User>,
+  ) {}
+  @Post('profile')
+  async updateProfile(@Body() payload: any) {
+    // Si el payload contiene { "role": "ADMIN" }, el ORM persistirá la escalada de privilegios
+    return this.userRepository.save(payload);
+  }
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Uso obligatorio de ValidationPipe con 'whitelist: true' y 'forbidNonWhitelisted: true'
+// junto con la definición estricta de un DTO con decoradores de class-validator.
+import { Controller, Post, Body, UsePipes, ValidationPipe } from '@nestjs/common';
+import { InjectRepository } from '@nestjs/typeorm';
+import { Repository } from 'typeorm';
+import { User } from './user.entity';
+import { UpdateProfileDto } from './dto/update-profile.dto';
+@Controller('users')
+export class UserController {
+  constructor(
+    @InjectRepository(User)
+    private readonly userRepository: Repository<User>,
+  ) {}
+  @Post('profile')
+  @UsePipes(new ValidationPipe({ 
+    whitelist: true,            // Remueve automáticamente cualquier propiedad no decorada en el DTO
+    forbidNonWhitelisted: true, // Lanza una excepción 400 si se envían propiedades no autorizadas
+    transform: true 
+  }))
+  async updateProfile(@Body() updateDto: UpdateProfileDto) {
+    // Solo las propiedades validadas en UpdateProfileDto (ej. firstName, lastName) serán procesadas
+    return this.userRepository.save(updateDto);
+  }
+}
+PA-06-03-1042: Overposting en ASP.NET Core mediante Vinculación Directa de Entidades de Entity Framework (EF Core)
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Reducción a 0% del riesgo de modificación accidental de campos autogenerados, llaves foráneas o propiedades críticas como IsAdmin.
+Código Vulnerable (C#)
+C#
+// MAL: El controlador acepta directamente la entidad de persistencia del ORM 'UserProfile' como parámetro.
+// Un atacante puede enviar un JSON con "IsAdministrator": true e influir en el estado de seguridad.
+using Microsoft.AspNetCore.Mvc;
+using MyCompany.Models;
+[ApiController]
+[Route("api/[controller]")]
+public class ProfileController : ControllerBase
+{
+    private readonly MyDbContext _context;
+    public ProfileController(MyDbContext context) => _context = context;
+    [HttpPost("update")]
+    public async Task<IActionResult> UpdateProfile([FromBody] UserProfile profile)
+    {
+        _context.UserProfiles.Update(profile);
+        await _context.SaveChangesAsync();
+        return Ok(profile);
+    }
+}
+Código Optimizado (C#)
+C#
+// BIEN: Se expone exclusivamente un Input DTO / ViewModel. Los datos del DTO se copian
+// de forma controlada a la entidad cargada desde el contexto antes de la persistencia.
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using MyCompany.Models;
+public class ProfileUpdateDto
+{
+    public string DisplayName { get; set; }
+    public string Bio { get; set; }
+}
+[ApiController]
+[Route("api/[controller]")]
+public class ProfileController : ControllerBase
+{
+    private readonly MyDbContext _context;
+    public ProfileController(MyDbContext context) => _context = context;
+    [HttpPost("update")]
+    public async Task<IActionResult> UpdateProfile([FromBody] ProfileUpdateDto dto)
+    {
+        // En una aplicación real, el User.Id se obtiene de forma segura del contexto del token JWT
+        var userId = GetCurrentUserId(); 
+        var userProfile = await _context.UserProfiles.FirstOrDefaultAsync(u => u.Id == userId);
+        if (userProfile == null) return NotFound();
+        // Mapeo selectivo y explícito de campos permitidos
+        userProfile.DisplayName = dto.DisplayName;
+        userProfile.Bio = dto.Bio;
+        await _context.SaveChangesAsync();
+        return Ok(userProfile);
+    }
+}
+PA-06-03-1043: Omisión de Strong Parameters en Ruby on Rails mediante permit!
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Erradicación del uso inapropiado de wildcards de permisos dinámicos en los controladores de la aplicación Rails.
+Código Vulnerable (Ruby)
+Ruby
+# MAL: El uso de 'permit!' sobre los parámetros del controlador desactiva por completo la protección de Strong Parameters, 
+# permitiendo que cualquier atributo enviado sea asignado de forma masiva (overposting) al modelo de Active Record.
+class UsersController < ApplicationController
+  def update
+    @user = User.find(params[:id])
+    if @user.update(params[:user].permit!) # Vulnerable: abre las puertas a modificar 'role', 'billing_status', etc.
+      render json: @user
+    else
+      render json: @user.errors, status: :unprocessable_entity
+    end
+  end
+end
+Código Optimizado (Ruby)
+Ruby
+# BIEN: Especificar estrictamente los atributos modificables mediante Strong Parameters
+# permitiendo única y exclusivamente campos seguros en la lista blanca de asignación masiva.
+class UsersController < ApplicationController
+  def update
+    @user = User.find(params[:id])
+    if @user.update(user_update_params)
+      render json: @user
+    else
+      render json: @user.errors, status: :unprocessable_entity
+    end
+  end
+  private
+  # Solo se permite actualizar :first_name, :last_name y :avatar_url
+  def user_update_params
+    params.require(:user).permit(:first_name, :last_name, :avatar_url)
+  end
+end
+PA-06-03-1044: Exposición e Inyección de Atributos de Solo Lectura en Django REST Framework (DRF)
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Garantizar la inmutabilidad de estados del modelo en el backend al deserializar payloads JSON externos.
+Código Vulnerable (Python)
+Python
+# MAL: El serializador expone implícitamente todos los campos del modelo, incluyendo atributos sensibles
+# como 'is_active', 'is_superuser' o 'role', permitiendo que sean inyectados y actualizados en métodos PUT/PATCH.
+from rest_framework import serializers
+from django.contrib.auth.models import User
+class UserSerializerVulnerable(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = '__all__' # Expone todos los atributos internos de persistencia
+Código Optimizado (Python)
+Python
+# BIEN: Definir estrictamente campos seguros para escritura (read_only_fields)
+# o limitar explícitamente los campos modificables expuestos por el serializador.
+from rest_framework import serializers
+from django.contrib.auth.models import User
+class UserSerializerSecure(serializers.ModelSerializer):
+    class Meta:
+        model = User
+        fields = ['first_name', 'last_name', 'email', 'is_active', 'is_superuser']
+        # Bloqueo total de escritura para campos de autorización y seguridad
+        read_only_fields = ['is_active', 'is_superuser'] 
+    def update(self, instance, validated_data):
+        # Asegura que incluso si llegan variables no declaradas, solo se procesen los campos validados
+        return super().update(instance, validated_data)
+PA-06-03-1045: Atributo $guarded Vacío o $fillable Demasiado Permisivo en Modelos Eloquent de Laravel
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Prevención de inyección masiva en métodos create() y update() del ORM Eloquent.
+Código Vulnerable (PHP)
+PHP
+<?php
+namespace App\Models;
+use Illuminate\Database\Eloquent\Model;
+class User extends Model
+{
+    // MAL: Definir un array $guarded vacío expone la totalidad de las columnas de la tabla de base de datos
+    // a la hidratación masiva, anulando la protección integrada de Laravel frente a ataques de Overposting.
+    protected $guarded = []; 
+}
+// Inyección crítica en el controlador:
+// User::create($request->all()); // Si el payload incluye 'is_admin' => 1, se insertará como administrador.
+Código Optimizado (PHP)
+PHP
+<?php
+namespace App\Models;
+use Illuminate\Database\Eloquent\Model;
+class User extends Model
+{
+    // BIEN: Definición granular de atributos explícitamente rellenables ($fillable)
+    // para restringir las mutaciones en base de datos a los campos de negocio seguros.
+    protected $fillable = [
+        'first_name',
+        'last_name',
+        'phone_number'
+    ];
+}
+// En el controlador, siempre es buena práctica filtrar adicionalmente la entrada de forma determinista:
+// $validated = $request->validate([
+//     'first_name' => 'required|string|max:255',
+//     'last_name' => 'required|string|max:255',
+//     'phone_number' => 'nullable|string',
+// ]);
+// User::create($validated);
+PA-06-03-1046: Actualización Insegura en Express con Sequelize mediante Omisión de la Opción fields
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Restricción estricta de las columnas físicas de SQL afectadas por operaciones de actualización en entornos Node.js.
+Código Vulnerable (JavaScript/Node.js)
+JavaScript
+// MAL: El método update de Sequelize se ejecuta pasando directamente el objeto de la petición (req.body).
+// Si el esquema de base de datos contiene atributos de auditoría o control de saldo, el cliente los modificará libremente.
+const { User } = require('../models');
+async function updateProfileVulnerable(req, res) {
+  try {
+    const userId = req.user.id;
+    await User.update(req.body, { where: { id: userId } });
+    return res.status(200).json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+}
+Código Optimizado (JavaScript/Node.js)
+JavaScript
+// BIEN: Uso de la propiedad 'fields' en las opciones de actualización del modelo Sequelize
+// para definir estrictamente las columnas SQL autorizadas a cambiar en runtime.
+const { User } = require('../models');
+async function updateProfileSecure(req, res) {
+  try {
+    const userId = req.user.id;
+    // Solo permitimos mutaciones en 'displayName' y 'avatarUrl'
+    const allowedFields = ['displayName', 'avatarUrl'];
+    await User.update(req.body, { 
+      where: { id: userId },
+      fields: allowedFields // Protege el resto de campos (ej. balance, role_id) de cualquier inyección
+    });
+    return res.status(200).json({ success: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+}
+PA-06-03-1047: Deserialización de Jackson en Spring Boot sin Anotaciones de Descarte de Propiedades
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Bloqueo de la deserialización de campos sensibles del modelo en APIs REST construidas sobre Spring Web.
+Código Vulnerable (Java)
+Java
+// MAL: La entidad de persistencia JPA se expone directamente en el controlador REST.
+// Jackson mapeará dinámicamente cualquier propiedad JSON de la petición (como 'systemRole')
+// a la propiedad correspondiente en la clase Java.
+package com.governance.audit;
+import javax.persistence.*;
+@Entity
+@Table(name = "accounts")
+public class UserAccount {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    public Long id;
+    public String fullName;
+    public String email;
+    public String systemRole; // Atributo sensible de seguridad
+}
+Código Optimizado (Java)
+Java
+// BIEN: Uso de anotaciones de descarte de serialización como '@JsonProperty(access = Access.READ_ONLY)'
+// o idealmente, aislar completamente la capa de persistencia mediante el uso explícito de un DTO.
+package com.governance.audit;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import javax.persistence.*;
+@Entity
+@Table(name = "accounts")
+public class UserAccountSecure {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY) // Evita la asignación en la deserialización
+    public Long id;
+    public String fullName;
+    public String email;
+    @JsonProperty(access = JsonProperty.Access.READ_ONLY) // Solo lectura: el usuario no puede mutar este campo
+    public String systemRole;
+}
+PA-06-03-1048: Mapeo de JSON en Go con Gin y GORM sin Estructuras de Enlace Dedicadas
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Garantizar que los modelos internos de persistencia de bases de datos relacionales no actúen como modelos de enlace web.
+Código Vulnerable (Go)
+Go
+// MAL: El controlador pasa un struct del modelo GORM directamente a la función de Gin 'ShouldBindJSON'.
+// Un atacante que inserte "is_admin": true o "account_balance": 1000000 puede forzar
+// la actualización de esos campos protegidos en el backend.
+package main
+import (
+"github.com/gin-gonic/gin"
+"gorm.io/gorm"
+)
+type User struct {
+gorm.Model
+Username string
+IsAdmin  bool
+}
+func UpdateUserVulnerable(c *gin.Context, db *gorm.DB) {
+var user User
+id := c.Param("id")
+db.First(&user, id)
+// Vinculación directa e indiscriminada de JSON a la estructura de base de datos
+if err := c.ShouldBindJSON(&user); err == nil {
+db.Save(&user)
+c.JSON(200, user)
+} else {
+c.JSON(400, gin.H{"error": err.Error()})
+}
+}
+Código Optimizado (Go)
+Go
+// BIEN: Utilizar estructuras específicas para peticiones entrantes (DTOs) que representen
+// únicamente el conjunto mínimo de atributos permitidos y realizar el mapeo de manera explícita.
+package main
+import (
+"github.com/gin-gonic/gin"
+"gorm.io/gorm"
+)
+type UserDB struct {
+gorm.Model
+Username string
+IsAdmin  bool
+}
+// Estructura de request con validaciones de tipo
+type UpdateUserRequest struct {
+Username string `json:"username" binding:"required,min=3"`
+}
+func UpdateUserSecure(c *gin.Context, db *gorm.DB) {
+var req UpdateUserRequest
+var user UserDB
+id := c.Param("id")
+if err := db.First(&user, id).Error; err != nil {
+c.JSON(404, gin.H{"error": "Usuario no encontrado"})
+return
+}
+// Enlazar de manera segura solo el struct restringido
+if err := c.ShouldBindJSON(&req); err != nil {
+c.JSON(400, gin.H{"error": err.Error()})
+return
+}
+// Mapeo seguro y estrictamente controlado de variables
+user.Username = req.Username
+db.Save(&user)
+c.JSON(200, user)
+}
+PA-06-03-1049: Reflexión e Iteración Dinámica Insegura en Python / SQLAlchemy sobre Payloads de Usuario
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Bloqueo de inyecciones dinámicas que muten arbitrariamente atributos de entidades usando la función setattr.
+Código Vulnerable (Python)
+Python
+# MAL: Modificar propiedades dinámicamente iterando sobre las llaves del diccionario recibido (request.json)
+# sin realizar una validación o filtrado contra un conjunto cerrado de propiedades permitidas.
+from flask import Flask, request, jsonify
+from models import User, db
+app = Flask(__name__)
+@app.route('/user/<int:user_id>', methods=['PATCH'])
+def update_user_vulnerable(user_id):
+    user = User.query.get_or_404(user_id)
+    data = request.get_json()
+    # Iteración indiscriminada sobre las llaves del JSON de entrada
+    for key, value in data.items():
+        setattr(user, key, value) # Vulnerable: permite mutar 'is_staff', 'password_hash', etc.
+    db.session.commit()
+    return jsonify({"success": True})
+Código Optimizado (Python)
+Python
+# BIEN: Implementar un conjunto cerrado de campos permitidos (Whitelist)
+# y filtrar estrictamente las llaves que se envían a la función setattr.
+from flask import Flask, request, jsonify
+from models import User, db
+app = Flask(__name__)
+@app.route('/user/<int:user_id>', methods=['PATCH'])
+def update_user_secure(user_id):
+    user = User.query.get_or_404(user_id)
+    data = request.get_json()
+    # Conjunto cerrado (whitelist) de propiedades modificables por el perfil del usuario
+    ALLOWED_UPDATES = {'display_name', 'biography', 'timezone'}
+    for key, value in data.items():
+        if key in ALLOWED_UPDATES:
+            setattr(user, key, value) // Solo se mutan propiedades previamente validadas
+        else:
+            # Opción alternativa: levantar error 400 o ignorar de manera silenciosa
+            continue
+    db.session.commit()
+    return jsonify({"success": True})
+PA-06-03-1050: Sobrescritura de Documentos en Mongoose mediante Object.assign o req.body
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Reducción del riesgo de sobrescritura de campos internos en esquemas NoSQL en Node.js.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: El uso directo de 'Object.assign' o el paso del objeto 'req.body' sin sanear en el método de actualización
+// de Mongoose permite inyectar cualquier campo definido en el esquema de MongoDB (ej. 'verificationToken', 'role').
+const User = require('../models/User');
+async function updateProfileVulnerable(req, res) {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) return res.status(404).send('Not Found');
+    // Asignación de todas las propiedades enviadas por el usuario
+    Object.assign(user, req.body); 
+    await user.save();
+    return res.json(user);
+  } catch (err) {
+    return res.status(500).send(err.message);
+  }
+}
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Extraer selectiva y manualmente solo las propiedades necesarias para la modificación
+// o bien definir de forma restrictiva el objeto de actualización en la base de datos NoSQL.
+const User = require('../models/User');
+async function updateProfileSecure(req, res) {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) return res.status(404).send('Not Found');
+    // Desestructuración explícita de campos seguros
+    const { name, bio, phoneNumber } = req.body;
+    if (name !== undefined) user.name = name;
+    if (bio !== undefined) user.bio = bio;
+    if (phoneNumber !== undefined) user.phoneNumber = phoneNumber;
+    await user.save();
+    return res.json(user);
+  } catch (err) {
+    return res.status(500).send(err.message);
+  }
+}
+PA-06-03-1051: Actualizaciones con Delta en ASP.NET Web API (OData) sin Validación de Atributos
+Severidad: Media
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Control de mutaciones parciales de objetos a nivel de propiedades y atributos del backend corporativo.
+Código Vulnerable (C#)
+C#
+// MAL: El método Patch acepta Delta<T> basándose en la clase de entidad del negocio.
+// Si no se restringe qué propiedades se aplican, Delta permite parchar campos de infraestructura y control.
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.OData.Deltas;
+using MyCompany.Models;
+public class CustomersController : ControllerBase
+{
+    [HttpPatch("api/customers({key})")]
+    public IActionResult Patch([FromRoute] int key, [FromBody] Delta<Customer> patch)
+    {
+        var customer = _db.Customers.Find(key);
+        if (customer == null) return NotFound();
+        // Vulnerable: Copia todos los campos modificados en la petición HTTP al registro
+        patch.CopyChangedValues(customer); 
+        _db.SaveChanges();
+        return Ok(customer);
+    }
+}
+Código Optimizado (C#)
+C#
+// BIEN: Filtrar de forma rigurosa los nombres de propiedades permitidas de ser modificadas
+// inspeccionando el contenido de 'patch.GetChangedPropertyNames()' antes de la sincronización de datos.
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.OData.Deltas;
+using MyCompany.Models;
+using System.Linq;
+public class CustomersController : ControllerBase
+{
+    private static readonly string[] AllowedProperties = { "Email", "Phone", "Address" };
+    [HttpPatch("api/customers({key})")]
+    public IActionResult Patch([FromRoute] int key, [FromBody] Delta<Customer> patch)
+    {
+        var customer = _db.Customers.Find(key);
+        if (customer == null) return NotFound();
+        // Validación exhaustiva de las propiedades modificadas
+        var modifiedProperties = patch.GetChangedPropertyNames();
+        var unauthorizedProperties = modifiedProperties.Except(AllowedProperties).ToList();
+        if (unauthorizedProperties.Any())
+        {
+            return BadRequest($"No está permitida la mutación de los atributos: {string.Join(", ", unauthorizedProperties)}");
+        }
+        patch.CopyChangedValues(customer);
+        _db.SaveChanges();
+        return Ok(customer);
+    }
+}
+PA-06-03-1052: Actualización Insegura de Atributos en Sinatra con Sequel ORM
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Mitigación de escalamiento de privilegios por asignación de variables de entorno de base de datos en aplicaciones Sinatra.
+Código Vulnerable (Ruby)
+Ruby
+# MAL: El método 'update' del ORM Sequel asigna directamente los parámetros del cliente HTTP
+# sin sanitización previa ni configuración de columnas permitidas a nivel de base de datos.
+require 'sinatra'
+require 'sequel'
+DB = Sequel.connect('sqlite://blog.db')
+post '/user/:id' do
+  @user = DB[:users].where(id: params[:id])
+  # Vulnerable: Cualquier propiedad enviada en params[:user] se inyectará en la base de datos
+  @user.update(params[:user]) 
+  status 200
+end
+Código Optimizado (Ruby)
+Ruby
+# BIEN: Utilizar el método 'update_fields' de Sequel para forzar la especificación obligatoria
+# de una lista de columnas permitidas para la actualización segura.
+require 'sinatra'
+require 'sequel'
+DB = Sequel.connect('sqlite://blog.db')
+post '/user/:id' do
+  @user = DB[:users].where(id: params[:id])
+  # BIEN: Solo se actualizan campos seguros. Cualquier otro campo enviado en los parámetros se ignora.
+  @user.update_fields(params[:user], [:first_name, :last_name, :display_name])
+  status 200
+end
+PA-06-03-1053: Formularios de Symfony Directamente Vinculados a Entidades Doctrine sin Desactivar Campos Extra
+Severidad: Media
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Validación segura y manejo estricto de campos de formularios expuestos en Symfony Form Component.
+Código Vulnerable (PHP)
+PHP
+// MAL: Permitir campos adicionales en el formulario (allow_extra_fields => true) 
+// vinculados a la entidad Doctrine sin mapeo seguro puede facilitar la manipulación de estados de la entidad.
+namespace App\Form;
+use App\Entity\User;
+use Symfony\Component\Form\AbstractType;
+use Symfony\Component\Form\FormBuilderInterface;
+use Symfony\Component\OptionsResolver\OptionsResolver;
+class UserType extends AbstractType
+{
+    public function buildForm(FormBuilderInterface $builder, array $options): void
+    {
+        $builder
+            ->add('email')
+            ->add('name');
+    }
+    public function configureOptions(OptionsResolver $resolver): void
+    {
+        $resolver->setDefaults([
+            'data_class' => User::class,
+            'allow_extra_fields' => true, // MAL: Se ignoran campos extra en la validación, permitiendo vinculación de bajo nivel
+        ]);
+    }
+}
+Código Optimizado (PHP)
+PHP
+// BIEN: Configurar obligatoriamente 'allow_extra_fields' en false (comportamiento seguro por defecto),
+// y usar la opción 'mapped => false' para campos que no deben guardarse automáticamente.
+namespace App\Form;
+use App\Entity\User;
+use Symfony\Component\Form\AbstractType;
+use Symfony\Component\Form\FormBuilderInterface;
+use Symfony\Component\OptionsResolver\OptionsResolver;
+use Symfony\Component\Form\Extension\Core\Type\TextType;
+class UserTypeSecure extends AbstractType
+{
+    public function buildForm(FormBuilderInterface $builder, array $options): void
+    {
+        $builder
+            ->add('email')
+            ->add('name')
+            // Campo de infraestructura o seguridad configurado de forma explícita como NO mapeado
+            ->add('adminToken', TextType::class, [
+                'mapped' => false,
+                'required' => false
+            ]);
+    }
+    public function configureOptions(OptionsResolver $resolver): void
+    {
+        $resolver->setDefaults([
+            'data_class' => User::class,
+            'allow_extra_fields' => false, // BIEN: Bloquea cualquier intento de inyectar campos adicionales
+        ]);
+    }
+}
+PA-06-03-1054: Inyecciones de Relaciones Anidadas (Nested Writes) en Prisma ORM
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Bloqueo de alteración de claves foráneas y asignaciones ilícitas de relaciones lógicas en esquemas Prisma.
+Código Vulnerable (TypeScript)
+TypeScript
+// MAL: El pasaje directo de req.body a los argumentos 'data' de Prisma permite a un atacante
+// inyectar un objeto de escritura anidado (Nested Write) como "profile: { create: { role: 'ADMIN' } }"
+// alterando relaciones estructurales no deseadas.
+import { PrismaClient } from '@prisma/client';
+const prisma = new PrismaClient();
+async function createUserVulnerable(req, res) {
+  try {
+    // Si el body contiene: { "email": "test@test.com", "organization": { "connect": { "id": 1 } } }
+    // se podría forzar al usuario a asociarse a organizaciones restringidas de forma ilícita.
+    const user = await prisma.user.create({
+      data: req.body, 
+    });
+    return res.json(user);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+}
+Código Optimizado (TypeScript)
+TypeScript
+// BIEN: Sanitización explícita y mapeo controlado del esquema de entrada antes de invocar a Prisma.
+// Garantiza el control manual sobre las relaciones de inserción y modificación de registros.
+import { PrismaClient } from '@prisma/client';
+const prisma = new PrismaClient();
+async function createUserSecure(req, res) {
+  try {
+    const { email, firstName, lastName } = req.body;
+    // Solo tomamos propiedades planas seguras y bloqueamos cualquier intento de nested write
+    const user = await prisma.user.create({
+      data: {
+        email,
+        firstName,
+        lastName
+      },
+    });
+    return res.json(user);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+}
+PA-06-03-1055: Mutación de Campos de Auditoría mediante Serde en Rust / Axum
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Garantizar la inmutabilidad física de marcas temporales y campos estructurales del negocio a nivel de compilación.
+Código Vulnerable (Rust)
+Rust
+// MAL: El struct de deserialización que interactúa con el cliente HTTP (Request Struct)
+// contiene campos sensibles del sistema (como timestamps de actualización e IDs de Tenant)
+// lo que facilita su manipulación dinámica durante operaciones de patching de datos.
+use axum::{Json, response::IntoResponse};
+use serde::Deserialize;
+#[derive(Deserialize)]
+pub struct UpdateUserVulnerable {
+    pub username: String,
+    pub updated_at: String, // MAL: El usuario no debería definir el timestamp de modificación
+    pub tenant_id: i32,     // MAL: El usuario no debe alterar su pertenencia lógica de tenant
+}
+pub async fn update_user_handler(Json(payload): Json<UpdateUserVulnerable>) -> impl IntoResponse {
+    // Lógica que propaga el payload directo a la base de datos...
+    "Usuario actualizado"
+}
+Código Optimizado (Rust)
+Rust
+// BIEN: Separación conceptual de los structs de transporte. El modelo expuesto para binding
+// contiene estrictamente el subconjunto de variables mutables de forma legítima.
+use axum::{Json, response::IntoResponse};
+use serde::Deserialize;
+#[derive(Deserialize)]
+pub struct UpdateUserSecure {
+    pub username: String,
+}
+pub async fn update_user_handler(Json(payload): Json<UpdateUserSecure>) -> impl IntoResponse {
+    // BIEN: Las variables internas (como el 'updated_at' del sistema y el 'tenant_id' del token verificado)
+    // se configuran internamente en el backend de forma programática.
+    let current_timestamp = chrono::Utc::now();
+    let verified_tenant_id = 42; // Obtenido del contexto de seguridad de la petición
+    // Guardar en base de datos de manera controlada...
+    "Usuario actualizado de forma segura"
+}
+PA-06-03-1056: Mapeo de Propiedades por Reflexión en Kotlin / Ktor
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Eliminación de mecanismos reflexivos dinámicos de vinculación de datos en sistemas JVM basados en Kotlin.
+Código Vulnerable (Kotlin)
+Kotlin
+// MAL: El uso de reflexión nativa de Kotlin para copiar automáticamente todas las propiedades no nulas
+// del payload del request al objeto del dominio permite inyectar variables restringidas de seguridad.
+package com.governance.audit
+import io.ktor.server.application.*
+import io.ktor.server.request.*
+import io.ktor.server.response.*
+import io.ktor.server.routing.*
+import kotlin.reflect.full.memberProperties
+data class UserProfile(val id: Int, var name: String, var isVerified: Boolean)
+fun Route.profileRouting() {
+    post("/profile/update") {
+        val user = UserProfile(1, "John Doe", false) // Cargado de base de datos
+        val updates = call.receive<Map<String, Any>>()
+        // Vulnerable: Bucle reflexivo dinámico que copia cualquier campo coincidente
+        for ((key, value) in updates) {
+            val property = UserProfile::class.memberProperties.find { it.name == key }
+            // Si el cliente envía "isVerified": true, modificará el estado administrativo
+            if (property != null && value != null) {
+                // Mutación por reflexión sin control de permisos
+                // (Código omitido por simplicidad, pero con impacto de overposting directo)
+            }
+        }
+        call.respond(user)
+    }
+}
+Código Optimizado (Kotlin)
+Kotlin
+// BIEN: Uso de clases DTO seguras debidamente deserializadas y asignaciones directas e intencionales
+// de campos a las entidades de negocio.
+package com.governance.audit
+import io.ktor.server.application.*
+import io.ktor.server.request.*
+import io.ktor.server.response.*
+import io.ktor.server.routing.*
+import kotlinx.serialization.Serializable
+data class UserProfileSecure(val id: Int, var name: String, var isVerified: Boolean)
+@Serializable
+data class ProfileUpdatePayload(val name: String) // Solo contiene campos modificables de forma segura
+fun Route.profileRoutingSecure() {
+    post("/profile/update") {
+        val user = UserProfileSecure(1, "John Doe", false) // Cargado de base de datos
+        // Deserialización tipada y exclusiva del DTO
+        val payload = call.receive<ProfileUpdatePayload>()
+        // Asignación explícita libre de efectos secundarios y manipulaciones de estado externas
+        user.name = payload.name
+        call.respond(user)
+    }
+}
+PA-06-03-1057: Uso Inseguro de model_dump en FastAPI / Pydantic v2
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Mitigación de la persistencia de atributos no sanitizados por desestructuración de diccionarios de Pydantic.
+Código Vulnerable (Python)
+Python
+# MAL: El método 'model_dump' (o 'dict' en Pydantic v1) extrae todos los atributos enviados en el payload.
+# Al desempaquetar directamente (**payload.model_dump()) para actualizar el modelo de base de datos,
+# se corre el riesgo de propagar atributos de control como 'is_admin' que no se desearían mutar.
+from fastapi import FastAPI
+from pydantic import BaseModel
+app = FastAPI()
+class UserUpdateRequest(BaseModel):
+    username: str
+    is_admin: bool = False # Campo inseguro expuesto en el modelo de entrada
+@app.put("/user/profile")
+async def update_profile(payload: UserUpdateRequest):
+    # Vulnerable: Desempaqueta y sobrescribe el estado administrativo
+    db_user_update = {**payload.model_dump()} 
+    return db_user_update
+Código Optimizado (Python)
+Python
+# BIEN: Filtrar de forma robusta la exportación del diccionario Pydantic
+# configurando 'exclude' en el método 'model_dump' para omitir variables de control sensibles.
+from fastapi import FastAPI
+from pydantic import BaseModel
+app = FastAPI()
+class UserUpdateRequestSecure(BaseModel):
+    username: str
+    is_admin: bool = False
+@app.put("/user/profile")
+async def update_profile_secure(payload: UserUpdateRequestSecure):
+    # BIEN: Exclusión determinista de variables de seguridad al convertir a diccionario para base de datos
+    db_user_update = payload.model_dump(exclude={'is_admin'}) 
+    return db_user_update
+PA-06-03-1058: Llamadas a req.allParams() en Sails.js con Waterline ORM
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Bloqueo de la inyección de atributos de configuración del tenant o llaves primarias en arquitecturas Sails.js.
+Código Vulnerable (JavaScript)
+JavaScript
+// MAL: El método 'req.allParams()' recolecta indiscriminadamente todas las variables de la petición (GET, POST y ruta).
+// Pasar este objeto directamente al actualizador de Waterline ORM rompe la seguridad de acceso a datos.
+module.exports = {
+  updateProfile: async function (req, res) {
+    const userId = req.session.userId;
+    // Si el cliente inyecta en el JSON: "organizationId": 9999, se alterará la pertenencia de acceso de datos
+    const updatedUser = await User.updateOne({ id: userId }).set(req.allParams());
+    if (!updatedUser) return res.notFound();
+    return res.ok(updatedUser);
+  }
+};
+Código Optimizado (JavaScript)
+JavaScript
+// BIEN: Limitar manualmente la entrada de variables mediante desestructuración de JS antes de pasarlo al método '.set()'
+module.exports = {
+  updateProfile: async function (req, res) {
+    const userId = req.session.userId;
+    // Solo extraemos los campos que permitimos modificar de forma explícita
+    const safeData = {
+      bio: req.param('bio'),
+      nickname: req.param('nickname')
+    };
+    // Eliminar campos indefinidos para evitar que se pisen con valores vacíos por accidente
+    Object.keys(safeData).forEach(key => safeData[key] === undefined && delete safeData[key]);
+    const updatedUser = await User.updateOne({ id: userId }).set(safeData);
+    if (!updatedUser) return res.notFound();
+    return res.ok(updatedUser);
+  }
+};
+PA-06-03-1059: Exposición de Atributos Críticos en Changesets de Elixir / Ecto
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Control estricto de los campos mutables en los esquemas de bases de datos mediante Ecto Changesets.
+Código Vulnerable (Elixir)
+Elixir
+# MAL: Incluir todos los campos de la base de datos en el casting del changeset.
+# Esto permite que atributos administrativos (como :role o :verification_status)
+# sean modificados de forma arbitraria por peticiones de usuarios regulares.
+defmodule MyApp.Accounts.User do
+  use Ecto.Schema
+  import Ecto.Changeset
+  schema "users" do
+    field :username, :string
+    field :email, :string
+    field :role, :string # Atributo sensible
+  end
+  def changeset(user, attrs) do
+    user
+    |> cast(attrs, [:username, :email, :role]) # Vulnerable: permite la asignación masiva de ':role'
+    |> validate_required([:username, :email])
+  end
+end
+Código Optimizado (Elixir)
+Elixir
+# BIEN: Dividir la lógica de Changesets de manera conceptual y de seguridad.
+# Crear un changeset específico para perfiles públicos de usuario que no exponga campos sensibles.
+defmodule MyApp.Accounts.UserSecure do
+  use Ecto.Schema
+  import Ecto.Changeset
+  schema "users" do
+    field :username, :string
+    field :email, :string
+    field :role, :string
+  end
+  # Changeset de propósito general utilizado únicamente por flujos del sistema y administradores
+  def admin_changeset(user, attrs) do
+    user
+    |> cast(attrs, [:username, :email, :role])
+    |> validate_required([:username, :email, :role])
+  end
+  # BIEN: Changeset específico para el perfil de cara al usuario final
+  def profile_changeset(user, attrs) do
+    user
+    |> cast(attrs, [:username, :email]) # Solo expone variables públicas; :role se descarta por completo
+    |> validate_required([:username, :email])
+  end
+end
+PA-06-03-1060: Inyección Masiva en Quarkus con Hibernate Reactive Panache
+Severidad: Alta
+Mapeo CWE: CWE-915 (Improper Modification of Dynamically-Determined Object Attributes)
+Métricas Operacionales: Desacoplamiento de capas de entrada HTTP mediante encapsulación estricta en microservicios basados en Quarkus.
+Código Vulnerable (Java)
+Java
+// MAL: El recurso REST utiliza la entidad de persistencia Panache como tipo de entrada directamente.
+// Un atacante puede enviar un JSON con el atributo 'userPrivilege' mutado a un valor con mayores permisos.
+package com.governance.audit;
+import io.quarkus.hibernate.reactive.panache.PanacheEntity;
+import javax.ws.rs.*;
+import javax.ws.rs.core.Response;
+import io.smallrye.mutiny.Uni;
+@Path("/users")
+public class UserResource {
+    @PUT
+    @Path("/{id}")
+    public Uni<Response> update(@PathParam("id") Long id, UserEntity entity) {
+        return UserEntity.<UserEntity>findById(id)
+                .onItem().ifNotNull().invoke(user -> {
+                    // Copiar de forma directa el estado inyectado
+                    user.username = entity.username;
+                    user.userPrivilege = entity.userPrivilege; // Vulnerable: Permite escalación de permisos
+                })
+                .onItem().transform(user -> Response.ok(user).build());
+    }
+}
+Código Optimizado (Java)
+Java
+// BIEN: Definición de una clase de transferencia de datos (DTO) dedicada y mapeo explícito
+// de las propiedades de negocio autorizadas por la lógica de gobierno.
+package com.governance.audit;
+import javax.ws.rs.*;
+import javax.ws.rs.core.Response;
+import io.smallrye.mutiny.Uni;
+// DTO seguro que solo contiene campos modificables por el usuario final
+class UserProfileUpdateDto {
+    public String username;
+}
+@Path("/users")
+public class UserResourceSecure {
+    @PUT
+    @Path("/{id}")
+    public Uni<Response> updateSecure(@PathParam("id") Long id, UserProfileUpdateDto dto) {
+        return UserEntity.<UserEntity>findById(id)
+                .onItem().ifNotNull().transformToUni(user -> {
+                    // Mapeo selectivo controlado
+                    user.username = dto.username;
+                    // El campo 'userPrivilege' no se toca bajo este flujo
+                    return user.persistAndFlush()
+                            .onItem().transform(savedUser -> Response.ok(savedUser).build());
+                })
+                .onItem().ifNull().continueWith(Response.status(Response.Status.NOT_FOUND).build());
+    }
+}
